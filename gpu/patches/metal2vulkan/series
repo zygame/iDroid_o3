@@ -93,3 +93,4 @@ Own-kernels-work-the-YCbCr-store-in-32-bits-where-it.patch
 Decode-padded-photo-planes-in-compute-argument-buffe.patch
 Sample-single-level-BGR10-XR-sRGB-images-in-linear-l.patch
 Runtime-support-disjoint-image-and-buffer-memory-typ.patch
+AIR-bind-program-scope-textures-and-samplers-as-para.patch
