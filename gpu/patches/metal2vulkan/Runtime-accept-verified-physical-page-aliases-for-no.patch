@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:17:31 +0000
+Subject: [PATCH] Runtime: accept verified physical-page aliases for
+ non-coherent host imports
+
+When vkMapMemory on a non-coherent HOST_ALLOCATION_EXT import returns a distinct virtual address, probe a single anonymous page at device creation to verify bidirectional physical-page aliasing with Vulkan cache maintenance before accepting aliased imports.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   3 +-
+ crates/metal2vulkan-runtime/src/device.rs     |   6 +
+ crates/metal2vulkan-runtime/src/import.rs     | 161 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/memory.rs     |  15 +-
+ crates/metal2vulkan-runtime/src/readback.rs   |  48 ++++++
+ .../metal2vulkan-runtime/src/tests/import.rs  |  17 ++
+ 6 files changed, 244 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..9af09bbd8cf97a739418d4f6167092af992b1eeb 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -907,7 +907,8 @@ consumer's.
+   host-visible and host-coherent and that the buffer's requirements list. If none qualifies,
+   the proprietary ARM driver on aarch64 Android with Shared coherence tracking can use a
+   host-visible type, preferring host-cached memory. The runtime accepts that fallback only
+-  when `vkMapMemory` returns the original pointer. The block's `contents` is the pointer.
++  when `vkMapMemory` returns the original pointer, or a distinct virtual alias dynamically proven
++  at device creation to share the same physical pages. The block's `contents` is the pointer.
+   The pages must be pinnable anonymous memory or a file mapping, including a memfd mapping.
+   Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
+   instead. On NVIDIA's Linux driver (620.70.06, an RTX 3090), a pointer into a mapping of a
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0eaefaefabe863cff261e6bbbd44523787e7608b..02d5dbb3dedbac0bb04ed93ce6aba49aac64a647 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1335,6 +1335,12 @@ impl Device {
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+                 && coherence.is_some()
+                 && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
++        if imports.non_coherent_host_import {
++            // SAFETY: `device` is live with `imports` queried from it; the probe allocates and
++            // tears down its own anonymous page.
++            imports.non_coherent_host_import_alias =
++                unsafe { crate::import::probe_non_coherent_host_import_alias(&device, &imports) };
++        }
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 089abbd6960ef1cd56573f7efdf600f20fad9746..0c5df98538e22bed443a176458b0192332ced0a4 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -99,6 +99,9 @@ pub(crate) struct Imports {
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+     /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
++    /// Whether `vkMapMemory` on a non-coherent `HOST_ALLOCATION_EXT` import was dynamically probed
++    /// to return a distinct virtual alias backed by the same physical pages as the caller pointer.
++    pub(crate) non_coherent_host_import_alias: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -223,6 +226,7 @@ impl Imports {
+             host_visible,
+             host_cached,
+             non_coherent_host_import,
++            non_coherent_host_import_alias: false,
+             #[cfg(unix)]
+             dma_buf_types,
+         }
+@@ -732,6 +736,163 @@ pub(crate) fn host_type_for(
+     (visible != 0).then(|| (visible.trailing_zeros(), true))
+ }
+ 
++/// Whether a `vkMapMemory` pointer `mapped` for a non-coherent `HOST_ALLOCATION_EXT` import is
++/// backed by the caller's physical pages: either the exact caller address, or a distinct non-null
++/// alias when `alias_verified` was proven by [`probe_non_coherent_host_import_alias`].
++pub(crate) fn host_import_mapping_ok(
++    caller: *mut u8,
++    mapped: *mut std::ffi::c_void,
++    alias_verified: bool,
++) -> bool {
++    !mapped.is_null() && (mapped == caller.cast() || alias_verified)
++}
++
++/// Dynamically probes whether `vkMapMemory` on a non-coherent `HOST_ALLOCATION_EXT` import returns
++/// a distinct virtual alias backed by the same physical pages as the caller's pointer, and that
++/// Vulkan cache maintenance (`vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`)
++/// keeps both views coherent bidirectionally.
++///
++/// # Safety
++///
++/// `device` is live and `imports` was queried from it.
++#[cfg(unix)]
++pub(crate) unsafe fn probe_non_coherent_host_import_alias(
++    device: &ash::Device,
++    imports: &Imports,
++) -> bool {
++    struct ProbeGuard<'a> {
++        device: &'a ash::Device,
++        ptr: *mut std::ffi::c_void,
++        len: usize,
++        memory: Option<vk::DeviceMemory>,
++        mapped: bool,
++    }
++    impl Drop for ProbeGuard<'_> {
++        fn drop(&mut self) {
++            // SAFETY: each resource is torn down at most once in reverse creation order.
++            unsafe {
++                if let Some(memory) = self.memory {
++                    if self.mapped {
++                        self.device.unmap_memory(memory);
++                    }
++                    self.device.free_memory(memory, None);
++                }
++                if self.ptr != libc::MAP_FAILED && !self.ptr.is_null() {
++                    libc::munmap(self.ptr, self.len);
++                }
++            }
++        }
++    }
++
++    if !imports.non_coherent_host_import {
++        return false;
++    }
++    let Some((host_ext, min_align)) = imports.host.as_ref() else {
++        return false;
++    };
++    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
++    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++    if page <= 0 {
++        return false;
++    }
++    let page = page as u64;
++    let Some(probe_len) = (*min_align).max(page).checked_next_multiple_of(page) else {
++        return false;
++    };
++    let Ok(len_usize) = usize::try_from(probe_len) else {
++        return false;
++    };
++    if len_usize < std::mem::size_of::<u64>() {
++        return false;
++    }
++    // SAFETY: anonymous private RW mapping of `len_usize` bytes; guarded by `ProbeGuard`.
++    let ptr = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len_usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    if ptr == libc::MAP_FAILED || ptr.is_null() {
++        return false;
++    }
++    let mut guard = ProbeGuard {
++        device,
++        ptr,
++        len: len_usize,
++        memory: None,
++        mapped: false,
++    };
++    let handle = ImportHandle::HostMemory.vk();
++    let mut props = vk::MemoryHostPointerPropertiesEXT::default();
++    // SAFETY: `ptr` is page-aligned and live for `probe_len` bytes, owned by `guard`.
++    if unsafe {
++        (host_ext.fp().get_memory_host_pointer_properties_ext)(
++            host_ext.device(),
++            handle,
++            ptr.cast_const(),
++            &mut props,
++        )
++    }
++    .result()
++    .is_err()
++    {
++        return false;
++    }
++    let needs = requirements(device, probe_len, handle, false);
++    if needs.size > probe_len {
++        return false;
++    }
++    let Some((index, true)) = host_type_for(
++        props.memory_type_bits,
++        needs.memory_type_bits,
++        imports.coherent,
++        imports.host_visible,
++        imports.host_cached,
++        true,
++    ) else {
++        return false;
++    };
++    let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
++        .handle_type(handle)
++        .host_pointer(ptr);
++    let mut flags = memory::payload_flags();
++    let alloc_info = vk::MemoryAllocateInfo::default()
++        .allocation_size(probe_len)
++        .memory_type_index(index)
++        .push_next(&mut import_info)
++        .push_next(&mut flags);
++    // SAFETY: `ptr` is live and meets `min_align`, `index` is valid for `handle` and `needs`.
++    let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
++        return false;
++    };
++    guard.memory = Some(memory);
++    // SAFETY: `memory` is host-visible, not yet mapped, and `probe_len` is its full size.
++    let Ok(mapped) = (unsafe { device.map_memory(memory, 0, probe_len, vk::MemoryMapFlags::empty()) })
++    else {
++        return false;
++    };
++    guard.mapped = true;
++    if mapped.is_null() || mapped == ptr {
++        return false;
++    }
++    // SAFETY: both `ptr` and `mapped` are mapped writable for at least `size_of::<u64>()` bytes,
++    // aligned to page boundaries, and `memory` is the live allocation mapped at `mapped`.
++    unsafe { crate::readback::host_import_alias_roundtrip(device, memory, ptr, mapped) }
++}
++
++/// Non-Unix fallback: no `mmap`-based alias probe.
++#[cfg(not(unix))]
++pub(crate) unsafe fn probe_non_coherent_host_import_alias(
++    _device: &ash::Device,
++    _imports: &Imports,
++) -> bool {
++    false
++}
++
+ impl Device {
+     /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
+     /// block over the first `len` bytes of the dma-buf `fd`, for the consumer to place buffers in
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index dfb6b32c3465b1673c9ada2221b06a75fbb8f553..4f4eff0719098c270d1cf48e24fe9431743e06a4 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4104,11 +4104,16 @@ pub(crate) unsafe fn import(
+                 }));
+             }
+         };
+-        // Require the driver to map the imported host pages in-place at the caller's pointer
+-        // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
+-        // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
+-        // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
+-        if !mapping.is_some_and(|m| m.get().as_ptr().cast() == mapped) {
++        // Require the driver to map the imported host pages in-place at the caller's pointer, or
++        // at a distinct virtual alias proven by `probe_non_coherent_host_import_alias` to share
++        // the same physical pages, rather than a separate bounce mapping.
++        if !mapping.is_some_and(|m| {
++            crate::import::host_import_mapping_ok(
++                m.get().as_ptr(),
++                mapped,
++                core.imports.non_coherent_host_import_alias,
++            )
++        }) {
+             // SAFETY: `memory` was just mapped above and nothing uses it yet.
+             unsafe { device.unmap_memory(memory) };
+             return Err(undo(Error::Limit(Limit::ImportType {
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 727d3c5550db76d6a04cd77f4ea29820c63a997d..02cca8ef0c92871aff384f18d631a57688057414 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -70,3 +70,51 @@ pub(crate) unsafe fn texels(
+         };
+     }
+ }
++
++/// Checks during device initialization whether a non-coherent host-pointer import mapping
++/// (`mapped`) and the original anonymous mapping (`ptr`) observe writes to the same physical page
++/// across explicit Vulkan flush/invalidate operations.
++///
++/// Bound: the two words read here are sentinels written immediately before on a freshly mapped
++/// private anonymous probe page that no GPU command buffer can address; the return value only
++/// decides whether physical-page aliasing is accepted for non-coherent host imports during startup.
++///
++/// # Safety
++///
++/// Both `ptr` and `mapped` must be live, writable, aligned mappings of at least
++/// `size_of::<u64>()` bytes, and `memory` must be the live Vulkan allocation mapped at `mapped`.
++pub(crate) unsafe fn host_import_alias_roundtrip(
++    device: &ash::Device,
++    memory: vk::DeviceMemory,
++    ptr: *mut std::ffi::c_void,
++    mapped: *mut std::ffi::c_void,
++) -> bool {
++    let range = [vk::MappedMemoryRange::default()
++        .memory(memory)
++        .offset(0)
++        .size(vk::WHOLE_SIZE)];
++    const SENTINEL_A: u64 = 0xA55A_5AA5_1357_9BDF;
++    const SENTINEL_B: u64 = 0x5AA5_A55A_FDB9_7531;
++    // SAFETY: by the caller; `range` names the whole live mapping of `memory`.
++    unsafe {
++        std::ptr::write_volatile(ptr.cast::<u64>(), SENTINEL_A);
++        if device.flush_mapped_memory_ranges(&range).is_err() {
++            return false;
++        }
++        if device.invalidate_mapped_memory_ranges(&range).is_err() {
++            return false;
++        }
++        if std::ptr::read_volatile(mapped.cast::<u64>()) != SENTINEL_A {
++            return false;
++        }
++        std::ptr::write_volatile(mapped.cast::<u64>(), SENTINEL_B);
++        if device.flush_mapped_memory_ranges(&range).is_err() {
++            return false;
++        }
++        if device.invalidate_mapped_memory_ranges(&range).is_err() {
++            return false;
++        }
++        std::ptr::read_volatile(ptr.cast::<u64>()) == SENTINEL_B
++    }
++}
++
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index 5f65fb6ca58acce11c4b9c9f88c4d379b108f8e6..d347f7a6c36e820d0066f497aabf501c0e6c96d5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -347,6 +347,23 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
+     );
+ }
+ 
++#[test]
++fn host_import_mapping_accepts_exact_or_verified_alias() {
++    use crate::import::host_import_mapping_ok;
++    let mut page = [0u8; 16];
++    let mut other = [0u8; 16];
++    let caller = page.as_mut_ptr();
++    let alias = other.as_mut_ptr().cast();
++    let null = std::ptr::null_mut();
++
++    assert!(host_import_mapping_ok(caller, caller.cast(), false));
++    assert!(host_import_mapping_ok(caller, caller.cast(), true));
++    assert!(!host_import_mapping_ok(caller, alias, false));
++    assert!(host_import_mapping_ok(caller, alias, true));
++    assert!(!host_import_mapping_ok(caller, null, false));
++    assert!(!host_import_mapping_ok(caller, null, true));
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::memory::Release;

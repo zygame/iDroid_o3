@@ -55,3 +55,6 @@ Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
 Fix-XR10-IOSurface-alpha-across-texture-lifetimes.patch
 bundle-include-the-padded-photo-plane-format-in-text.patch
+rt_platform-warn-once-on-first-host-pointer-import-r.patch
+surface_cache-keep-shapes-clean-after-whole-out-into.patch
+decode-coalesce-consecutive-render-whole-outs-for-un.patch

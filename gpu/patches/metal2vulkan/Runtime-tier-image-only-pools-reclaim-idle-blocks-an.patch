@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:20:10 +0000
+Subject: [PATCH] Runtime: tier image-only pools, reclaim idle blocks, and make
+ memoryless heap textures transient
+
+Segregate image-only texture pool blocks into Small (2 MiB), Medium (8 MiB), and single-tenant exact-fit Large (> 4 MiB) tiers packed fullest-first with zero warm reserves for Large, coalesce concurrent slow-path allocations with image_alloc -> image_blocks lock ordering, reclaim idle image reserves during Quiet/Short idle passes, and allow StorageMode::Memoryless Source::HeapOwn textures to use Bind::Transient.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs  |   9 +
+ crates/metal2vulkan-runtime/src/places.rs  | 261 ++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/texture.rs |  30 ++-
+ 3 files changed, 238 insertions(+), 62 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 4f4eff0719098c270d1cf48e24fe9431743e06a4..9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -3555,6 +3555,15 @@ fn idle_step<'a>(
+         // spans retire in a retirement round, which wakes the thread where `held` is set: stored
+         // before the region's look at the completed work, as `ripe` stores it.
+         drop(state);
++        if matches!(pass, Pass::Quiet | Pass::Short) {
++            let freed_images = core.places.free_idle_image_blocks(core);
++            if freed_images > 0 {
++                pool.frees_done
++                    .fetch_add(freed_images as u64, Ordering::Relaxed);
++                let _notify = pool.lock();
++                pool.changed.notify_all();
++            }
++        }
+         pool.awaiting.store(true, Ordering::SeqCst);
+         let region = match core.work.idle_region(core, pass, first, held) {
+             Some(Ok(region)) => region,
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index f6e3ea9a6d9982ecae574bfd6b91cc35620d0927..cfe95520463a35b58e72739ee530e59a8e46ac9b 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -29,11 +29,68 @@ use std::sync::Mutex;
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
++/// Size class for pure image-only texture pool blocks.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ImageTier {
++    Small,
++    Medium,
++    Large,
++}
++
++pub(crate) const IMAGE_SMALL_MAX: u64 = 256 * 1024;
++pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
++pub(crate) const IMAGE_MEDIUM_MAX: u64 = 4 * 1024 * 1024;
++pub(crate) const IMAGE_MEDIUM_BLOCK_LEN: u64 = 8 * 1024 * 1024;
++
++/// Picks the size tier and block length for an image-only allocation of `len` bytes.
++/// Large allocations get single-tenant exact-fit blocks so small persistent textures cannot pin
++/// them, and large freed surfaces return memory immediately.
++pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
++    if len <= IMAGE_SMALL_MAX {
++        (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN)
++    } else if len <= IMAGE_MEDIUM_MAX {
++        (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN)
++    } else {
++        (ImageTier::Large, len)
++    }
++}
++
++/// Returns candidate block indices for `(memory_type, tier)`, ordering active blocks (`live > 0`)
++/// fullest-first before idle reserve blocks (`live == 0`). `Large` blocks are single-tenant and
++/// never share placements.
++pub(crate) fn select_image_block_order(
++    blocks: &[(u32, ImageTier, usize, u64)],
++    memory_type: u32,
++    tier: ImageTier,
++) -> Vec<usize> {
++    if tier == ImageTier::Large {
++        return Vec::new();
++    }
++    let mut indices: Vec<usize> = blocks
++        .iter()
++        .enumerate()
++        .filter(|(_, (mt, t, _, _))| *mt == memory_type && *t == tier)
++        .map(|(i, _)| i)
++        .collect();
++    indices.sort_by(|&a, &b| {
++        let (_, _, live_a, placed_a) = blocks[a];
++        let (_, _, live_b, placed_b) = blocks[b];
++        (live_b > 0)
++            .cmp(&(live_a > 0))
++            .then_with(|| placed_b.cmp(&placed_a))
++            .then_with(|| a.cmp(&b))
++    });
++    indices
++}
++
+ /// One set of blocks: Private pool blocks for images compatible with the buffer Private memory
+-/// type, and pure `VkDeviceMemory` image-only blocks grouped by memory type for images whose
+-/// requirements exclude that type.
++/// type, and pure `VkDeviceMemory` image-only blocks grouped by memory type and size tier for
++/// images whose requirements exclude that type.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
++    /// Serializes only the slow allocation path of `place_image`. Lock order:
++    /// `image_alloc` -> `image_blocks` (never reversed).
++    image_alloc: Mutex<()>,
+     image_blocks: Mutex<ImageBlocks>,
+ }
+ 
+@@ -54,6 +111,7 @@ struct PlaceBlock {
+ struct ImagePlaceBlock {
+     id: u64,
+     memory_type: u32,
++    tier: ImageTier,
+     memory: vk::DeviceMemory,
+     len: u64,
+     free: Ranges,
+@@ -172,6 +230,7 @@ impl Places {
+     pub(crate) fn new() -> Places {
+         Places {
+             blocks: Mutex::new(Vec::new()),
++            image_alloc: Mutex::new(()),
+             image_blocks: Mutex::new(ImageBlocks {
+                 next_id: 1,
+                 blocks: Vec::new(),
+@@ -243,8 +302,8 @@ impl Places {
+ 
+     /// A place of `len` bytes at a multiple of `align` in a pure `VkDeviceMemory` block of
+     /// `memory_type` (with no `VkBuffer`), for images whose requirements exclude the buffer
+-    /// Private memory type. Uses 16 MiB blocks for placements up to `BLOCK_LEN`, or an empty
+-    /// block of at least `len` (allocating one of `len`) for larger placements.
++    /// Private memory type. Uses size-tiered blocks (`Small` 2 MiB, `Medium` 8 MiB) packed
++    /// fullest-first, and single-tenant exact-fit blocks for `Large` (> 4 MiB) placements.
+     pub(crate) fn place_image(
+         &self,
+         core: &Core,
+@@ -252,16 +311,15 @@ impl Places {
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, vk::DeviceMemory), Error> {
+-        let serves = |block: &ImagePlaceBlock| {
+-            block.memory_type == memory_type
+-                && match len <= BLOCK_LEN {
+-                    true => block.len == BLOCK_LEN,
+-                    false => block.live == 0 && block.len >= len,
+-                }
+-        };
+-        let mut state = lock(&self.image_blocks);
+-        loop {
+-            for block in state.blocks.iter_mut().filter(|block| serves(block)) {
++        let (tier, block_len) = image_tier(len);
++        let try_existing = |state: &mut ImageBlocks| -> Option<(Place, vk::DeviceMemory)> {
++            let summary: Vec<(u32, ImageTier, usize, u64)> = state
++                .blocks
++                .iter()
++                .map(|b| (b.memory_type, b.tier, b.live, b.placed))
++                .collect();
++            for idx in select_image_block_order(&summary, memory_type, tier) {
++                let block = &mut state.blocks[idx];
+                 if let Some(offset) = block.free.take_from(len, align, 0) {
+                     block.count(core, len, true);
+                     let place = Place {
+@@ -269,54 +327,85 @@ impl Places {
+                         offset,
+                         len,
+                     };
+-                    return Ok((place, block.memory));
++                    return Some((place, block.memory));
+                 }
+             }
+-            drop(state);
+-            let block_len = len.max(BLOCK_LEN);
+-            let allocate = vk::MemoryAllocateInfo::default()
+-                .allocation_size(block_len)
+-                .memory_type_index(memory_type);
+-            // SAFETY: `memory_type` is a non-lazy device-local type allowed by the image's
+-            // requirements with no dedicated allocation requirement; `bits` names only
+-            // `memory_type`, so no spill is attempted.
+-            let taken = unsafe {
+-                memory::allocate_spilling(
+-                    core,
+-                    MemoryClass::Private,
+-                    1u32 << memory_type,
+-                    &allocate,
+-                    block_len,
+-                    Some(Site::TextureBlock),
+-                )
+-            };
+-            let (memory, _) = match taken {
+-                Ok(made) => made,
+-                Err(Error::Limit(Limit::HostMemory { .. })) => {
+-                    return Err(Error::out_of_device_memory());
+-                }
+-                Err(error) => return Err(error),
+-            };
+-            state = lock(&self.image_blocks);
+-            let id = state.next_id;
+-            state.next_id += 1;
+-            core.counters
+-                .rise_by(Gauge::TextureBlockHeldBytes, block_len);
+-            state.blocks.push(ImagePlaceBlock {
+-                id,
+-                memory_type,
+-                memory,
+-                len: block_len,
+-                free: Ranges::new(block_len),
+-                live: 0,
+-                placed: 0,
+-            });
++            None
++        };
++        if tier != ImageTier::Large {
++            let mut state = lock(&self.image_blocks);
++            if let Some(found) = try_existing(&mut state) {
++                return Ok(found);
++            }
+         }
++        // Serialize only the slow path; lock order is strictly `image_alloc` -> `image_blocks`.
++        let _alloc = lock(&self.image_alloc);
++        if tier != ImageTier::Large {
++            let mut state = lock(&self.image_blocks);
++            if let Some(found) = try_existing(&mut state) {
++                return Ok(found);
++            }
++        }
++        let allocate = vk::MemoryAllocateInfo::default()
++            .allocation_size(block_len)
++            .memory_type_index(memory_type);
++        // SAFETY: `memory_type` is a non-lazy device-local type allowed by the image's
++        // requirements with no dedicated allocation requirement; `bits` names only
++        // `memory_type`, so no spill is attempted. `self.image_blocks` is not held here, so
++        // `free_idle_inline` -> `free_idle_image_blocks` cannot deadlock.
++        let taken = unsafe {
++            memory::allocate_spilling(
++                core,
++                MemoryClass::Private,
++                1u32 << memory_type,
++                &allocate,
++                block_len,
++                Some(Site::TextureBlock),
++            )
++        };
++        let (memory, _) = match taken {
++            Ok(made) => made,
++            Err(Error::Limit(Limit::HostMemory { .. })) => {
++                return Err(Error::out_of_device_memory());
++            }
++            Err(error) => return Err(error),
++        };
++        let mut free = Ranges::new(block_len);
++        let Some(offset) = free.take_from(len, align, 0) else {
++            // SAFETY: nothing was bound to `memory`.
++            unsafe { core.device.free_memory(memory, None) };
++            core.counters.fall(Gauge::Blocks);
++            return Err(Error::out_of_device_memory());
++        };
++        let mut state = lock(&self.image_blocks);
++        let id = state.next_id;
++        state.next_id += 1;
++        core.counters
++            .rise_by(Gauge::TextureBlockHeldBytes, block_len);
++        let mut block = ImagePlaceBlock {
++            id,
++            memory_type,
++            tier,
++            memory,
++            len: block_len,
++            free,
++            live: 0,
++            placed: 0,
++        };
++        block.count(core, len, true);
++        state.blocks.push(block);
++        let place = Place {
++            kind: PlaceKind::Image(id),
++            offset,
++            len,
++        };
++        Ok((place, memory))
+     }
+ 
+     /// Frees `place`. Where a pool block empties, it goes back to the pool. Where an image-only
+-    /// block empties, one 16 MiB reserve block per `memory_type` stays warm and any others are
+-    /// handed to the block-maker thread to free.
++    /// block empties, at most one warm reserve per `(memory_type, tier)` stays for `Small` and
++    /// `Medium` tiers; `Large` single-tenant blocks and extra idle reserves go to the
++    /// block-maker thread to free.
+     pub(crate) fn release(&self, core: &Core, place: Place) {
+         match place.kind {
+             PlaceKind::Pool(block_id) => {
+@@ -348,15 +437,15 @@ impl Places {
+                 block.count(core, place.len, false);
+                 if block.live == 0 {
+                     let mem_type = block.memory_type;
+-                    let is_unit = block.len == BLOCK_LEN;
+-                    let has_other_idle_unit = is_unit
+-                        && state.blocks.iter().enumerate().any(|(i, other)| {
++                    let tier = block.tier;
++                    let keep_warm = tier != ImageTier::Large
++                        && !state.blocks.iter().enumerate().any(|(i, other)| {
+                             i != index
+                                 && other.memory_type == mem_type
+-                                && other.len == BLOCK_LEN
++                                && other.tier == tier
+                                 && other.live == 0
+                         });
+-                    if is_unit && !has_other_idle_unit {
++                    if keep_warm {
+                         return;
+                     }
+                     let emptied = state.blocks.remove(index);
+@@ -513,3 +602,53 @@ impl Ranges {
+         &self.free
+     }
+ }
++
++#[cfg(test)]
++mod image_tier_tests {
++    use super::*;
++
++    #[test]
++    fn image_tier_segregates_small_medium_and_exact_large() {
++        assert_eq!(image_tier(1), (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN));
++        assert_eq!(
++            image_tier(IMAGE_SMALL_MAX),
++            (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN)
++        );
++        assert_eq!(
++            image_tier(IMAGE_SMALL_MAX + 1),
++            (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN)
++        );
++        assert_eq!(
++            image_tier(IMAGE_MEDIUM_MAX),
++            (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN)
++        );
++        let large_len = 11_400_000;
++        assert_eq!(image_tier(large_len), (ImageTier::Large, large_len));
++    }
++
++    #[test]
++    fn select_image_block_order_packs_fullest_active_before_idle_and_isolates_large() {
++        let blocks = [
++            (6, ImageTier::Small, 0, 0),
++            (6, ImageTier::Small, 2, 100_000),
++            (6, ImageTier::Medium, 5, 3_000_000),
++            (12, ImageTier::Small, 4, 500_000),
++            (6, ImageTier::Small, 3, 250_000),
++            (6, ImageTier::Large, 0, 0),
++        ];
++        // Active fullest first (idx 4: 250k), then active sparser (idx 1: 100k), then idle (idx 0).
++        assert_eq!(
++            select_image_block_order(&blocks, 6, ImageTier::Small),
++            vec![4, 1, 0]
++        );
++        assert_eq!(
++            select_image_block_order(&blocks, 6, ImageTier::Medium),
++            vec![2]
++        );
++        // Large blocks never share placements, even if idle.
++        assert_eq!(
++            select_image_block_order(&blocks, 6, ImageTier::Large),
++            Vec::<usize>::new()
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f44d4df666d0c7e986dc1e9e2b41f273e11c76f7..79bd91ac716db65cbc7009139eb1e4d252be0f44 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2909,6 +2909,7 @@ impl Device {
+         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
+         // memory or over a buffer's bytes.
+         let placed = matches!(source, Source::Plain);
++        let heap_own = matches!(source, Source::HeapOwn(..));
+         // Over an import in place, the import's buffer and the image's offset in it, and, for an
+         // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires.
+         let mut acquired = None;
+@@ -2976,7 +2977,9 @@ impl Device {
+         };
+         let pre_reads = plan.attachment_reads;
+         let mut is_transient = false;
+-        let tr = (placed && answered.is_none() && borrowed_index.is_none())
++        let tr = (allows_transient_plan(placed, heap_own, d.storage_mode)
++            && answered.is_none()
++            && borrowed_index.is_none())
+             .then(|| transient_plan(core, &d, usage, &shape, &plan))
+             .flatten();
+         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+@@ -6927,6 +6930,17 @@ pub(crate) fn pick_image_pool_memory_type(
+     (local != 0).then(|| local.trailing_zeros())
+ }
+ 
++/// Whether a texture may attempt a transient lazily-allocated backing (`Bind::Transient`):
++/// standalone `Source::Plain` textures, or `StorageMode::Memoryless` textures inside a heap
++/// (`Source::HeapOwn`) that otherwise allocate real physical memory via `Bind::Pooled`.
++pub(crate) fn allows_transient_plan(
++    placed: bool,
++    heap_own: bool,
++    storage_mode: StorageMode,
++) -> bool {
++    placed || (heap_own && storage_mode == StorageMode::Memoryless)
++}
++
+ /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
+ /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
+ /// with the image. `dedicated`: the device requires an allocation of its own for the image.
+@@ -12755,4 +12769,18 @@ mod explicit_in_block_tests {
+             None
+         );
+     }
++
++    #[test]
++    fn allows_transient_plan_for_plain_and_memoryless_heap_own() {
++        assert!(allows_transient_plan(true, false, StorageMode::Private));
++        assert!(allows_transient_plan(true, false, StorageMode::Memoryless));
++        assert!(allows_transient_plan(false, true, StorageMode::Memoryless));
++        assert!(!allows_transient_plan(false, true, StorageMode::Private));
++        assert!(!allows_transient_plan(false, true, StorageMode::Shared));
++        assert!(!allows_transient_plan(
++            false,
++            false,
++            StorageMode::Memoryless
++        ));
++    }
+ }

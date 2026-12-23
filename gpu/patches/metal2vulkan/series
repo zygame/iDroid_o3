@@ -94,3 +94,7 @@ Decode-padded-photo-planes-in-compute-argument-buffe.patch
 Sample-single-level-BGR10-XR-sRGB-images-in-linear-l.patch
 Runtime-support-disjoint-image-and-buffer-memory-typ.patch
 AIR-bind-program-scope-textures-and-samplers-as-para.patch
+Runtime-accept-verified-physical-page-aliases-for-no.patch
+Runtime-accept-VK_ARM_rasterization_order_attachment.patch
+Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch
+Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch

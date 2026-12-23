@@ -1,0 +1,644 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:09:29 +0000
+Subject: [PATCH] decode: coalesce consecutive render whole-outs for unshaped
+ surfaces
+
+Defer unshaped-only shape whole-out copies (when over and into are empty)
+across consecutive render encoders within a command buffer whenever a
+conservative read-only lookahead (next_render_exempt_from_whole_out) confirms
+the next render encoder references no over-cache/unshaped texture, heap,
+indirect command buffer, fence op, or unknown/malformed op. Flush deferred
+whole-outs before any non-exempt encoder, event op, command buffer split, or
+walk end, deduplicating repeated writes to the same shape.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 225 ++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   4 +
+ .../src/graphics/decode/surface_cache.rs      |  20 +-
+ .../src/graphics/decode/surface_shapes.rs     | 233 ++++++++++++++++++
+ 4 files changed, 468 insertions(+), 14 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511f4c4c8b9 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -125,7 +125,8 @@ use reims_vgpu_graphics::ops::compute::{
+ use reims_vgpu_graphics::ops::render::{
+     RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
+     RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+-    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
++    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_HEAPS, RGFX_OP_RENDER_USE_HEAPS_STAGES,
++    RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
+     RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpDrawPrimitives, RgfxOpSetVertexBuffer,
+ };
+ use reims_vgpu_graphics::ops::{
+@@ -3416,6 +3417,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let cut = (walked, clock.now_mono());
+         cb.add_completion_seen_handler(ON, parts.part_handler(place, Some(cut)))?;
+         let joins = !behind && joins_next::<P>(cb, s);
++        self.flush_deferred_whole_out(cb)?;
+         self.name_firsts();
+         match cb.split(ON)? {
+             Some(next) => {
+@@ -3570,6 +3572,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         self.laid_written.borrow_mut().clear();
+         self.shapes_written.borrow_mut().clear();
+         self.shapes_whole_out.borrow_mut().clear();
++        self.deferred_whole_out.borrow_mut().clear();
+         self.shapes_named.borrow_mut().clear();
+         self.over_caches.borrow_mut().clear();
+         self.failed.set(Failure::None);
+@@ -4298,26 +4301,82 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// buffer a texture lies over takes the shapes' writes and gives the shapes its own, so it
+     /// reads the write through any texture over the plane, as the Macs' next encoders read it
+     /// (docs/graphics-kext/dgpu-oracle.md, Q37).
+-    fn reconcile_shapes(&self, cb: &P::CommandBuffer) -> RaiseResult<()> {
++    fn reconcile_shapes(&self, cb: &P::CommandBuffer, rest: &[u8]) -> RaiseResult<()> {
+         self.slots_end();
+         let written = std::mem::take(&mut *self.encoder_shapes.borrow_mut());
+         let over = std::mem::take(&mut *self.encoder_unshaped.borrow_mut());
+-        if written.is_empty() && over.is_empty() {
++        let has_deferred = !self.deferred_whole_out.borrow().is_empty();
++        if written.is_empty() && over.is_empty() && !has_deferred {
+             return Ok(());
+         }
+-        let (failure, whole_out) = self.surface_caches.reconcile_shapes(cb, &written, &over)?;
+-        self.fail(failure);
+-        if !whole_out.is_empty() {
+-            let mut noted = self.shapes_whole_out.borrow_mut();
+-            for entry in whole_out {
+-                if !noted.contains(&entry) {
+-                    noted.push(entry);
++        let defer = over.is_empty() && self.can_defer_whole_out(rest);
++        if !defer {
++            let prior = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
++            let mut combined: Vec<(u64, ShapeRef)> = prior
++                .into_iter()
++                .filter(|(b, s)| !written.iter().any(|(wb, ws)| wb == b && ws.id() == s.id()))
++                .collect();
++            combined.extend(written);
++            let (failure, whole_out, _) =
++                self.surface_caches
++                    .reconcile_shapes(cb, &combined, &over, false)?;
++            self.fail(failure);
++            self.record_whole_out(whole_out);
++        } else if !written.is_empty() {
++            let (failure, whole_out, deferred) =
++                self.surface_caches
++                    .reconcile_shapes(cb, &written, &[], true)?;
++            self.fail(failure);
++            self.record_whole_out(whole_out);
++            if !deferred.is_empty() {
++                let mut held = self.deferred_whole_out.borrow_mut();
++                for entry in deferred {
++                    let key = (entry.0, entry.1.id());
++                    if !held.iter().any(|(b, s)| (*b, s.id()) == key) {
++                        held.push(entry);
++                    }
+                 }
+             }
+         }
+         Ok(())
+     }
+ 
++    fn record_whole_out(&self, whole_out: Vec<(u64, u64)>) {
++        if whole_out.is_empty() {
++            return;
++        }
++        let mut noted = self.shapes_whole_out.borrow_mut();
++        for entry in whole_out {
++            if !noted.contains(&entry) {
++                noted.push(entry);
++            }
++        }
++    }
++
++    fn flush_deferred_whole_out(&self, cb: &P::CommandBuffer) -> RaiseResult<()> {
++        let deferred = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
++        if deferred.is_empty() {
++            return Ok(());
++        }
++        let (failure, whole_out, _) = self
++            .surface_caches
++            .reconcile_shapes(cb, &deferred, &[], false)?;
++        self.fail(failure);
++        self.record_whole_out(whole_out);
++        Ok(())
++    }
++
++    fn can_defer_whole_out(&self, rest: &[u8]) -> bool {
++        next_render_exempt_from_whole_out(rest, |id| {
++            let Some(e) = self.entry(id) else {
++                return true;
++            };
++            e.over_cache
++                || e.unshaped.is_some()
++                || matches!(e.handle, ObjHandle::Heap(_) | ObjHandle::Icb(_))
++        })
++    }
++
+     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
+     /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
+     fn walk(
+@@ -4350,7 +4409,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
+                     if tag == RGFX_OP_ENCODER_END {
+                         self.reconcile_laid(cb)?;
+-                        self.reconcile_shapes(cb)?;
++                        self.reconcile_shapes(cb, &ops[len..])?;
+                     }
+                     if tag == RGFX_OP_ENCODER_END && len < ops.len() {
+                         self.split_here(cb, split, &ops[len..])?;
+@@ -4431,6 +4490,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         if encoder.is_some() {
+             return Err(op_fault("the op stream ended with an encoder still open"));
+         }
++        self.flush_deferred_whole_out(cb)?;
+         Ok(Ok(()))
+     }
+ 
+@@ -5159,6 +5219,149 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+     false
+ }
+ 
++/// Conservatively checks whether the next encoder in `rest` is a render encoder that cannot
++/// observe any cache buffer, unshaped texture, heap, indirect command buffer, fence, or
++/// conflicting shape on the same block, allowing a prior shape's whole-out copy to be deferred.
++fn next_render_exempt_from_whole_out(
++    mut rest: &[u8],
++    mut is_blocked_obj: impl FnMut(u64) -> bool,
++) -> bool {
++    let is_metadata = |tag: u16| {
++        matches!(
++            tag,
++            RGFX_OP_SURFACE_USE
++                | RGFX_OP_SUBMITTED
++                | RGFX_OP_SCHEDULED_WANTED
++                | RGFX_OP_SURFACE_ORDER
++                | RGFX_OP_COMMIT_ORDER
++                | RGFX_OP_GUEST_TIMES
++                | RGFX_OP_UPLOADS_WRITTEN
++        )
++    };
++    let begin_body = loop {
++        let Some((tag, body, len)) = next_op(rest) else {
++            return false;
++        };
++        rest = &rest[len..];
++        if is_metadata(tag) {
++            continue;
++        }
++        if tag != RGFX_OP_ENCODER_BEGIN_RENDER {
++            return false;
++        }
++        break body;
++    };
++    let Ok((desc, _)) = RgfxRenderPassDesc::read_from_prefix(begin_body) else {
++        return false;
++    };
++    let color_start = RGFX_RENDER_PASS_COLOR_OFFSET as usize;
++    let stride = size_of::<RgfxRenderPassColorAttachment>();
++    let Some(color_bytes) = (desc.color_count as usize).checked_mul(stride) else {
++        return false;
++    };
++    let Some(mut off) = color_start.checked_add(color_bytes) else {
++        return false;
++    };
++    for i in 0..desc.color_count as usize {
++        let at = color_start + i * stride;
++        let Some(a) = begin_body
++            .get(at..at + stride)
++            .and_then(|s| RgfxRenderPassColorAttachment::read_from_bytes(s).ok())
++        else {
++            return false;
++        };
++        if a.texture_obj_id != 0 && is_blocked_obj(a.texture_obj_id) {
++            return false;
++        }
++        if a.resolve_texture_obj_id != 0 && is_blocked_obj(a.resolve_texture_obj_id) {
++            return false;
++        }
++    }
++    if desc.flags & RGFX_PASS_FLAG_SAMPLE_POSITIONS != 0 {
++        let size = size_of::<RgfxRenderPassSamplePositions>();
++        let Some(end) = off.checked_add(size) else {
++            return false;
++        };
++        let Some(p) = begin_body
++            .get(off..end)
++            .and_then(|s| RgfxRenderPassSamplePositions::read_from_bytes(s).ok())
++            .filter(|p| p.count <= RGFX_PASS_MAX_SAMPLE_POSITIONS)
++        else {
++            return false;
++        };
++        let _ = p;
++        off = end;
++    }
++    if desc.flags & RGFX_PASS_FLAG_VISIBILITY_RESULT != 0 {
++        let size = size_of::<RgfxRenderPassVisibility>();
++        let Some(end) = off.checked_add(size) else {
++            return false;
++        };
++        let Some(v) = begin_body
++            .get(off..end)
++            .and_then(|s| RgfxRenderPassVisibility::read_from_bytes(s).ok())
++        else {
++            return false;
++        };
++        if v.buffer_obj_id != 0 && is_blocked_obj(v.buffer_obj_id) {
++            return false;
++        }
++        off = end;
++    }
++    if desc.flags & RGFX_PASS_FLAG_RATE_MAP != 0 {
++        let size = size_of::<RgfxRenderPassRateMap>();
++        let Some(end) = off.checked_add(size) else {
++            return false;
++        };
++        let Some(r) = begin_body
++            .get(off..end)
++            .and_then(|s| RgfxRenderPassRateMap::read_from_bytes(s).ok())
++        else {
++            return false;
++        };
++        if r.map_obj_id != 0 && is_blocked_obj(r.map_obj_id) {
++            return false;
++        }
++    }
++    for id in [
++        desc.depth.texture_obj_id,
++        desc.depth.resolve_texture_obj_id,
++        desc.stencil.texture_obj_id,
++        desc.stencil.resolve_texture_obj_id,
++    ] {
++        if id != 0 && is_blocked_obj(id) {
++            return false;
++        }
++    }
++    while let Some((tag, body, len)) = next_op(rest) {
++        rest = &rest[len..];
++        if tag == RGFX_OP_ENCODER_END {
++            return true;
++        }
++        if is_metadata(tag) || tag == RGFX_OP_QUEUE_BARRIER {
++            continue;
++        }
++        if op_group(tag) != RGFX_OP_GROUP_RENDER {
++            return false;
++        }
++        if matches!(
++            tag,
++            RGFX_OP_RENDER_USE_HEAPS
++                | RGFX_OP_RENDER_USE_HEAPS_STAGES
++                | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
++                | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
++                | RGFX_OP_RENDER_UPDATE_FENCE
++                | RGFX_OP_RENDER_WAIT_FOR_FENCE
++        ) {
++            return false;
++        }
++        if render::names(tag, body, &mut |id| !is_blocked_obj(id)) != Some(true) {
++            return false;
++        }
++    }
++    false
++}
++
+ /// The degradation a command buffer dealt to two threads counts where the platform keeps it
+ /// whole at a chunk's end for a reason of [`KeptWhole`] ([`kept_whole`]).
+ pub(super) const KEPT_WHOLE: &str = "two-ranges-kept-whole";
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 15a2132417df49d181a7f0ad1a6e1177fe870175..911502b0fc19f47d7c0d4a81b0e4a3565aea4f6c 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1710,6 +1710,9 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// The `(block, shape_id)` pairs whose whole extent `reconcile_shapes` already copied into
+     /// their cache's buffer during this command buffer's walk (removed if written again later).
+     shapes_whole_out: RefCell<Vec<(u64, u64)>>,
++    /// Shapes whose unshaped-buffer whole-out copy is deferred across consecutive exempt render
++    /// encoders within the current command buffer.
++    deferred_whole_out: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
+     /// The shapes, each by its block and id, whose views the command buffer being walked named so
+     /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
+     /// the walk did not see is not taken as one of these, whose access the walk judged
+@@ -2048,6 +2051,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             laid_written: RefCell::new(Vec::new()),
+             shapes_written: RefCell::new(Vec::new()),
+             shapes_whole_out: RefCell::new(Vec::new()),
++            deferred_whole_out: RefCell::new(Vec::new()),
+             shapes_named: RefCell::new(Vec::new()),
+             over_caches: RefCell::new(Vec::new()),
+             failed: Cell::new(Failure::None),
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a468344c41f70 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -6116,6 +6116,8 @@ impl<P: Platform> SurfaceCaches<P> {
+         (written, over): (&[u64], &[std::ops::Range<u64>]),
+         failed: &mut Failure,
+         whole_out: &mut Vec<(u64, u64)>,
++        defer_whole_out: bool,
++        deferred: &mut Vec<(u64, u64)>,
+     ) -> RaiseResult<Vec<P::Texture>> {
+         let since = self.dirty_since(block);
+         let Some(cache) = self.by_block.get_mut(&block) else {
+@@ -6165,7 +6167,9 @@ impl<P: Platform> SurfaceCaches<P> {
+             // OutOfMemory (the module doc, "Deferred memory"); where it refuses a command of the
+             // copy, with the internal error ("Refused copies").
+             let through = !into.is_empty() || to_buffer;
+-            if through && !cache.copy_through(MemoryFor::Reconcile) {
++            if defer_whole_out && over.is_empty() && into.is_empty() && to_buffer {
++                deferred.push((block, source));
++            } else if through && !cache.copy_through(MemoryFor::Reconcile) {
+                 *failed = Failure::OutOfMemory;
+             } else {
+                 if through {
+@@ -11817,7 +11821,8 @@ impl<P: Platform> Caches<P> {
+         cb: &P::CommandBuffer,
+         written: &[(u64, shapes::ShapeRef)],
+         over: &[(u64, std::ops::Range<u64>)],
+-    ) -> RaiseResult<(Failure, Vec<(u64, u64)>)> {
++        defer_whole_out: bool,
++    ) -> RaiseResult<(Failure, Vec<(u64, u64)>, Vec<(u64, shapes::ShapeRef)>)> {
+         let mut blocks: Vec<u64> = (written.iter().map(|(block, _)| *block))
+             .chain(over.iter().map(|(block, _)| *block))
+             .collect();
+@@ -11839,6 +11844,7 @@ impl<P: Platform> Caches<P> {
+             .collect();
+         let mut gone = Vec::new();
+         let mut whole_out = Vec::new();
++        let mut deferred_ids = Vec::new();
+         let mut failure = Failure::None;
+         {
+             let mut state = self.lock();
+@@ -11863,6 +11869,8 @@ impl<P: Platform> Caches<P> {
+                     (ids, spans),
+                     &mut failure,
+                     &mut whole_out,
++                    defer_whole_out,
++                    &mut deferred_ids,
+                 )?);
+             }
+         }
+@@ -11875,7 +11883,13 @@ impl<P: Platform> Caches<P> {
+                  release was refused: {refusal}"
+             );
+         }
+-        Ok((failure, whole_out))
++        let mut deferred = Vec::with_capacity(deferred_ids.len());
++        for (block, id) in deferred_ids {
++            if let Some((_, shape)) = written.iter().find(|(b, s)| *b == block && s.id() == id) {
++                deferred.push((block, shape.clone_ref()));
++            }
++        }
++        Ok((failure, whole_out, deferred))
+     }
+ 
+     /// The device's reset is under way, on the thread that resets it, before it waits for the
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 5ed048bfcf44aa2d8451025a24239f7f1a49cfc7..486c5a5768e070be0f513cda4a82fa4224faf8e9 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -3555,6 +3555,239 @@ mod tests {
+         assert_eq!(r.dec.caches().counts().shapes.written_back, 1);
+     }
+ 
++    fn render_begin_color(tex_obj_id: u64) -> Vec<u8> {
++        use reims_vgpu_graphics::ops::{
++            RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_RENDER_PASS_COLOR_OFFSET, RgfxOpHeader,
++            RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
++        };
++        use zerocopy::IntoBytes as _;
++        let desc = RgfxRenderPassDesc {
++            color_count: 1,
++            ..RgfxRenderPassDesc::default()
++        };
++        let color = RgfxRenderPassColorAttachment {
++            texture_obj_id: tex_obj_id,
++            load_action: 2,  // MTLLoadActionClear
++            store_action: 1, // MTLStoreActionStore
++            ..RgfxRenderPassColorAttachment::default()
++        };
++        let mut body = vec![0u8; RGFX_RENDER_PASS_COLOR_OFFSET as usize];
++        let desc_bytes = desc.as_bytes();
++        body[..desc_bytes.len()].copy_from_slice(desc_bytes);
++        body.extend_from_slice(color.as_bytes());
++        let mut out = RgfxOpHeader {
++            tag: RGFX_OP_ENCODER_BEGIN_RENDER,
++            flags: 0,
++            len: (8 + body.len()) as u32,
++        }
++        .as_bytes()
++        .to_vec();
++        out.extend_from_slice(&body);
++        out
++    }
++
++    fn raw_op(tag: u16, body: &[u8]) -> Vec<u8> {
++        use reims_vgpu_graphics::ops::RgfxOpHeader;
++        use zerocopy::IntoBytes as _;
++        let mut out = RgfxOpHeader {
++            tag,
++            flags: 0,
++            len: (8 + body.len()) as u32,
++        }
++        .as_bytes()
++        .to_vec();
++        out.extend_from_slice(body);
++        out
++    }
++
++    fn send_ops_cb(r: &mut Rig, cb_obj_id: u64, ops: &[u8]) {
++        use reims_vgpu_graphics::ops::{RGFX_COMMAND_BUFFER_OPS_OFFSET, RgfxCommandBuffer};
++        use zerocopy::{FromBytes as _, IntoBytes as _};
++        let mut msg = super::super::surface_cache::tests::surfaces_message(
++            1,
++            cb_obj_id,
++            &[(BLOCK, 0, true)],
++            false,
++        );
++        let op_bytes = msg.len() - RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len();
++        msg.extend_from_slice(ops);
++        let mut hdr = RgfxCommandBuffer::read_from_prefix(&msg).unwrap().0;
++        hdr.header.size = msg.len() as u32;
++        hdr.op_bytes = op_bytes as u64;
++        msg[..size_of::<RgfxCommandBuffer>()].copy_from_slice(hdr.as_bytes());
++        assert_eq!(r.dec.decode(&r.device, &msg).unwrap(), Ok(()));
++    }
++
++    /// Three consecutive render encoders writing the same shape while an unshaped texture over
++    /// the cache's buffer lives coalesce into a single whole-out copy at the end, with no
++    /// redundant write-back on the next command buffer.
++    #[test]
++    fn consecutive_render_encoders_coalesce_whole_out() {
++        use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_END;
++        let mut r = shaped();
++        let cache = cache_id(&r);
++        let a = texture_image(&mut r, 21, 80, (32, 8));
++        over_buffer(&mut r, 30, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mut ops = Vec::new();
++        for _ in 0..3 {
++            ops.extend_from_slice(&render_begin_color(21));
++            ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        }
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x101, &ops);
++        let calls = r.p.call_log().since(mark);
++        let (out, into) = overlaps(&calls, &[a]);
++        assert_eq!(out, [(a, texels(32, 8))], "single coalesced whole-out");
++        assert!(into.is_empty());
++        assert_eq!(written_back(&calls), [(a, cache, 0)]);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mark = r.p.call_log().mark();
++        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
++        let calls = r.p.call_log().since(mark);
++        assert!(written_back(&calls).is_empty());
++        assert_eq!(r.dec.caches().counts().shapes.written_back, 0);
++    }
++
++    /// A render encoder that binds the unshaped texture forces the prior deferred whole-out to
++    /// flush before that encoder begins.
++    #[test]
++    fn render_encoder_binding_unshaped_texture_flushes_whole_out_before_pass() {
++        use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_END;
++        use reims_vgpu_graphics::ops::render::{
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, RgfxOpSetFragmentTexture,
++        };
++        use zerocopy::IntoBytes as _;
++        let mut r = shaped();
++        let a = texture_image(&mut r, 21, 80, (32, 8));
++        over_buffer(&mut r, 30, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let bind_unshaped = RgfxOpSetFragmentTexture {
++            texture_obj_id: 30,
++            index: 0,
++        };
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        // Pass 2 touches unshaped texture 30; pass 1's whole-out must flush before pass 2.
++        ops.extend_from_slice(&render_begin_color(0));
++        ops.extend_from_slice(&raw_op(
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
++            bind_unshaped.as_bytes(),
++        ));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x101, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
++        let render_begins: Vec<usize> = calls
++            .iter()
++            .enumerate()
++            .filter_map(|(i, c)| (c.sel == "renderCommandEncoderWithDescriptor:").then_some(i))
++            .collect();
++        assert_eq!(render_begins.len(), 3);
++        let first_copy = first(&calls, TO_BUFFER);
++        assert!(
++            first_copy < render_begins[1],
++            "whole-out must precede the render pass binding the unshaped texture"
++        );
++    }
++
++    /// An intervening blit encoder, compute encoder, or event op flushes a deferred whole-out
++    /// before it executes.
++    #[test]
++    fn intervening_blit_or_compute_or_event_flushes_whole_out_before_it() {
++        use reims_vgpu_graphics::ops::{
++            RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_END,
++            RGFX_OP_SIGNAL_EVENT, RgfxComputePassDesc, RgfxOpEvent,
++        };
++        use reims_vgpu_graphics::wire::{
++            RGFX_CMD_EVENT_CREATE, RgfxMsgHeader, RgfxObjectCreate,
++        };
++        use zerocopy::IntoBytes as _;
++
++        // Blit encoder
++        let mut r = shaped();
++        let a = texture_image(&mut r, 21, 80, (32, 8));
++        over_buffer(&mut r, 30, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x101, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Compute encoder
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&raw_op(
++            RGFX_OP_ENCODER_BEGIN_COMPUTE,
++            RgfxComputePassDesc::default().as_bytes(),
++        ));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x102, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 4);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Event signal
++        let event_create = RgfxObjectCreate {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_EVENT_CREATE,
++                size: size_of::<RgfxObjectCreate>() as u32,
++                seqno: 0,
++            },
++            obj_id: 50,
++        };
++        assert_eq!(
++            r.dec.decode(&r.device, event_create.as_bytes()).unwrap(),
++            Ok(())
++        );
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&raw_op(
++            RGFX_OP_SIGNAL_EVENT,
++            RgfxOpEvent {
++                event_obj_id: 50,
++                value: 1,
++            }
++            .as_bytes(),
++        ));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x103, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 6);
++    }
++
+     /// While a texture over the cache's buffer itself lives, a command buffer that uses the cache
+     /// has the dirty shapes copied into the buffer before it runs, as a video one does, so its
+     /// reads through that texture see their writes: here a write no encoder's end copied, one the

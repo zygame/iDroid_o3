@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:19:01 +0000
+Subject: [PATCH] Runtime: accept VK_ARM_rasterization_order_attachment_access
+ in floor
+
+Fall back to VK_ARM_rasterization_order_attachment_access when the EXT name is absent, as both share identical feature structs, sType, and flag bits. Map the ARM name to ExtRasterizationOrderAttachmentAccess in shader_extension to match the translator's Khronos reader, and enable only the matched extension.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/floor.rs      | 28 ++++++--
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 64 +++++++++++++++++++
+ 2 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078dbf04b92ee 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -266,6 +266,23 @@ const _: () = {
+ pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+     &[ash::ext::rasterization_order_attachment_access::NAME];
+ 
++/// Promoted ARM predecessor of `VK_EXT_rasterization_order_attachment_access`, with binary-identical
++/// feature struct, `sType`, subpass flag, and blend-state flag.
++pub(crate) const RASTER_ORDER_ARM_NAME: &CStr = c"VK_ARM_rasterization_order_attachment_access";
++
++/// Picks the rasterization-order attachment access extension to query and enable: prefers the EXT
++/// name when both are listed so only one extension is ever enabled.
++pub(crate) fn raster_order_extension(mut listed: impl FnMut(&CStr) -> bool) -> Option<&'static CStr> {
++    let ext = ash::ext::rasterization_order_attachment_access::NAME;
++    if listed(ext) {
++        Some(ext)
++    } else if listed(RASTER_ORDER_ARM_NAME) {
++        Some(RASTER_ORDER_ARM_NAME)
++    } else {
++        None
++    }
++}
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -375,7 +392,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::KhrMaintenance8)
+     } else if name == ash::ext::line_rasterization::NAME {
+         Some(VkExtension::ExtLineRasterization)
+-    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
++    } else if name == ash::ext::rasterization_order_attachment_access::NAME
++        || name == RASTER_ORDER_ARM_NAME
++    {
+         Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
+     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+@@ -1800,7 +1819,7 @@ unsafe fn query(
+         let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+-        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
++        let raster_order_listed = raster_order_extension(listed).is_some();
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+         let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
+         let fault_listed = listed(ash::ext::device_fault::NAME);
+@@ -2102,8 +2121,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
+     // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+     // cannot take input usage.
++    let raster_order_ext = raster_order_extension(&listed);
+     let raster_order = !tile_image_color_read
+-        && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
++        && raster_order_ext.is_some()
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+         for feature in RASTER_ORDER {
+@@ -2196,7 +2216,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     .filter(|&&extension| listed(extension)),
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+-            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
++            .chain(raster_order_ext.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 47c20c3041701ebdeaa297377306759fddd5455a..1b12323ab8dca8956519d9fa833390940ef6a782 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -3503,3 +3503,67 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+         .extensions
+         .contains(&ash::ext::shader_tile_image::NAME));
+ }
++
++#[test]
++fn arm_rasterization_order_extension_fallback() {
++    use crate::floor::{raster_order_extension, RASTER_ORDER_ARM_NAME};
++    use metal2vulkan::device::{VkExtension, VkFeature};
++
++    let ext = ash::ext::rasterization_order_attachment_access::NAME;
++    assert_eq!(raster_order_extension(|n| n == ext), Some(ext));
++    assert_eq!(
++        raster_order_extension(|n| n == RASTER_ORDER_ARM_NAME),
++        Some(RASTER_ORDER_ARM_NAME)
++    );
++    assert_eq!(
++        raster_order_extension(|n| n == ext || n == RASTER_ORDER_ARM_NAME),
++        Some(ext)
++    );
++    assert_eq!(raster_order_extension(|_| false), None);
++
++    let mut device = at_the_floor();
++    device.extensions.push(RASTER_ORDER_ARM_NAME.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(caps.raster_order);
++    assert!(caps.extensions.contains(&RASTER_ORDER_ARM_NAME));
++    assert!(!caps.extensions.contains(&ext));
++    assert_eq!(
++        caps.features
++            .raster_order
++            .rasterization_order_color_attachment_access,
++        vk::TRUE
++    );
++    let enables = crate::floor::shader_enables(&caps);
++    assert!(enables
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    assert!(enables
++        .extensions
++        .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
++
++    // Coherent accelerated shader_tile_image disables raster_order even with ARM extension.
++    device
++        .extensions
++        .extend((ATTACHMENT_READ_EXTENSIONS.iter()).map(|&name| name.to_owned()));
++    for feature in ATTACHMENT_READS {
++        *(feature.field)(&mut device.features) = vk::TRUE;
++    }
++    device
++        .extensions
++        .push(ash::ext::shader_tile_image::NAME.to_owned());
++    device
++        .features
++        .tile_image
++        .shader_tile_image_color_read_access = vk::TRUE;
++    device
++        .tile_image
++        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
++    let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(tiled.tile_image_color_read);
++    assert!(!tiled.raster_order);
++    assert!(!tiled.extensions.contains(&RASTER_ORDER_ARM_NAME));
++}
