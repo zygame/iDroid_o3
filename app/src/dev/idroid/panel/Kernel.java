@@ -95,7 +95,7 @@ final class Kernel {
 
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
+        if (!Device.current(c).iphone() || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
@@ -107,7 +107,7 @@ final class Kernel {
             Gpu.Probe probe = Gpu.probe(c);
             if (probe.cpuRendering())
                 throw new IOException(c.getString(!Gpu.supportsHost() ? R.string.gpu_required_android
-                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
+                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.current(c), false)));
         }
         offline(c);
         return boot(c, true);
@@ -152,7 +152,7 @@ final class Kernel {
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         boolean carPlay = BootStats.takeCarPlay(extra);
         boolean wirelessIap = BootStats.takeCarPlayBluetooth(extra);
-        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
+        if (!device.iphone()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
@@ -162,7 +162,7 @@ final class Kernel {
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
-        if (device == Device.PHONE && program.isEmpty() && panelEnabled(extra, panelSocket))
+        if (device.iphone() && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -200,8 +200,8 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device == Device.PHONE
+        boolean camera = !device.iphone() || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileoSetting = !safe && device.iphone()
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
@@ -629,7 +629,7 @@ final class Kernel {
     /** Accept a delayed package reboot only while its original guest boot still owns it. */
     static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
         synchronized (bootLock) {
-            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+            if (generation != expectedGeneration || !Device.current(c).iphone()
                     || !hasFirmware(c)) return false;
             ++generation;  // claim the request before an end watcher can advance this boot
         }
@@ -640,7 +640,7 @@ final class Kernel {
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
     static synchronized boolean restartWaitingPhone(Context c, BootStats expected) {
         if (expected == null || expected != stats || process == null || process != expected.child
-                || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
+                || !Device.current(c).iphone() || !hasFirmware(c)) return false;
         String report = BootDiagnostics.summary(c, expected);
         if (expected.waiting(android.os.SystemClock.elapsedRealtime()) == null || HomeReady.isSince(c, 0))
             return false;
