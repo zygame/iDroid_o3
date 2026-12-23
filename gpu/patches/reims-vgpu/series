@@ -58,3 +58,4 @@ bundle-include-the-padded-photo-plane-format-in-text.patch
 rt_platform-warn-once-on-first-host-pointer-import-r.patch
 surface_cache-keep-shapes-clean-after-whole-out-into.patch
 decode-coalesce-consecutive-render-whole-outs-for-un.patch
+diag1498-count-import-refusal-paths-and-whole-out-bl.patch

@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Wed, 23 Dec 2026 11:30:12 +0000
+Subject: [PATCH] Runtime: diag1498 diagnostics for XRing O3 import, pool and
+ floor
+
+Diagnostics only for build 1498 on the Xiaomi 18 Fold (XRing O3, Mali):
+unconditional diag1498 eprintln lines and relaxed-atomic counters, no
+behaviour change.
+
+- device: the floor decision line is no longer gated on M2V_DUMP_SPIRV
+  and names the enabled raster-order extension and feature values; a new
+  import-gate line prints non_coherent_host_import, the alias probe
+  result (default where the gate is false), driver, coherence and the
+  host memory-type bitmaps.
+- floor: decide_under prints the raw inputs Capabilities does not keep:
+  listed/chosen raster-order extension (EXT vs ARM), the three reported
+  rasterizationOrder* features, tile-image sub-conditions and the
+  feedback-loop sub-conditions.
+- import: host_type_for refusals print their bitmaps (first four, then
+  counted); the alias probe prints why it answered as it did.
+- memory: a rejected host-import mapping prints mapping presence, the
+  mapped-minus-caller gap and the alias flag (first four, then counted);
+  idle_step passes, both free_idle_image_blocks call sites and the
+  Loose::ImageBlock queue depth/peak are counted.
+- places: release() block-id misses are counted per set, and a pool
+  snapshot (tier x memory type blocks/idle/held/placed/live, plus the
+  pool set and every counter above) prints at most every 10 s, or when
+  held bytes grow by 64 MiB, from new-block, free-idle and release-loose
+  call sites holding no lock.
+
+Verified: cargo check --target aarch64-linux-android
+-p metal2vulkan-runtime passes. The one_path scan no longer flags the
+diag1498 lines (ALLOWED updated); it still flags the pre-existing
+driver-identity lines of the earlier XRing patches.
+
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  70 ++++--
+ crates/metal2vulkan-runtime/src/diag1498.rs   | 208 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  32 +++
+ crates/metal2vulkan-runtime/src/import.rs     |  82 +++++--
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/memory.rs     |  30 ++-
+ crates/metal2vulkan-runtime/src/places.rs     | 102 ++++++++-
+ .../src/tests/one_path.rs                     |   8 +-
+ 8 files changed, 496 insertions(+), 37 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/diag1498.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 02d5dbb3dedbac0bb04ed93ce6aba49aac64a647..03a21c86ef1f4d25f11314e955d8b01085024a17 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1309,20 +1309,48 @@ impl Device {
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+-        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+-            eprintln!(
+-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
+-                driver_id,
+-                driver_version,
+-                capabilities.feedback_loop,
+-                capabilities.render_pass_inputs(),
+-                capabilities.tile_image_color_read,
+-                capabilities.raster_order,
+-                adreno_two_subpasses,
+-                capabilities.driver_bugs.len(),
+-                capabilities.driver_bugs
+-            );
+-        }
++        // diag1498: unconditional, so a device log always shows the floor decision. The
++        // raster-order extension named here is the one device creation enabled (none where
++        // `raster_order` is false) and the feature values are the enabled ones; the raw
++        // reported values and the listed names print from `floor::decide_under`.
++        let raster_ext_enabled = capabilities
++            .extensions
++            .iter()
++            .find(|name| {
++                **name == ash::ext::rasterization_order_attachment_access::NAME
++                    || **name == crate::floor::RASTER_ORDER_ARM_NAME
++            })
++            .map(|name| name.to_string_lossy().into_owned());
++        eprintln!(
++            "diag1498 device driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} raster_order_all={} raster_ext_enabled={:?} raster_feat_enabled_color={} raster_feat_enabled_depth={} raster_feat_enabled_stencil={} tile_feat_enabled_color={} adreno_two_subpasses={} driver_bugs={} ({:?})",
++            driver_id,
++            driver_version,
++            capabilities.feedback_loop,
++            capabilities.render_pass_inputs(),
++            capabilities.tile_image_color_read,
++            capabilities.raster_order,
++            capabilities.raster_order && arm_proprietary,
++            raster_ext_enabled,
++            capabilities
++                .features
++                .raster_order
++                .rasterization_order_color_attachment_access,
++            capabilities
++                .features
++                .raster_order
++                .rasterization_order_depth_attachment_access,
++            capabilities
++                .features
++                .raster_order
++                .rasterization_order_stencil_attachment_access,
++            capabilities
++                .features
++                .tile_image
++                .shader_tile_image_color_read_access,
++            adreno_two_subpasses,
++            capabilities.driver_bugs.len(),
++            capabilities.driver_bugs
++        );
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+         // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+         // Point of Coherency covers all virtual aliases of the same physical page (including
+@@ -1341,6 +1369,20 @@ impl Device {
+             imports.non_coherent_host_import_alias =
+                 unsafe { crate::import::probe_non_coherent_host_import_alias(&device, &imports) };
+         }
++        // diag1498: the import gate as decided, alias at its default where the gate is false.
++        eprintln!(
++            "diag1498 import-gate non_coherent_host_import={} alias={} driver_id={} coherence={} arm_proprietary={} host_ext={} min_imported_host_pointer_alignment={:?} coherent_bits=0x{:08x} host_visible_bits=0x{:08x} host_cached_bits=0x{:08x}",
++            imports.non_coherent_host_import,
++            imports.non_coherent_host_import_alias,
++            driver_id,
++            coherence.is_some(),
++            arm_proprietary,
++            imports.host.is_some(),
++            imports.host.as_ref().map(|(_, alignment)| *alignment),
++            imports.coherent,
++            imports.host_visible,
++            imports.host_cached,
++        );
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+diff --git a/crates/metal2vulkan-runtime/src/diag1498.rs b/crates/metal2vulkan-runtime/src/diag1498.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ed5f9fa0a28bdc2ac93cab83928a2d3b44548f9
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/diag1498.rs
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! diag1498: unconditional diagnostics for the XRing O3 (Xiaomi 18 Fold / Mali) bring-up build
++//! 1498. Host-import gating, the raster-order floor decision and texture-pool growth are counted
++//! in relaxed atomics and printed with `eprintln!` under the `diag1498` prefix, so a device log
++//! shows them without any environment gate. Diagnostics only: nothing here chooses a path, and
++//! removing the module and its call sites restores the previous behaviour exactly.
++
++use crate::places::Places;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// How many refusals of one kind print in full before only the count in pool snapshots speaks.
++const PRINT_FIRST: u64 = 4;
++
++/// The least host time between two pool snapshots, in nanoseconds, unless the held bytes grow by
++/// [`SNAPSHOT_GROWTH`] first: a 12-minute run prints dozens of snapshots, never a flood.
++const SNAPSHOT_INTERVAL_NANOS: u64 = 10_000_000_000;
++
++/// Held-byte growth since the last printed snapshot that prints the next one at once.
++const SNAPSHOT_GROWTH: u64 = 64 * 1024 * 1024;
++
++static HOST_TYPE_NONE: AtomicU64 = AtomicU64::new(0);
++static MAPPING_REJECTED: AtomicU64 = AtomicU64::new(0);
++static IDLE_AT: AtomicU64 = AtomicU64::new(0);
++static IDLE_SHORT: AtomicU64 = AtomicU64::new(0);
++static IDLE_QUIET: AtomicU64 = AtomicU64::new(0);
++/// Per `free_idle_image_blocks` call site (idle step, inline pressure pass): calls, blocks
++/// freed, bytes freed.
++static FREE_IDLE_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++static FREE_IDLE_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++static FREE_IDLE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++/// `Loose::ImageBlock` entries waiting for the block-maker thread, and their peaks.
++static LOOSE_QUEUED_BLOCKS: AtomicU64 = AtomicU64::new(0);
++static LOOSE_QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
++static LOOSE_PEAK_BLOCKS: AtomicU64 = AtomicU64::new(0);
++static LOOSE_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
++/// `Places::release` calls whose block id was not found, per block set, and their bytes.
++static RELEASE_MISSING_POOL: AtomicU64 = AtomicU64::new(0);
++static RELEASE_MISSING_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
++static RELEASE_MISSING_IMAGE: AtomicU64 = AtomicU64::new(0);
++static RELEASE_MISSING_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
++/// The last pool snapshot printed: its host time and the total held bytes it showed.
++static SNAPSHOT_AT: AtomicU64 = AtomicU64::new(0);
++static SNAPSHOT_HELD: AtomicU64 = AtomicU64::new(0);
++
++/// Which call site of `Places::free_idle_image_blocks` a count belongs to.
++#[derive(Clone, Copy)]
++pub(crate) enum FreeIdleSite {
++    /// The idle rule's step (`memory::idle_step`, `Pass::Quiet` or `Pass::Short`).
++    IdleStep,
++    /// The pressure pass of an allocation that failed (`memory::free_idle_inline`).
++    Inline,
++}
++
++impl FreeIdleSite {
++    fn index(self) -> usize {
++        match self {
++            FreeIdleSite::IdleStep => 0,
++            FreeIdleSite::Inline => 1,
++        }
++    }
++}
++
++/// One `host_type_for` refusal: the first few print their bitmaps, every one counts.
++pub(crate) fn host_type_none(
++    offered: u32,
++    listed: u32,
++    coherent: u32,
++    host_visible: u32,
++    host_cached: u32,
++    allow_non_coherent: bool,
++) {
++    let count = HOST_TYPE_NONE.fetch_add(1, Relaxed) + 1;
++    if count <= PRINT_FIRST {
++        eprintln!(
++            "diag1498 host-type-none count={count} offered=0x{offered:08x} listed=0x{listed:08x} \
++             coherent=0x{coherent:08x} host_visible=0x{host_visible:08x} \
++             host_cached=0x{host_cached:08x} allow_non_coherent={allow_non_coherent} \
++             offered_listed=0x{:08x} offered_listed_coherent=0x{:08x} \
++             offered_listed_visible=0x{:08x} offered_listed_cached=0x{:08x}",
++            offered & listed,
++            offered & listed & coherent,
++            offered & listed & host_visible,
++            offered & listed & host_visible & host_cached,
++        );
++    }
++}
++
++/// One host-import mapping rejection (`host_import_mapping_ok` false, the import undone): the
++/// first few print whether the mapping was missing or an unverified alias, and the pointer gap.
++pub(crate) fn mapping_rejected(
++    mapping_present: bool,
++    caller: usize,
++    mapped: usize,
++    alias_verified: bool,
++    len: u64,
++    memory_type: u32,
++) {
++    let count = MAPPING_REJECTED.fetch_add(1, Relaxed) + 1;
++    if count <= PRINT_FIRST {
++        eprintln!(
++            "diag1498 import-mapping-rejected count={count} mapping_present={mapping_present} \
++             caller=0x{caller:x} mapped=0x{mapped:x} mapped_minus_caller={} \
++             alias_verified={alias_verified} len={len} memory_type={memory_type}",
++            (mapped as i128) - (caller as i128),
++        );
++    }
++}
++
++/// One `idle_step` call, by its pass: 0 `At`, 1 `Short`, 2 `Quiet`.
++pub(crate) fn idle_step(pass: usize) {
++    match pass {
++        0 => &IDLE_AT,
++        1 => &IDLE_SHORT,
++        _ => &IDLE_QUIET,
++    }
++    .fetch_add(1, Relaxed);
++}
++
++/// One `free_idle_image_blocks` call from `site`, which freed `blocks` blocks of `bytes`.
++pub(crate) fn free_idle(site: FreeIdleSite, blocks: usize, bytes: u64) {
++    let index = site.index();
++    FREE_IDLE_CALLS[index].fetch_add(1, Relaxed);
++    FREE_IDLE_BLOCKS[index].fetch_add(blocks as u64, Relaxed);
++    FREE_IDLE_BYTES[index].fetch_add(bytes, Relaxed);
++}
++
++/// A `Loose::ImageBlock` of `bytes` joined the block-maker thread's queue.
++pub(crate) fn loose_queued(bytes: u64) {
++    let blocks = LOOSE_QUEUED_BLOCKS.fetch_add(1, Relaxed) + 1;
++    let queued = LOOSE_QUEUED_BYTES.fetch_add(bytes, Relaxed) + bytes;
++    LOOSE_PEAK_BLOCKS.fetch_max(blocks, Relaxed);
++    LOOSE_PEAK_BYTES.fetch_max(queued, Relaxed);
++}
++
++/// A queued `Loose::ImageBlock` of `bytes` left the queue to be freed.
++pub(crate) fn loose_taken(bytes: u64) {
++    LOOSE_QUEUED_BLOCKS.fetch_sub(1, Relaxed);
++    LOOSE_QUEUED_BYTES.fetch_sub(bytes, Relaxed);
++}
++
++/// A `Places::release` of `bytes` found no block with its id (`image`: the image-only set, else
++/// the pool set).
++pub(crate) fn release_missing(image: bool, bytes: u64) {
++    let (count, total) = match image {
++        true => (&RELEASE_MISSING_IMAGE, &RELEASE_MISSING_IMAGE_BYTES),
++        false => (&RELEASE_MISSING_POOL, &RELEASE_MISSING_POOL_BYTES),
++    };
++    count.fetch_add(1, Relaxed);
++    total.fetch_add(bytes, Relaxed);
++}
++
++/// Prints a pool snapshot where one is due: the first, one per [`SNAPSHOT_INTERVAL_NANOS`], or
++/// one when the held bytes grew by [`SNAPSHOT_GROWTH`] since the last printed. Callers hold no
++/// pool or places lock; `reason` names the call site that noticed.
++pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
++    let now = crate::host_time();
++    let last = SNAPSHOT_AT.load(Relaxed);
++    let due_by_time = last == 0 || now.saturating_sub(last) >= SNAPSHOT_INTERVAL_NANOS;
++    // The snapshot itself takes the places locks, so it is only read where a print is possible:
++    // by time, or on a call site that just grew the pool (a new block), where growth is checked.
++    if !due_by_time && reason != "new-block" {
++        return;
++    }
++    let snapshot = places.diag_snapshot();
++    let held = snapshot.held_bytes();
++    let grew = held >= SNAPSHOT_HELD.load(Relaxed).saturating_add(SNAPSHOT_GROWTH);
++    if !due_by_time && !grew {
++        return;
++    }
++    // One printer per interval: the loser of the race leaves the next snapshot to the winner.
++    if SNAPSHOT_AT
++        .compare_exchange(last, now, Relaxed, Relaxed)
++        .is_err()
++    {
++        return;
++    }
++    SNAPSHOT_HELD.store(held, Relaxed);
++    eprintln!(
++        "diag1498 pool reason={reason} host_type_none={} mapping_rejected={} \
++         idle_at={} idle_short={} idle_quiet={} \
++         freeidle_idle_calls={} freeidle_idle_blocks={} freeidle_idle_bytes={} \
++         freeidle_inline_calls={} freeidle_inline_blocks={} freeidle_inline_bytes={} \
++         loose_image_queued_blocks={} loose_image_queued_bytes={} \
++         loose_image_peak_blocks={} loose_image_peak_bytes={} \
++         release_missing_pool={} release_missing_pool_bytes={} \
++         release_missing_image={} release_missing_image_bytes={} {}",
++        HOST_TYPE_NONE.load(Relaxed),
++        MAPPING_REJECTED.load(Relaxed),
++        IDLE_AT.load(Relaxed),
++        IDLE_SHORT.load(Relaxed),
++        IDLE_QUIET.load(Relaxed),
++        FREE_IDLE_CALLS[0].load(Relaxed),
++        FREE_IDLE_BLOCKS[0].load(Relaxed),
++        FREE_IDLE_BYTES[0].load(Relaxed),
++        FREE_IDLE_CALLS[1].load(Relaxed),
++        FREE_IDLE_BLOCKS[1].load(Relaxed),
++        FREE_IDLE_BYTES[1].load(Relaxed),
++        LOOSE_QUEUED_BLOCKS.load(Relaxed),
++        LOOSE_QUEUED_BYTES.load(Relaxed),
++        LOOSE_PEAK_BLOCKS.load(Relaxed),
++        LOOSE_PEAK_BYTES.load(Relaxed),
++        RELEASE_MISSING_POOL.load(Relaxed),
++        RELEASE_MISSING_POOL_BYTES.load(Relaxed),
++        RELEASE_MISSING_IMAGE.load(Relaxed),
++        RELEASE_MISSING_IMAGE_BYTES.load(Relaxed),
++        snapshot.describe(),
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 8334ba12669f89ead4c52e6acf9078dbf04b92ee..748b282d6bd1ab1a7a741523c2cc6e1ce55f838c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -2130,6 +2130,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    // diag1498: the floor decision with its raw inputs, which `Capabilities` does not keep:
++    // the listed raster-order names and the one chosen, the three reported
++    // `rasterizationOrder*` features, and the tile-image and feedback-loop sub-conditions.
++    eprintln!(
++        "diag1498 floor feedback_loop={feedback_loop} tile_image_color_read={tile_image_color_read} raster_order={raster_order} render_pass_inputs={} raster_ext_listed_ext={} raster_ext_listed_arm={} raster_ext_chosen={:?} raster_feat_raw_color={} raster_feat_raw_depth={} raster_feat_raw_stencil={} tile_ext_listed={} tile_feat_raw_color={} tile_feat_raw_depth={} tile_feat_raw_stencil={} tile_coherent_read_accelerated={} feedback_ext_listed_layout={} feedback_ext_listed_dynamic={} feedback_ext_listed_local_read={} feedback_feat_raw_layout={} feedback_feat_raw_dynamic={} feedback_feat_raw_local_read={}",
++        !feedback_loop || (raster_order && !tile_image_color_read),
++        listed(ash::ext::rasterization_order_attachment_access::NAME),
++        listed(RASTER_ORDER_ARM_NAME),
++        raster_order_ext.map(|name| name.to_string_lossy().into_owned()),
++        reported
++            .raster_order
++            .rasterization_order_color_attachment_access,
++        reported
++            .raster_order
++            .rasterization_order_depth_attachment_access,
++        reported
++            .raster_order
++            .rasterization_order_stencil_attachment_access,
++        TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name)),
++        reported.tile_image.shader_tile_image_color_read_access,
++        reported.tile_image.shader_tile_image_depth_read_access,
++        reported.tile_image.shader_tile_image_stencil_read_access,
++        device.tile_image.shader_tile_image_coherent_read_accelerated,
++        listed(ash::ext::attachment_feedback_loop_layout::NAME),
++        listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME),
++        listed(ash::khr::dynamic_rendering_local_read::NAME),
++        reported.feedback_loop.attachment_feedback_loop_layout,
++        reported
++            .feedback_loop_dynamic
++            .attachment_feedback_loop_dynamic_state,
++        reported.local_read.dynamic_rendering_local_read,
++    );
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ceda5df5bd 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -725,15 +725,28 @@ pub(crate) fn host_type_for(
+     if let Some(index) = host_type(offered, listed, coherent) {
+         return Some((index, false));
+     }
+-    if !allow_non_coherent {
+-        return None;
+-    }
+-    let cached = offered & listed & host_visible & host_cached;
+-    if cached != 0 {
+-        return Some((cached.trailing_zeros(), true));
++    let chosen = if !allow_non_coherent {
++        None
++    } else {
++        let cached = offered & listed & host_visible & host_cached;
++        if cached != 0 {
++            Some((cached.trailing_zeros(), true))
++        } else {
++            let visible = offered & listed & host_visible;
++            (visible != 0).then(|| (visible.trailing_zeros(), true))
++        }
++    };
++    if chosen.is_none() {
++        crate::diag1498::host_type_none(
++            offered,
++            listed,
++            coherent,
++            host_visible,
++            host_cached,
++            allow_non_coherent,
++        );
+     }
+-    let visible = offered & listed & host_visible;
+-    (visible != 0).then(|| (visible.trailing_zeros(), true))
++    chosen
+ }
+ 
+ /// Whether a `vkMapMemory` pointer `mapped` for a non-coherent `HOST_ALLOCATION_EXT` import is
+@@ -788,6 +801,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+         return false;
+     }
+     let Some((host_ext, min_align)) = imports.host.as_ref() else {
++        eprintln!("diag1498 import-probe result=false reason=no-host-extension");
+         return false;
+     };
+     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+@@ -840,20 +854,30 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+     .result()
+     .is_err()
+     {
++        eprintln!("diag1498 import-probe result=false reason=host-pointer-properties-error");
+         return false;
+     }
+     let needs = requirements(device, probe_len, handle, false);
+     if needs.size > probe_len {
++        eprintln!(
++            "diag1498 import-probe result=false reason=requirements-size needs_size={} probe_len={probe_len}",
++            needs.size
++        );
+         return false;
+     }
+-    let Some((index, true)) = host_type_for(
++    let chosen = host_type_for(
+         props.memory_type_bits,
+         needs.memory_type_bits,
+         imports.coherent,
+         imports.host_visible,
+         imports.host_cached,
+         true,
+-    ) else {
++    );
++    let Some((index, true)) = chosen else {
++        eprintln!(
++            "diag1498 import-probe result=false reason=no-non-coherent-type chosen={chosen:?} offered=0x{:08x} listed=0x{:08x}",
++            props.memory_type_bits, needs.memory_type_bits
++        );
+         return false;
+     };
+     let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+@@ -866,22 +890,48 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+         .push_next(&mut import_info)
+         .push_next(&mut flags);
+     // SAFETY: `ptr` is live and meets `min_align`, `index` is valid for `handle` and `needs`.
+-    let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
+-        return false;
++    let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
++        Ok(memory) => memory,
++        Err(result) => {
++            eprintln!(
++                "diag1498 import-probe result=false reason=allocate-error result={result:?} index={index}"
++            );
++            return false;
++        }
+     };
+     guard.memory = Some(memory);
+     // SAFETY: `memory` is host-visible, not yet mapped, and `probe_len` is its full size.
+-    let Ok(mapped) = (unsafe { device.map_memory(memory, 0, probe_len, vk::MemoryMapFlags::empty()) })
+-    else {
+-        return false;
++    let mapped = match unsafe {
++        device.map_memory(memory, 0, probe_len, vk::MemoryMapFlags::empty())
++    } {
++        Ok(mapped) => mapped,
++        Err(result) => {
++            eprintln!(
++                    "diag1498 import-probe result=false reason=map-error result={result:?} index={index}"
++                );
++            return false;
++        }
+     };
+     guard.mapped = true;
+     if mapped.is_null() || mapped == ptr {
++        eprintln!(
++            "diag1498 import-probe result=false reason={} index={index} caller={ptr:p} mapped={mapped:p}",
++            if mapped.is_null() {
++                "mapped-null"
++            } else {
++                "mapped-in-place"
++            }
++        );
+         return false;
+     }
+     // SAFETY: both `ptr` and `mapped` are mapped writable for at least `size_of::<u64>()` bytes,
+     // aligned to page boundaries, and `memory` is the live allocation mapped at `mapped`.
+-    unsafe { crate::readback::host_import_alias_roundtrip(device, memory, ptr, mapped) }
++    let roundtrip =
++        unsafe { crate::readback::host_import_alias_roundtrip(device, memory, ptr, mapped) };
++    eprintln!(
++        "diag1498 import-probe result={roundtrip} reason=alias-roundtrip index={index} caller={ptr:p} mapped={mapped:p}"
++    );
++    roundtrip
+ }
+ 
+ /// Non-Unix fallback: no `mmap`-based alias probe.
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 10b00ebb35bffdf15a7dd03686549a03904fed8b..146d24a2a4c04f8db253c0317b440087894a6100 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -27,6 +27,7 @@ mod d3d11;
+ mod depth_stencil;
+ mod device;
+ mod dgc;
++mod diag1498;
+ mod driver_bugs;
+ mod driver_guard;
+ mod encoder;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d301778dd 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2644,6 +2644,9 @@ impl Pool {
+     /// Nothing uses the memory or the buffer, and nothing will: no GPU work that used them is
+     /// pending, and what was bound to the memory but the buffer is destroyed.
+     pub(crate) unsafe fn give_back_loose(&self, loose: Loose) {
++        if let Loose::ImageBlock { bytes, .. } = loose {
++            crate::diag1498::loose_queued(bytes);
++        }
+         // Counted before the block-maker thread can take it, so the gauges never fall first.
+         self.counters.rise(Gauge::ReleasesWaiting);
+         self.counters.given_back(loose.bytes());
+@@ -3219,6 +3222,9 @@ pub(crate) fn run(core: Arc<Core>) {
+                 break 'given true;
+             }
+             if let Some(loose) = state.loose.pop_front() {
++                if let Loose::ImageBlock { bytes, .. } = loose {
++                    crate::diag1498::loose_taken(bytes);
++                }
+                 let free = Freeing::begin(pool, &mut state);
+                 drop(state);
+                 let bytes = loose.bytes();
+@@ -3472,6 +3478,11 @@ fn idle_step<'a>(
+     pass: Pass,
+     held: &mut bool,
+ ) -> (MutexGuard<'a, State>, Idle) {
++    crate::diag1498::idle_step(match pass {
++        Pass::At(_) => 0,
++        Pass::Short => 1,
++        Pass::Quiet => 2,
++    });
+     let pool = &core.pool;
+     let mut wake = Wake::default();
+     match (core.indirect.as_ref()).and_then(|indirect| indirect.due(pass)) {
+@@ -3556,7 +3567,9 @@ fn idle_step<'a>(
+         // before the region's look at the completed work, as `ripe` stores it.
+         drop(state);
+         if matches!(pass, Pass::Quiet | Pass::Short) {
+-            let freed_images = core.places.free_idle_image_blocks(core);
++            let freed_images = core
++                .places
++                .free_idle_image_blocks(core, crate::diag1498::FreeIdleSite::IdleStep);
+             if freed_images > 0 {
+                 pool.frees_done
+                     .fetch_add(freed_images as u64, Ordering::Relaxed);
+@@ -3648,7 +3661,9 @@ impl Drop for Freeing<'_> {
+ /// runs with the pool's lock dropped ([`idle_step`]).
+ fn free_idle_inline(core: &Core) {
+     let _paced = Paced::here(core);
+-    let freed = core.places.free_idle_image_blocks(core);
++    let freed = core
++        .places
++        .free_idle_image_blocks(core, crate::diag1498::FreeIdleSite::Inline);
+     if freed > 0 {
+         core.pool.frees_done.fetch_add(freed as u64, Ordering::Relaxed);
+     }
+@@ -4123,6 +4138,14 @@ pub(crate) unsafe fn import(
+                 core.imports.non_coherent_host_import_alias,
+             )
+         }) {
++            crate::diag1498::mapping_rejected(
++                mapping.is_some(),
++                mapping.map_or(0, |m| m.get().as_ptr() as usize),
++                mapped as usize,
++                core.imports.non_coherent_host_import_alias,
++                len,
++                info.memory_type_index,
++            );
+             // SAFETY: `memory` was just mapped above and nothing uses it yet.
+             unsafe { device.unmap_memory(memory) };
+             return Err(undo(Error::Limit(Limit::ImportType {
+@@ -4831,6 +4854,9 @@ pub(crate) fn free_all(core: &mut Core) {
+         core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
+     }
+     for loose in loose {
++        if let Loose::ImageBlock { bytes, .. } = loose {
++            crate::diag1498::loose_taken(bytes);
++        }
+         let bytes = loose.bytes();
+         // SAFETY: as given back.
+         unsafe { free_loose(core, loose) };
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756ce1506100 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -226,6 +226,55 @@ impl Place {
+     }
+ }
+ 
++/// diag1498: one block set's (or one tier and memory type's) blocks as they stand.
++#[derive(Default)]
++pub(crate) struct DiagBlocks {
++    blocks: u64,
++    idle: u64,
++    held: u64,
++    placed: u64,
++    live: u64,
++}
++
++/// diag1498: both block sets as they stand ([`Places::diag_snapshot`]).
++pub(crate) struct DiagSnapshot {
++    pool: DiagBlocks,
++    image: Vec<(u32, ImageTier, DiagBlocks)>,
++}
++
++impl DiagSnapshot {
++    /// Every block's bytes, both sets.
++    pub(crate) fn held_bytes(&self) -> u64 {
++        self.pool.held
++            + self
++                .image
++                .iter()
++                .map(|(_, _, blocks)| blocks.held)
++                .sum::<u64>()
++    }
++
++    /// The snapshot as `diag1498 pool` fields: the pool set, then each image tier and memory
++    /// type that holds a block.
++    pub(crate) fn describe(&self) -> String {
++        let mut out = format!(
++            "held_bytes={} pool_blocks={} pool_idle={} pool_held={} pool_placed={} pool_live={}",
++            self.held_bytes(),
++            self.pool.blocks,
++            self.pool.idle,
++            self.pool.held,
++            self.pool.placed,
++            self.pool.live,
++        );
++        for (memory_type, tier, blocks) in &self.image {
++            out.push_str(&format!(
++                " image[mt={memory_type} tier={tier:?} blocks={} idle={} held={} placed={} live={}]",
++                blocks.blocks, blocks.idle, blocks.held, blocks.placed, blocks.live,
++            ));
++        }
++        out
++    }
++}
++
+ impl Places {
+     pub(crate) fn new() -> Places {
+         Places {
+@@ -297,6 +346,9 @@ impl Places {
+                 live: 0,
+                 placed: 0,
+             });
++            drop(blocks);
++            crate::diag1498::maybe_pool_snapshot(self, "new-block");
++            blocks = lock(&self.blocks);
+         }
+     }
+ 
+@@ -394,6 +446,8 @@ impl Places {
+         };
+         block.count(core, len, true);
+         state.blocks.push(block);
++        drop(state);
++        crate::diag1498::maybe_pool_snapshot(self, "new-block");
+         let place = Place {
+             kind: PlaceKind::Image(id),
+             offset,
+@@ -412,6 +466,7 @@ impl Places {
+                 let mut blocks = lock(&self.blocks);
+                 let Some(index) = (blocks.iter()).position(|block| block.memory.id == block_id)
+                 else {
++                    crate::diag1498::release_missing(false, place.len);
+                     core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
+                     count_unit(core, place.len, false);
+                     return;
+@@ -429,6 +484,7 @@ impl Places {
+             PlaceKind::Image(id) => {
+                 let mut state = lock(&self.image_blocks);
+                 let Some(index) = (state.blocks.iter()).position(|block| block.id == id) else {
++                    crate::diag1498::release_missing(true, place.len);
+                     core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
+                     return;
+                 };
+@@ -458,6 +514,7 @@ impl Places {
+                             bytes: emptied.len,
+                         });
+                     }
++                    crate::diag1498::maybe_pool_snapshot(self, "release-loose");
+                 }
+             }
+         }
+@@ -465,7 +522,11 @@ impl Places {
+ 
+     /// Frees every idle image-only reserve block under memory pressure, without holding
+     /// `core.pool`'s lock, returning how many blocks were freed.
+-    pub(crate) fn free_idle_image_blocks(&self, core: &Core) -> usize {
++    pub(crate) fn free_idle_image_blocks(
++        &self,
++        core: &Core,
++        site: crate::diag1498::FreeIdleSite,
++    ) -> usize {
+         let idle: Vec<ImagePlaceBlock> = {
+             let mut state = lock(&self.image_blocks);
+             let mut kept = Vec::with_capacity(state.blocks.len());
+@@ -481,6 +542,7 @@ impl Places {
+             freed
+         };
+         let count = idle.len();
++        let bytes: u64 = idle.iter().map(|block| block.len).sum();
+         for block in idle {
+             // SAFETY: no image is bound to `block.memory`, and prior users retired before their
+             // places were released.
+@@ -489,9 +551,47 @@ impl Places {
+             core.counters
+                 .fall_by(Gauge::TextureBlockHeldBytes, block.len);
+         }
++        crate::diag1498::free_idle(site, count, bytes);
++        crate::diag1498::maybe_pool_snapshot(self, "free-idle");
+         count
+     }
+ 
++    /// diag1498: the block sets as they stand, for a pool snapshot. Each lock is taken alone.
++    pub(crate) fn diag_snapshot(&self) -> DiagSnapshot {
++        let pool = {
++            let blocks = lock(&self.blocks);
++            DiagBlocks {
++                blocks: blocks.len() as u64,
++                idle: blocks.iter().filter(|block| block.live == 0).count() as u64,
++                held: blocks.iter().map(|block| block.memory.len).sum(),
++                placed: blocks.iter().map(|block| block.placed).sum(),
++                live: blocks.iter().map(|block| block.live as u64).sum(),
++            }
++        };
++        let mut image: Vec<(u32, ImageTier, DiagBlocks)> = Vec::new();
++        {
++            let state = lock(&self.image_blocks);
++            for block in &state.blocks {
++                let entry = match image.iter_mut().find(|(memory_type, tier, _)| {
++                    *memory_type == block.memory_type && *tier == block.tier
++                }) {
++                    Some(entry) => &mut entry.2,
++                    None => {
++                        image.push((block.memory_type, block.tier, DiagBlocks::default()));
++                        &mut image.last_mut().expect("just pushed").2
++                    }
++                };
++                entry.blocks += 1;
++                entry.idle += u64::from(block.live == 0);
++                entry.held += block.len;
++                entry.placed += block.placed;
++                entry.live += block.live as u64;
++            }
++        }
++        image.sort_by_key(|(memory_type, tier, _)| (*memory_type, *tier as u8));
++        DiagSnapshot { pool, image }
++    }
++
+     /// Frees all remaining image-only blocks during device teardown.
+     pub(crate) fn destroy_image_blocks(&self, core: &Core) {
+         let blocks: Vec<ImagePlaceBlock> = lock(&self.image_blocks).blocks.drain(..).collect();
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..f49165510473e0b94cfdc91966853074d9bc06c4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -101,19 +101,19 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
++        "let driver_version = properties.properties.driver_version;",
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "let driver_version = properties.properties.driver_version;",
++        "let driver_id = vulkan12.driver_id.as_raw();",
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "let driver_id = vulkan12.driver_id.as_raw();",
++        "\"diag1498 device driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} raster_order_all={} raster_ext_enabled={:?} raster_feat_enabled_color={} raster_feat_enabled_depth={} raster_feat_enabled_stencil={} tile_feat_enabled_color={} adreno_two_subpasses={} driver_bugs={} ({:?})\",",
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})\",",
++        "\"diag1498 import-gate non_coherent_host_import={} alias={} driver_id={} coherence={} arm_proprietary={} host_ext={} min_imported_host_pointer_alignment={:?} coherent_bits=0x{:08x} host_visible_bits=0x{:08x} host_cached_bits=0x{:08x}\",",
+     ),
+     ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
+     ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
