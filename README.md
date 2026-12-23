@@ -1,3 +1,50 @@
+# iDroid_o3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
+
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
+
+- **当前优化分支**：`opt/xring-o3-perf`（提交 `79f27c02`）
+- **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）
+
+## 优化补丁汇总（7 个）
+
+### `metal2vulkan`（[`gpu/patches/metal2vulkan/series`](gpu/patches/metal2vulkan/series)）
+
+| 补丁 | 解决的问题与改动 |
+| --- | --- |
+| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址，解决 `rt-imports-refused` 全量拒绝（`1,143/1,143`）导致的 CPU 拷贝/下载开销与额外内存占用。 |
+| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
+| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
+| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
+
+### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)）
+
+| 补丁 | 解决的问题与改动 |
+| --- | --- |
+| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
+| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
+| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
+
+## 真机验证关注指标（`gpu-host.log`）
+
+- `rt-imports-refused`（及 `rt-shared-flushes` / `rt-shared-invalidates` 与额外 RAM 占用；若仍有拒绝，查看一次性 `warn` 日志）
+- `rt-texture-block-held-bytes-most` 与 Jetsam 杀进程次数
+- `metal2vulkan-degrade-unordered-fetch-within-draw`、`rt-in-pass-barriers`、`rt-attachment-read-copies`
+- `rt-shape-whole-outs` 与 `rt-shape-written-back`
+
+## 测试 APK 打包说明
+
+- 本分支 7 个优化补丁均在 Android host 端（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`），未改动 `guest/` 与 iOS 端 bundle。
+- 打包时若为浅克隆仓库，请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（基于 `e52fbb82` 测试包 `1496` 顺延，如 `1497`）：
+  ```sh
+  VERSION_NAME="0.11.0-236-g79f27c02" VERSION_CODE=1497 scripts/build-apk.sh
+  ```
+- 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
+
+---
+
+<details>
+<summary>原始 iDroid README（点击展开）</summary>
+
 <p align="center">
   <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
 </p>
@@ -255,3 +302,5 @@ Other people's work in the repository and in the app stays under its own license
 
 Contributions are under the license of the files they change, signed off under the
 Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+</details>
