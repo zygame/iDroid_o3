@@ -400,7 +400,7 @@ public final class MainActivity extends Activity {
         overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
         root.addView(performance, overlayParams);
         setContentView(root);
-        if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
+        if (device.iphone() && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (!tv && Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -408,7 +408,7 @@ public final class MainActivity extends Activity {
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         if (device.iphone()) quickActions = new GuestQuickActions(this, panel);
-        if (device == Device.PHONE) bootHelp = new BootHelp(this);
+        if (device.iphone()) bootHelp = new BootHelp(this);
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -713,12 +713,12 @@ public final class MainActivity extends Activity {
      * and Mac guests preserve their existing right-edge Back behavior.
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
-        return Device.current(c) == Device.PHONE
+        return Device.current(c).iphone()
                 && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, false);
     }
 
     private boolean wantsScreenPin() {
-        return Device.current(this) == Device.PHONE
+        return Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
     }
 
@@ -761,7 +761,7 @@ public final class MainActivity extends Activity {
      * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
      */
     private boolean leavesRoomAtTop() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STATUS_ROOM, false);
     }
 
@@ -770,7 +770,7 @@ public final class MainActivity extends Activity {
      * while keeping Android's navigation bar hidden (API 30+, phone, off by default).
      */
     private boolean leavesRoomAtBottom() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this).iphone()
                 && !keepsNavigationBar()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BOTTOM_ROOM, false);
     }
@@ -1277,7 +1277,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
-        if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
+        if (Device.current(this).iphone()) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);

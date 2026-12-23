@@ -173,7 +173,7 @@ public final class SettingsActivity extends Activity {
         }
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
-        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
+        if (resumedOnce && page == Page.HARDWARE && Device.current(this).iphone()
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
@@ -889,6 +889,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         boolean ios = current.ios();
         boolean phone = current == Device.PHONE;
+        boolean iphone = current.iphone();
         int grey = ui.textSecondary, red = ui.error;
         int indigo = grey, purple = grey, green = grey,
                 blue = grey, cyan = grey, orange = grey;
@@ -905,7 +906,7 @@ public final class SettingsActivity extends Activity {
                     d.system + " " + d.version, "device system 系统 设备 切换 " + d.name + " " + d.system,
                     Page.DEVICE, R.drawable.ic_ui_home_device, grey));
         }
-        if (phone && current.installed(this)) {
+        if (iphone && current.installed(this)) {
             indexSetting(R.string.safe_start,
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
@@ -916,7 +917,7 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_download_connections,
                 "download connection firmware parallel 下载 连接数 固件 并行", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
-        boolean sileoVisible = phone;
+        boolean sileoVisible = iphone;
         if (sileoVisible) {
             indexSetting(R.string.settings_sileo,
                     "sileo jailbreak procursus dpkg apt rootless 越狱 插件 包管理", Page.DEVICE,
@@ -1065,6 +1066,8 @@ public final class SettingsActivity extends Activity {
                         "dynamic island notch " + searchTranslations(islandRes),
                         R.drawable.ic_ui_home_display, indigo);
             }
+        }
+        if (iphone) {
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1136,7 +1139,7 @@ public final class SettingsActivity extends Activity {
 
         // CONTROLS
         if (available(Page.CONTROLS)) {
-            if (phone) {
+            if (iphone) {
                 indexSetting(R.string.nav_title,
                         "quick actions floating navigation 快捷操作 悬浮导航", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -1207,7 +1210,7 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.share_install,
                     "helper share extension 助手 分享 安装", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
-            if (phone) {
+            if (iphone) {
                 indexSetting(R.string.clip_title,
                         "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
                         R.drawable.ic_ui_home_apps, green);
@@ -1219,7 +1222,7 @@ public final class SettingsActivity extends Activity {
 
         // HARDWARE
         if (available(Page.HARDWARE)) {
-            if (phone) {
+            if (iphone) {
                 indexSetting(R.string.settings_camera,
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1394,8 +1397,8 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
-        if (current == Device.PHONE && current.installed(this))
+        if ((current.iphone() && current.installed(this)) || current == Device.WATCH) g = group(null);
+        if (current.iphone() && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
@@ -1417,7 +1420,7 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE) {
+        if (Device.current(this).iphone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + Device.current(this).model;
             java.io.File home = Kernel.home(this);
@@ -1589,7 +1592,7 @@ public final class SettingsActivity extends Activity {
         bar.bottomMargin = dp(12);
         brightnessBlock.addView(brightness, bar);
         ui.addGroupItem(g, brightnessBlock);
-        if (current == Device.PHONE) {
+        if (current.iphone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
                     prefs.getBoolean(WindowBrightness.GUEST, false),
@@ -1699,7 +1702,7 @@ public final class SettingsActivity extends Activity {
                     });
             // The room at the top and at the bottom are the iPhone's alone (MainActivity's
             // leavesRoomAtTop and leavesRoomAtBottom).
-            if (current == Device.PHONE) {
+            {
                 boolean room = prefs.getBoolean(MainActivity.STATUS_ROOM, false);
                 ui.switchRow(g, getString(R.string.settings_status_room),
                         getString(room ? R.string.settings_status_room_on : R.string.settings_status_room_off), room,
@@ -1708,7 +1711,7 @@ public final class SettingsActivity extends Activity {
                             button.post(this::render);
                         });
             }
-            if (current == Device.PHONE && !on) {
+            if (!on) {
                 boolean bottomRoom = prefs.getBoolean(MainActivity.BOTTOM_ROOM, false);
                 ui.switchRow(g, getString(R.string.settings_bottom_room),
                         getString(bottomRoom ? R.string.settings_bottom_room_on : R.string.settings_bottom_room_off),
@@ -1718,7 +1721,7 @@ public final class SettingsActivity extends Activity {
                         });
             }
         }
-        if (current == Device.PHONE) {
+        if (current.iphone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean rightHome = prefs.getBoolean(MainActivity.RIGHT_EDGE_HOME, false);
             ui.switchRow(g, getString(R.string.settings_right_edge_home),
@@ -1735,7 +1738,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (current == Device.PHONE) {
+        if (current.iphone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
@@ -1797,7 +1800,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_hardware);
         Device current = Device.current(this);
         LinearLayout g;
-        if (current == Device.PHONE) {
+        if (current.iphone()) {
             g = group(null);
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),

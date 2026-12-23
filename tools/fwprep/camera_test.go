@@ -529,3 +529,70 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		}
 	}
 }
+
+// An iPhone Duo's root carries its own board's profile (V68) and no D27 one: the
+// camera command configures that profile and copies it to the D27 path the provider
+// reads, and a second boot still starts from the board profile's original, not from
+// the D27 copy the first boot made.
+func TestCameraBoardProfile(t *testing.T) {
+	root := t.TempDir()
+	profilePath := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/V68/AVCaptureSession.plist")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var devices []any
+	for _, name := range []string{"Back Camera", "Front Camera"} {
+		devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}})
+	}
+	if err := writePlist(profilePath, map[string]any{"AVCaptureDevices": devices}); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatalf("boot %d: %v", boot, err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")); err != nil || string(got) != "provider" {
+		t.Fatalf("provider = %q, error %v", got, err)
+	}
+	configured, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := os.ReadFile(filepath.Join(root, cameraProfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(configured, copied) {
+		t.Fatal("the D27 copy differs from the board profile")
+	}
+	if saved, err := os.ReadFile(profilePath + ".idroid-original"); err != nil || !bytes.Equal(original, saved) {
+		t.Fatalf("original board profile not kept: error %v", err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(configured, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got["AVCaptureDevices"].([]any)) != 2 {
+		t.Fatal("configured board profile lost a camera")
+	}
+}
