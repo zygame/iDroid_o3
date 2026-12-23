@@ -100,3 +100,4 @@ Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch
 Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch
 Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch
 Runtime-reclaim-image-reserves-under-held-pressure-d.patch
+Runtime-reuse-queued-loose-image-blocks-for-placemen.patch
