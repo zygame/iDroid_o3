@@ -154,7 +154,12 @@ final class CameraLink implements Closeable {
                 }
                 return;
             }
-            if (mode != 5 && mode != 6 && mode != 7) return;
+            if (mode != 5 && mode != 6 && mode != 7) {
+                Log.w("iDroidCamera", "guest connected with unknown stream mode " + mode);
+                return;
+            }
+            Log.i("iDroidCamera", "guest stream connected, mode " + mode
+                    + (mode == 7 ? " (front)" : mode == 6 ? " (back ultra wide)" : " (back)"));
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
             Client previous;
@@ -192,6 +197,7 @@ final class CameraLink implements Closeable {
         if (closed || paused || current != client || requestingPermission) return;
         if (granted()) handler.post(() -> open(client));
         else if (!client.asked) {
+            Log.i("iDroidCamera", "asking Android for camera permission");
             client.asked = requestingPermission = true;
             activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
         }
@@ -202,6 +208,7 @@ final class CameraLink implements Closeable {
     }
 
     void permissionResult(boolean allowed) {
+        Log.i("iDroidCamera", "camera permission " + (allowed ? "granted" : "denied"));
         requestingPermission = false;
         Client client = current;
         if (closed || client == null) return;
@@ -228,7 +235,10 @@ final class CameraLink implements Closeable {
             Request request = client.front ? Request.FRONT : client.wide ? Request.WIDE
                     : preferWide ? Request.PREFER_WIDE : Request.BACK;
             Source source = sources(activity, manager, request, client.sentCameraId).selected();
+            if (source == null)
+                Log.w("iDroidCamera", "no Camera2 source for " + request + ": closing the guest stream");
             if (source != null) {
+                Log.i("iDroidCamera", "opening Camera2 " + source.id + " for " + request);
                 CameraCharacteristics info = source.info;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
                 int degrees = mount == null ? 0 : (mount + 270) % 360;

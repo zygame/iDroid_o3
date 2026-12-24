@@ -596,3 +596,33 @@ func TestCameraBoardProfile(t *testing.T) {
 		t.Fatal("configured board profile lost a camera")
 	}
 }
+
+// Where CMCapture.framework carries several boards' profiles, the root's own
+// board (the identity's target_type) is the one configured, not the first
+// directory in name order.
+func TestCameraProfilePathBoardIdentity(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	for _, board := range []string{"A00", "V68"} {
+		if err := os.MkdirAll(filepath.Join(framework, board), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(framework, board, "AVCaptureSession.plist"), []byte(board), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := cameraProfilePath(root); !strings.Contains(got, "/A00/") {
+		t.Fatalf("without an identity, profile = %s, want the first board's", got)
+	}
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, identityFile),
+		[]byte("machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := cameraProfilePath(root); !strings.Contains(got, "/V68/") {
+		t.Fatalf("with a V68 identity, profile = %s, want V68's", got)
+	}
+}

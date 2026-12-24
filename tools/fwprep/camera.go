@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/blacktop/go-plist"
@@ -32,6 +33,21 @@ const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J
 // a board since removed) uses that.
 func cameraProfilePath(root string) string {
 	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	// The root's own board first (the identity fwprep wrote beside the registry:
+	// target_type V68 on an iPhone Duo), where the framework carries that board's
+	// profile: a framework with several boards' profiles must not be settled by
+	// directory order.
+	if b, err := os.ReadFile(filepath.Join(root, registryDir, identityFile)); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if board, ok := strings.CutPrefix(line, "target_type="); ok && board != "" &&
+				!strings.ContainsAny(board, "/\\") {
+				path := filepath.Join(framework, board, "AVCaptureSession.plist")
+				if _, err := os.Stat(path); err == nil {
+					return path
+				}
+			}
+		}
+	}
 	if _, err := os.Stat(filepath.Join(root, padCameraProfile)); err == nil {
 		return filepath.Join(root, padCameraProfile)
 	}
@@ -153,7 +169,22 @@ func cameraCmd(args []string) error {
 			return err
 		}
 	}
-	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
+	if err = publishCameraServices(filepath.Join(root, registryDir, registryFile)); err != nil {
+		return err
+	}
+	// One line for the boot's fwprep-camera.log (GuestFiles.camera, collected by
+	// LogShare): which board profile was configured, for which lenses, and that
+	// the provider and the IOKit services are in. Silence used to leave a black
+	// guest camera with nothing to tell a failed preparation from a guest that
+	// never connected.
+	names := make([]string, 0, len(lenses))
+	for name := range lenses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fmt.Fprintf(os.Stderr, "camera: profile %s configured for %s, provider %d bytes installed, services published\n",
+		strings.TrimPrefix(path, root+"/"), strings.Join(names, ", "), len(module))
+	return nil
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
@@ -298,7 +329,18 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		want--
 	}
 	if len(active) == 0 || len(active) != want {
-		return nil, fmt.Errorf("no matching D27 profile for the available lenses")
+		// Name what the profile does carry: on a board whose profile has not been
+		// seen before (an iPhone Duo's V68), its devices' names are the difference
+		// between a name profileLensName must learn and a lens the host lacks.
+		var carried []string
+		for _, entry := range devices {
+			device, _ := entry.(map[string]any)
+			if unique, _ := device["uniqueName"].(string); unique != "" {
+				carried = append(carried, unique)
+			}
+		}
+		return nil, fmt.Errorf("no matching profile for the available lenses: profile carries %s",
+			strings.Join(carried, ", "))
 	}
 	// Camera needs the firmware audio presets to create its AVCaptureDeviceInput.
 	// With no HAL input, advertising it stalls video capture at audio session startup.
