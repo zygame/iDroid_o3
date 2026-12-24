@@ -2,7 +2,12 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
 
-- **当前优化分支**：`fix/xring-o3-1502`（基于 `opt/xring-o3-perf` 的 1497–1501 迭代：诊断计数、fence 放宽、Duo 功能门控、相机/网络诊断；1500 快照已推送 `fix/xring-o3-1500`）
+## O3 1506 · 相机与显示诊断
+
+分支 `fix/xring-o3-1506` 基于 1505（`df7916bc`）。新增相机会话 IPC 记录、启动后 3、8、15 秒的线程采样、ISP 模块映射结果和显示帧间隔统计。固件准备工具会保留预热扫描结果。
+
+复现时打开相机至少 30 秒，再从安卓端导出日志。重点检查 `fwprep-job.log` 与本次启动的 `ikernel.log`。分享前请检查日志中的个人信息。
+
 - **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）
 
 ## 优化补丁汇总（首批 7 个，1498–1502 增补见各 series）

@@ -324,12 +324,22 @@ func wordDigest(w uint32) string {
 // skipDuoShaderPrewarm makes the skip above in the cache in dir, where it is the Duo's.
 // It reports only through prewarmLogf and never fails its caller.
 func skipDuoShaderPrewarm(dir string) {
+	main := mainCacheFile(dir)
+	var report strings.Builder
+	record := func(format string, args ...any) {
+		prewarmLogf(format, args...)
+		fmt.Fprintf(&report, format+"\n", args...)
+	}
 	defer func() {
 		if r := recover(); r != nil {
-			prewarmLogf("gave up (%v); the prewarm is left as it is", r)
+			record("scan stopped (%v)", r)
+		}
+		if report.Len() > 0 && strings.HasSuffix(main, "_x1") {
+			if err := writeFileAtomic(filepath.Join(dir, prewarmReport), []byte(report.String())); err != nil {
+				prewarmLogf("cannot retain scan result: %v", err)
+			}
 		}
 	}()
-	main := mainCacheFile(dir)
 	f, err := os.Open(main)
 	if err != nil {
 		return // no cache here: patchCache and prepareCache have their own say
@@ -338,12 +348,33 @@ func skipDuoShaderPrewarm(dir string) {
 	_, err = f.ReadAt(uuid, 0x58)
 	f.Close()
 	if err != nil || fmt.Sprintf("%x", uuid) != duoCacheUUID {
-		return // another cache: the phone's has the skip by address, the rest are not ours
+		if strings.HasSuffix(main, "_x1") && fmt.Sprintf("%x", uuid) != phoneCacheUUID {
+			record("unrecognized Duo cache UUID or short header, skipped")
+		}
+		return
 	}
-	skipDuoShaderPrewarmIn(dir, main)
+	skipDuoShaderPrewarmIn(dir, main, record)
 }
 
-func skipDuoShaderPrewarmIn(dir, main string) {
+// fwprep-job.log is truncated on every boot. Retain the one-time scan next to
+// its cache, and replay it on stamp hits without rescanning the cache.
+const prewarmReport = "idroid-prewarm-1506.log"
+
+func replayDuoPrewarm(dir string) {
+	f, err := os.Open(filepath.Join(dir, prewarmReport))
+	if err != nil {
+		prewarmLogf("no retained scan result")
+		return
+	}
+	defer f.Close()
+	var buf [4096]byte
+	n, _ := f.Read(buf[:])
+	for _, line := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
+		prewarmLogf("retained: %s", line)
+	}
+}
+
+func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) {
 	images, err := imageAddresses(main, []string{cmCaptureImage})
 	if err != nil || len(images) != 1 {
 		prewarmLogf("CMCapture is in the image table %d times (%v); the prewarm is left as it is", len(images), err)

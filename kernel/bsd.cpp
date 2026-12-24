@@ -1416,8 +1416,8 @@ Sys do_mmap(const uint64_t* a) {
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   if (provider)
-    logf("ikernel: camera-provider mmap pid %d -> %#llx", proc::self_pid(),
-         (unsigned long long)addr);
+    logf("ikernel: camera-provider mapped pid %d fd %d %s -> %#llx", proc::self_pid(), fd,
+         (prot & PROT_EXEC) ? "exec" : "data", (unsigned long long)addr);
   return Sys::ok(addr);
 }
 

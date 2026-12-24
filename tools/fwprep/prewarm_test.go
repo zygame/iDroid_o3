@@ -281,6 +281,11 @@ func TestSkipDuoShaderPrewarm(t *testing.T) {
 		t.Errorf("log %q does not say what was done", lines)
 	}
 	lines = nil
+	replayDuoPrewarm(dir)
+	if !logged("retained: the one call site") || !logged("is now a nop") {
+		t.Fatalf("missing retained result: %q", lines)
+	}
+	lines = nil
 	skipDuoShaderPrewarm(dir)
 	if !logged("no direct BL") {
 		t.Errorf("a second run logged %q", lines)

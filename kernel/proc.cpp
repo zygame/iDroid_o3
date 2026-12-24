@@ -247,6 +247,7 @@ struct Table {
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
+  std::atomic<int64_t> camera_exec_ns;
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
   char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
@@ -1316,7 +1317,13 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // exits were already logged, but with no start line a crash-looping capture
   // daemon and one that never launched read the same in a collected log.
   if (strcmp(resolved, "/usr/libexec/cameracaptured") == 0)
-    logf("ikernel: cameracaptured start pid %d", self_pid());
+    logf("ikernel: cameracaptured start pid %d host %d", self_pid(), getpid());
+  if (std::string_view(resolved).ends_with("/Camera.app/Camera")) {
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    g->camera_exec_ns.store(ns);
+    logf("ikernel: Camera.app start pid %d host %d ms %lld", self_pid(), getpid(), (long long)(ns / 1000000));
+  }
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
@@ -2023,6 +2030,68 @@ bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& 
   return false;
 }
 
+// Called by pid 1 at most once a second. Observe the daemon without
+// stopping it or sending it signals. Do no file I/O under the process lock.
+static void sample_camera(int64_t now) {
+  const int64_t start = g->camera_exec_ns.load();
+  if (!start || now < start) return;
+  static int64_t previous;
+  static unsigned step;
+  if (previous != start) {
+    previous = start;
+    step = 0;
+  }
+  constexpr int seconds[] = {3, 8, 15};
+  if (step >= 3 || now - start < seconds[step] * 1000000000LL) return;
+  ++step;
+  int pid = -1, host = -1;
+  {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs) {
+      if (p.used && !p.exited && p.host_pid > 0 && !strcmp(p.path, "/usr/libexec/cameracaptured")) {
+        host = p.host_pid;
+        pid = p.pid;
+        break;
+      }
+    }
+  }
+  logf("ikernel: camera sample +%lldms daemon pid %d host %d", (long long)((now - start) / 1000000), pid, host);
+  if (host <= 0) return;
+  char path[96];
+  snprintf(path, sizeof path, "/proc/%d/task", host);
+  DIR* tasks = opendir(path);
+  if (!tasks) {
+    logf("ikernel: camera task list unavailable errno %d", errno);
+    return;
+  }
+  int count = 0;
+  while (dirent* entry = readdir(tasks)) {
+    int tid = atoi(entry->d_name);
+    if (tid <= 0) continue;
+    if (++count > 64) break;
+    snprintf(path, sizeof path, "%d/stat", tid);
+    char stat[512];
+    int fd = openat(dirfd(tasks), path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    ssize_t n = read(fd, stat, sizeof stat - 1);
+    close(fd);
+    if (n <= 0) continue;
+    stat[n] = 0;
+    char* end = strrchr(stat, ')');
+    if (!end || end + 2 >= stat + n) continue;
+    char wait[64] = "?";
+    snprintf(path, sizeof path, "%d/wchan", tid);
+    fd = openat(dirfd(tasks), path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      ssize_t len = read(fd, wait, sizeof wait - 1);
+      if (len > 0) wait[len] = 0;
+      close(fd);
+    }
+    logf("ikernel: camera task tid %d state %c wchan %s", tid, end[2], wait);
+  }
+  closedir(tasks);
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2032,6 +2101,7 @@ void shed_under_pressure() {
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
+  sample_camera(now);
 
   long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;

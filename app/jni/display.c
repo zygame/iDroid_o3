@@ -593,6 +593,9 @@ static int64_t fence_time(int fd) {
 static void* glass_main(void* arg) {
   (void)arg;
   pthread_setname_np(pthread_self(), "display-glass");
+  int64_t last = 0, start = 0, longest = 0;
+  uint32_t generation = 0;
+  unsigned gaps = 0, over33 = 0, over50 = 0, over100 = 0, missing = 0;
   for (;;) {
     pthread_mutex_lock(&g_glass_lock);
     while (!g_glass_count) pthread_cond_wait(&g_glass_changed, &g_glass_lock);
@@ -642,6 +645,37 @@ static void* glass_main(void* arg) {
       if (sent != (ssize_t)sizeof packet && !(sent < 0 && errno == EAGAIN)) shutdown(g_client, SHUT_RDWR);
     }
     pthread_mutex_unlock(&g_client_lock);
+    // Only measured, distinct present fences. Gaps can include an idle UI.
+    // Keep reporting outside the client lock, on this single consumer.
+    if (generation != frame.generation) {
+      generation = frame.generation;
+      last = start = longest = 0;
+      gaps = over33 = over50 = over100 = missing = 0;
+    }
+    if (glass_ns <= 0) {
+      if (++missing == 1) LOGI("present: fence timestamp unavailable gen=%u", generation);
+      continue;
+    }
+    if (glass_ns <= last) continue;
+    if (!last) {
+      start = last = glass_ns;
+      continue;
+    }
+    int64_t gap = glass_ns - last;
+    last = glass_ns;
+    if (gap > longest) longest = gap;
+    ++gaps;
+    over33 += gap > 33333333;
+    over50 += gap > 50000000;
+    over100 += gap > 100000000;
+    if (last - start >= 2000000000LL) {
+      LOGI("present: gen=%u end_ms=%lld span_ms=%lld intervals=%u over33=%u over50=%u over100=%u max_us=%lld missing=%u",
+           generation, (long long)(last / 1000000), (long long)((last - start) / 1000000),
+           gaps, over33, over50, over100, (long long)(longest / 1000), missing);
+      start = last;
+      longest = 0;
+      gaps = over33 = over50 = over100 = missing = 0;
+    }
   }
   return NULL;
 }
