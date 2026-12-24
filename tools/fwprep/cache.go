@@ -1006,7 +1006,10 @@ var watchCodePatches = []codePatch{
 // own build for arm64e_x1, with the same functions at other addresses (the cache's local symbols
 // name them; Context::add_surface is track_surface in this build). Its words at the window
 // server's two are those rewriteCode left (PACIBSP for PACIBSPPC). Kept beside the cache, as
-// a watch's are, and put back by ikernel where the GPU's host runs.
+// a watch's are, and put back by ikernel where the GPU's host runs. The phone list's
+// phone-only entries have no counterpart here yet, the cameracaptured shader-prewarm skip
+// (phone-9) among them: that one is located by name in the cache on the device instead,
+// and never restored (prewarm.go).
 var duoCodePatches = []codePatch{
 	// The window server's two (windowServerPatches counts them): AccelServer::renderer() to
 	// Server::sw_renderer(), CAMetalContextCreate() returns NULL.
@@ -1059,14 +1062,14 @@ var patchesByCache = map[string][]codePatch{
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
-	"fc6d6d5139133c879f9daff2afe3e936": duoCodePatches,
+	duoCacheUUID:                       duoCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
 // present (via idroid-restore / idroid-restore-apps).
 var restoreForGPUByCache = map[string]bool{
 	"5d2c3c24243038ad87c8de1e45cab89c": true,
-	"fc6d6d5139133c879f9daff2afe3e936": true,
+	duoCacheUUID:                       true,
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -1512,6 +1515,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if err := islandCSSC(dir); err != nil {
 		return err
 	}
+	skipDuoShaderPrewarm(dir) // the Duo's alone, and never a failure (prewarm.go)
 	return saveRestoreFiles(dir)
 }
 
@@ -1633,6 +1637,7 @@ func patchCache(dir string) error {
 	if err := islandCSSC(dir); err != nil {
 		return err
 	}
+	skipDuoShaderPrewarm(dir) // the Duo's alone, and never a failure (prewarm.go)
 	return saveRestoreFiles(dir)
 }
 
@@ -1642,7 +1647,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-14\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU
-	duoCachePatchVersion   = "duo-2\n"    // an iPhone Duo's (arm64e_x1 cache): 1: the phone-11 list; 2: phone 12-14 too
+	duoCachePatchVersion   = "duo-3\n"    // an iPhone Duo's (arm64e_x1 cache): 1: the phone-11 list; 2: phone 12-14 too; 3: skip cameracaptured ISP shader prewarm where its call is located by name (prewarm.go; the phone's is phone-9, by address)
 )
 
 func refreshCachePatches(root string) error {
