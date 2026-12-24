@@ -52,7 +52,7 @@ final class LogShare {
                     + " (network-v4 written " + NetworkSummary.writtenAgo(new File(home, "network-v4"), now) + ")"
                     + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
                     + " (network-dns written " + NetworkSummary.writtenAgo(new File(home, "network-dns"), now)
-                    + ", publisher lock " + NetworkSummary.publisherLock(new File(home, "network-dns.lock")) + ")"
+                    + ", publisher lock " + NetworkLink.publisherStatus(home) + ")"
                     + "\n- idroid-dns in root: "
                     + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
                     + "\n- DNS daemon evidence: "
@@ -63,6 +63,7 @@ final class LogShare {
                     + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
+                    + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);

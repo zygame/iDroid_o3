@@ -28,6 +28,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -590,6 +591,55 @@ static int64_t fence_time(int fd) {
   return t;
 }
 
+// Two distinct clocks: buffers applied to the layer vs. measured presentations.
+// Each counter has one writer. Export through JNI even when Android drops logcat.
+struct Intervals {
+  uint32_t generation;
+  int64_t last, max;
+  unsigned intervals, over33, over50, over100, idle, missing;
+};
+static struct Intervals applied, presented;
+static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
+  pthread_mutex_lock(&interval_lock);
+  if (generation != s->generation) *s = (struct Intervals){.generation = generation};
+  if (ns <= 0) ++s->missing;
+  else if (ns > s->last) {
+    int64_t delta = ns - s->last;
+    if (s->last && delta > 1000000000LL) ++s->idle;
+    else if (s->last) {
+      ++s->intervals;
+      s->over33 += delta > 33333333;
+      s->over50 += delta > 50000000;
+      s->over100 += delta > 100000000;
+      if (delta > s->max) s->max = delta;
+    }
+    s->last = ns;
+  }
+  pthread_mutex_unlock(&interval_lock);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_idroid_panel_DisplayLink_frameSummary(JNIEnv* env, jclass cls) {
+  (void)cls;
+  pthread_mutex_lock(&interval_lock);
+  struct Intervals samples[] = {applied, presented};
+  pthread_mutex_unlock(&interval_lock);
+  char report[512];
+  size_t pos = 0;
+  for (int i = 0; i < 2; ++i) {
+    struct Intervals s = samples[i];
+    int n = snprintf(report + pos, sizeof report - pos,
+        "\n- %s gen=%u intervals=%u over33=%u over50=%u over100=%u max_us=%lld gaps_over_1s_excluded=%u missing=%u",
+        i ? "Present fence" : "Layer submit", s.generation, s.intervals, s.over33, s.over50,
+        s.over100, (long long)(s.max / 1000), s.idle, s.missing);
+    if (n < 0 || (size_t)n >= sizeof report - pos) break;
+    pos += n;
+  }
+  report[pos] = 0;
+  return (*env)->NewStringUTF(env, report);
+}
+
 static void* glass_main(void* arg) {
   (void)arg;
   pthread_setname_np(pthread_self(), "display-glass");
@@ -652,6 +702,7 @@ static void* glass_main(void* arg) {
       last = start = longest = 0;
       gaps = over33 = over50 = over100 = missing = 0;
     }
+    interval(&presented, frame.generation, glass_ns);
     if (glass_ns <= 0) {
       if (++missing == 1) LOGI("present: fence timestamp unavailable gen=%u", generation);
       continue;
@@ -1200,6 +1251,7 @@ static void serve(int fd) {
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
+        interval(&applied, g_generation, t0);
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;

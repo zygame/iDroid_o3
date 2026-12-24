@@ -130,6 +130,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
+    // Closing ANY descriptor for this inode drops the process's POSIX
+    // record locks. Do not open a second handle when exporting a log.
+    static synchronized String publisherStatus(File home) {
+        if (current != null && current.file.getParentFile().equals(home)) {
+            return current.publisherLock != null && current.publisherLock.isValid()
+                    ? "held (local handle)" : "not held locally";
+        }
+        return NetworkSummary.publisherLock(new File(home, "network-dns.lock"));
+    }
+
     static synchronized void start(Context context, File home) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         if (cm == null) return;

@@ -68,7 +68,8 @@ struct Msg {
   uint32_t ndesc;
   uint8_t dest_right, reply_right;
   bool starts_io_interest;  // the first descriptor owns the registration right
-  bool from_kernel;         // the kernel sent it: XNU's kernel security and audit tokens
+  bool from_kernel : 1;         // the kernel sent it: XNU's kernel security and audit tokens
+  bool camera_client : 1;   // preserve sender role when the sender exits before dequeue
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -247,6 +248,7 @@ struct Task {
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
   bool recv_limit_logged;       // per-task receive-port allocation threshold warning already logged
+  bool camera_client;
   bool camera_daemon;  // set with comm under the IPC lock
   char comm[17];                // basename of executable for diagnostics (p_comm)
   uint64_t reclaim_addr;        // guest VA of deferred reclamation ring (0 if none)
@@ -1510,6 +1512,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     m->from_kernel = true;
   } else {
     m->sender_pid = g->tasks[g_task].pid;
+    m->camera_client = g->tasks[g_task].camera_client;
     m->sender_uid = proc::cred().euid;
     m->sender_gid = proc::cred().egid;
     m->sender_ruid = proc::cred().ruid;
@@ -2058,7 +2061,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         --p.count;
         if (!p.head) port_clear_ready(p);
         if (p.count < p.qlimit) on_queue_space(id);
-        if (g->tasks[g_task].camera_daemon && !m->from_kernel && m->sender_pid > 1 &&
+        if (g->tasks[g_task].camera_daemon && !m->from_kernel && m->camera_client &&
             m->sender_pid != g->tasks[g_task].pid) {
           camera_port = id;
           camera_reply = m->reply_port;
@@ -2550,6 +2553,7 @@ void set_task_comm(int task, const char* path_or_comm) {
   Task& tk = g->tasks[task];
   if (!tk.used) return;
   snprintf(tk.comm, sizeof tk.comm, "%s", s);
+  tk.camera_client = !strcmp(s, "Camera");
   tk.camera_daemon = !strcmp(s, "cameracaptured");
   tk.recv_limit_logged = false;
 }
@@ -4322,7 +4326,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                 if (right == R_SEND) m->dest_send_port = dest_id;
                 int target = g->ports[dest_id].recv_task;
                 if (target >= 0 && target < kMaxTasks && target != g_task &&
-                    (g->tasks[target].camera_daemon || g->tasks[g_task].camera_daemon)) {
+                    ((g->tasks[target].camera_daemon && g->tasks[g_task].camera_client) ||
+                     (g->tasks[g_task].camera_daemon && g->tasks[target].camera_client))) {
                   camera_dest = dest_id;
                   camera_reply = m->reply_port;
                   camera_source = g->tasks[g_task].pid;

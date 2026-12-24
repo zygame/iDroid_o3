@@ -5891,6 +5891,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<uint64_t> found = match_all(m);
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured")) {
+        static std::atomic<unsigned> matches_logged{0};
+        const auto* cls = m.get("IOProviderClass");
+        if (matches_logged.fetch_add(1, std::memory_order_relaxed) < 80)
+          logf("ikernel: camera IOKit lookup %.80s found %zu", cls ? cls->s.c_str() : "-", found.size());
+      }
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
       else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
@@ -5911,6 +5917,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::lock_guard<std::mutex> hold(g_iter_lock);
       std::vector<uint64_t> found;
       if (header.type != 102) found = match_all(m);
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured")) {
+        static std::atomic<unsigned> noted{0};
+        const auto* cls = m.get("IOProviderClass");
+        if (noted.fetch_add(1, std::memory_order_relaxed) < 48)
+          logf("ikernel: camera IOKit %.48s %.80s found %zu", type.c_str(), cls ? cls->s.c_str() : "-", found.size());
+      }
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       size_t index = g_iters.add(std::move(found));
       const Value* provider = m.get("IOProviderClass");

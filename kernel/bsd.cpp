@@ -936,6 +936,18 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
            g_exe_path, gpth, e);
     return Sys::fail(e);
   }
+  // The Duo cache only exports FigCapturePreloadShaders. Trace the caller
+  // of the first ISP bundle opens instead of guessing a private call site.
+  if (is_cameracaptured() && th && th->in_call &&
+      strstr(host_path, "/System/Library/VideoProcessors/") && strstr(host_path, ".bundle/") &&
+      !strstr(host_path, ".plist")) {
+    static std::atomic<unsigned> samples{0};
+    if (samples.fetch_add(1, std::memory_order_relaxed) < 3) {
+      auto& m = th->in_call->uc_mcontext;
+      logf("ikernel: ISP bundle open tid %d file %.80s", gettid(), strrchr(host_path, '/') + 1);
+      log_crash_images(m.pc, m.regs[30], m.regs[29]);
+    }
+  }
   const bool provider = provider_path(host_path);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
@@ -4503,12 +4515,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // process was spawned as an app, otherwise the legacy class (4: qos_class_main() is then
         // QOS_CLASS_DEFAULT, never unspecified).
         uint64_t main_qos = qos_nice::main_priority(app), hint = 0x16f000000ull;
-        uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
+        // mutex_default_policy: what a mutex without a policy of its own gets. 0 is XNU's
+        // default (its sysctl kern.pthread_mutex_default_policy): first-fit, on psynch.
+        uint32_t policy = 0;
+        // The structure is packed: stack_addr_hint, eight bytes, follows
+        // mach_thread_self_offset at 36, not at the next multiple of eight
+        // (tests/abi/pthread_defaults.c).
         memcpy(data + 16, &main_qos, 8);
-        memcpy(data + 40, &hint, 8);   // stack_addr_hint
-        memcpy(data + 48, &policy, 4);
+        memcpy(data + 36, &hint, 8);   // stack_addr_hint
+        memcpy(data + 44, &policy, 4);
         if (!copy_out(a[3] + 16, data + 16, 8) ||
-            !copy_out(a[3] + 40, data + 40, 12))
+            !copy_out(a[3] + 36, data + 36, 12))
           return Sys::fail(d::EFAULT_);
       } else if (has_16) {
         if (!copy_in(&dq_off, a[3] + 8, 8)) return Sys::fail(d::EFAULT_);

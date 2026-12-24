@@ -51,7 +51,9 @@ public final class SettingsActivity extends Activity {
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
     static final String SITE = "https://idroid.run";
-    static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+    private static final String SOURCE_REPO = "zygame/iDroid_o3";
+    static final String SOURCE = "https://github.com/" + SOURCE_REPO;
+    private static final String UPSTREAM = "https://github.com/" + UpdateCheck.REPO;
 
     private static final String EXTRA_PAGE = "page";
     private static final String EXTRA_FOCUS = "focus";
@@ -3304,8 +3306,8 @@ public final class SettingsActivity extends Activity {
         paragraph(getString(R.string.about_body));
         g = group(null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
-        row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
-        row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
+        row(g, getString(R.string.about_source), "github.com/" + SOURCE_REPO, v -> UpdateCheck.open(this, SOURCE));
+        row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, UPSTREAM + "/releases"));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
         paragraph(getString(R.string.about_firmware));
         paragraph(getString(R.string.about_trademark));
@@ -3586,11 +3588,11 @@ public final class SettingsActivity extends Activity {
         Dialogs.builder(this).setTitle(R.string.settings_feedback)
                 .setItems(choices, (dialog, which) -> {
                     // Use the field ids in bug.yml. A body parameter bypasses the required form.
-                    String url = which == 0 ? android.net.Uri.parse(SOURCE + "/issues/new").buildUpon()
+                    String url = which == 0 ? android.net.Uri.parse(UPSTREAM + "/issues/new").buildUpon()
                             .appendQueryParameter("template", "bug.yml")
                             .appendQueryParameter("version", version)
                             .appendQueryParameter("device", phone).build().toString()
-                            : SOURCE + "/issues/new/choose";
+                            : UPSTREAM + "/issues/new/choose";
                     UpdateCheck.open(this, url);
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }

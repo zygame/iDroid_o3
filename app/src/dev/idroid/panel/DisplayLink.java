@@ -158,6 +158,7 @@ final class DisplayLink {
 
     private static native void setAlpha(float alpha);
 
+    static native String frameSummary();
     private static native long frameCount();
 
     private static native long frameSizeNative();

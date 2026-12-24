@@ -199,6 +199,8 @@ void guest_signals_on_exec(ThreadHost* th);
 // pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
 // thread that will run guest code takes it in thread_prepare).
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
+// The same for a thread that will run guest code, which sets its own niceness (threads.cpp).
+int create_guest_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
 
 // Installs the signal handlers (process-wide) and the seccomp filter that traps every
 // `svc` issued from the guest range (inherited by new threads and forks).
@@ -207,6 +209,7 @@ void install_signal_handlers();
 // --only names, or all). probes_arm() plants them once the image is mapped.
 // Logs the return addresses of the guest frames from the frame record at fp outwards.
 void log_guest_frames(uint64_t fp);
+void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp);
 // Logs the reasons the process's libraries left for the crash reporter (their __crash_info).
 void log_crash_messages();
 void probe_add(uint64_t addr, int hits, int reg = -1, int64_t off = 0, int64_t off2 = INT64_MIN);

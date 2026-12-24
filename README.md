@@ -2,6 +2,24 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
 
+## O3 1507 · 网络与线程调度预览版
+
+[下载 1507 APK 和查看发布说明](https://github.com/zygame/iDroid_o3/releases/tag/o3-1507) · [1507 源码](https://github.com/zygame/iDroid_o3/tree/fix/xring-o3-1507)
+
+小米 18 Fold（玄戒 O3）测试版，版本号 0.12.0-1507-o3，可覆盖安装同签名的 1505 和 1506。请先备份重要数据。
+
+- 为 iOS 网络路径补充 DNSAgent，修正 Wi-Fi 配置残留和导出日志时的 DNS 锁检查。
+- 修正线程栈提示、互斥锁策略及辅助线程优先级。导出的 device.txt 包含提交与呈现间隔统计。
+- 增加 ISP 调用栈和相机设备查询记录。应用内“源代码”指向 O3 仓库。
+
+**已知限制** 1506 真机仍出现相机会话创建超时。1507 的相机预览、Apple 应用内容加载和流畅度改善均待真机确认。请勿公开上传含个人信息的完整日志。
+
+APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 dirty 后缀），沿用 1505 的 GPU 和 guest 组件。请按下列 SHA-256 核对文件。
+
+`896fc1951d55d94a5f119bdc8dd3cf6a9e1804ae9ba7879b013bb30d92eb8fcd`
+
+本轮移植上游 tiann/iDroid 的 #4766、#4702、#4779 和 #3513。测试时请分别检查 App Store 首页、Safari 网页和相机首帧，并在安卓设置中运行“网络诊断”。
+
 ## O3 1506 · 相机与显示诊断
 
 分支 `fix/xring-o3-1506` 基于 1505（`df7916bc`）。新增相机会话 IPC 记录、启动后 3、8、15 秒的线程采样、ISP 模块映射结果和显示帧间隔统计。固件准备工具会保留预热扫描结果。

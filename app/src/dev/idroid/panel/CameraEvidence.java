@@ -27,7 +27,7 @@ final class CameraEvidence {
             }
         }
         return starts + " starts, " + crashes + " brk crashes, " + ended + " other exits"
-                + "; Camera.app starts=" + apps + ", daemon IPC received (logged)=" + received
+                + "; Camera.app starts=" + apps + ", Camera.app IPC received (logged)=" + received
                 + "; provider open ok/error=" + opened + "/" + refused
                 + ", exec mapped/requested=" + mapped + "/" + requests
                 + ", stdio=" + stdio + ", stream open ok/error=" + stream + "/" + failed;
