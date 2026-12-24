@@ -567,25 +567,64 @@ static CFDictionaryRef global_proxy_dictionary(CFDictionaryRef proxies) {
   return global;
 }
 
+// The proxy state a shared log can rule in or out, said when it changes:
+// kinds only, never the proxy's host or port. publish_proxy runs on the one
+// service queue, so the remembered state needs no lock.
+static void note_proxy_state(int state, const char* kinds) {
+  static int said = -2;  // -1 unreadable, 0 disabled, 1 enabled
+  if (state == said) return;
+  said = state;
+  if (state > 0) fprintf(stderr, "idroid-dns: proxy enabled kinds=%s\n", kinds);
+  else if (state == 0) fprintf(stderr, "idroid-dns: proxy disabled\n");
+  else fprintf(stderr, "idroid-dns: proxy preferences unreadable\n");
+}
+
+static void proxy_kinds(CFDictionaryRef proxies, char* out, size_t size) {
+  size_t used = 0;
+  out[0] = 0;
+#define KIND(key, name)                                                                            \
+  do {                                                                                             \
+    if (cf_truthy(proxies, CFSTR(key))) {                                                          \
+      int wrote = snprintf(out + used, size - used, "%s%s", used ? "+" : "", name);               \
+      if (wrote > 0 && (size_t)wrote < size - used) used += (size_t)wrote;                         \
+    }                                                                                              \
+  } while (0)
+  KIND("HTTPEnable", "http");
+  KIND("HTTPSEnable", "https");
+  KIND("SOCKSEnable", "socks");
+  KIND("ProxyAutoConfigEnable", "pac");
+  KIND("ProxyAutoDiscoveryEnable", "wpad");
+#undef KIND
+}
+
 static int publish_proxy(SCDynamicStoreRef store) {
   CFDictionaryRef proxies = NULL;
   enum ProxyReadStatus status = read_preferences_proxies(&proxies);
   if (status == kProxyReadError) {
+    note_proxy_state(-1, NULL);
     fprintf(stderr, "idroid-dns: cannot read proxy preferences; keeping existing proxy\n");
     return 0;
   }
   if (status == kProxyReadDisabled) {
     CFPropertyListRef existing = store_copy(store, CFSTR(PROXY_KEY));
-    if (!existing) return 1;
+    if (!existing) {
+      note_proxy_state(0, NULL);
+      return 1;
+    }
     CFRelease(existing);
     const void* keys[] = {CFSTR(PROXY_KEY)};
     CFArrayRef gone = CFArrayCreate(NULL, keys, 1, &kCFTypeArrayCallBacks);
     Boolean done = store_set(store, NULL, gone, NULL);
     CFRelease(gone);
-    if (done) notify_post("com.apple.system.config.proxy_change");
+    if (done) {
+      notify_post("com.apple.system.config.proxy_change");
+      note_proxy_state(0, NULL);
+    }
     if (!done) fprintf(stderr, "idroid-dns: cannot remove global proxies: %s\n", sc_error_string(sc_error()));
     return done;
   }
+  char kinds[32];
+  proxy_kinds(proxies, kinds, sizeof kinds);
   CFDictionaryRef global = global_proxy_dictionary(proxies);
   CFRelease(proxies);
   if (!global) {
@@ -596,6 +635,7 @@ static int publish_proxy(SCDynamicStoreRef store) {
   if (existing && CFEqual(existing, global)) {
     CFRelease(existing);
     CFRelease(global);
+    note_proxy_state(1, kinds);
     return 1;
   }
   if (existing) CFRelease(existing);
@@ -605,7 +645,10 @@ static int publish_proxy(SCDynamicStoreRef store) {
   Boolean done = store_set(store, dict, NULL, NULL);
   CFRelease(dict);
   CFRelease(global);
-  if (done) notify_post("com.apple.system.config.proxy_change");
+  if (done) {
+    notify_post("com.apple.system.config.proxy_change");
+    note_proxy_state(1, kinds);
+  }
   if (!done) fprintf(stderr, "idroid-dns: cannot publish global proxies: %s\n", sc_error_string(sc_error()));
   return done;
 }
@@ -645,6 +688,37 @@ static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns
   return 1;
 }
 
+// What configd made of the published service, read back from the global
+// keys IPMonitor elects: how many DNS servers the system resolver was given
+// (-1 for no global DNS at all) and whether en0's service is the primary
+// IPv4 service (1), another service is (0), or there is none (-1). A daemon
+// that published into a store that never elected it was indistinguishable
+// in a log from one whose publication worked. Counts and presence only.
+static void global_state(SCDynamicStoreRef store, long* dns_servers, int* primary) {
+  *dns_servers = -1;
+  *primary = -1;
+  CFPropertyListRef dns = store_copy(store, CFSTR("State:/Network/Global/DNS"));
+  if (dns) {
+    if (CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
+      CFArrayRef servers =
+          (CFArrayRef)CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("ServerAddresses"));
+      if (servers && CFGetTypeID(servers) == CFArrayGetTypeID())
+        *dns_servers = (long)CFArrayGetCount(servers);
+    }
+    CFRelease(dns);
+  }
+  CFPropertyListRef ipv4 = store_copy(store, CFSTR("State:/Network/Global/IPv4"));
+  if (ipv4) {
+    if (CFGetTypeID(ipv4) == CFDictionaryGetTypeID()) {
+      CFTypeRef service =
+          CFDictionaryGetValue((CFDictionaryRef)ipv4, CFSTR("PrimaryService"));
+      if (service && CFGetTypeID(service) == CFStringGetTypeID())
+        *primary = CFEqual(service, CFSTR("dev.idroid.en0")) ? 1 : 0;
+    }
+    CFRelease(ipv4);
+  }
+}
+
 static void publish_service(void) {
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
   // The session is the queue's: one that failed (configd gone, or back without it) is let go,
@@ -656,6 +730,8 @@ static void publish_service(void) {
   memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
   __block long said_xpc = -1, said_udp = -1;
+  __block long said_global_dns = -2;
+  __block int said_primary = -2;
   void (^sync_now)(void) = ^{
     long xpc = atomic_load(&g_xpc_lookups), udp = atomic_load(&g_udp_queries);
     if (xpc != said_xpc || udp != said_udp) {
@@ -673,6 +749,16 @@ static void publish_service(void) {
     // must not prevent the resolver from being registered; the next tick retries it.
     (void)publish_proxy(store);
 #endif
+    if (have == 1) {
+      long global_dns;
+      int primary;
+      global_state(store, &global_dns, &primary);
+      if (global_dns != said_global_dns || primary != said_primary) {
+        said_global_dns = global_dns;
+        said_primary = primary;
+        fprintf(stderr, "idroid-dns: configd global_dns=%ld primary=%d\n", global_dns, primary);
+      }
+    }
     struct Lease now;
     int up = read_lease(&now);
     if (up < 0) return;

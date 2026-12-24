@@ -79,6 +79,58 @@ public final class NetworkSummaryTest {
             Files.delete(dns.toPath());
         }
         if (!"unavailable".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("missing dns");
+        // The publisher lock is what makes the published count trustworthy.
+        File lock = Files.createTempFile("network-dns", ".lock").toFile();
+        try {
+            if (!"not held".equals(NetworkSummary.publisherLock(lock)))
+                throw new AssertionError("free lock");
+            try (java.io.RandomAccessFile held = new java.io.RandomAccessFile(lock, "rw")) {
+                java.nio.channels.FileLock heldLock = held.getChannel().lock();
+                if (heldLock == null || !"held".equals(NetworkSummary.publisherLock(lock)))
+                    throw new AssertionError("held lock");
+            }
+            if (!"not held".equals(NetworkSummary.publisherLock(lock)))
+                throw new AssertionError("released lock");
+        } finally {
+            Files.delete(lock.toPath());
+        }
+        if (!"unavailable".equals(NetworkSummary.publisherLock(lock)))
+            throw new AssertionError("missing lock");
+        // Ages and the daemon binary's size, never its contents.
+        File binary = Files.createTempFile("idroid-dns", "").toFile();
+        try {
+            Files.write(binary.toPath(), new byte[1234]);
+            if (!"1234 bytes".equals(NetworkSummary.daemonBinary(binary)))
+                throw new AssertionError("daemon size");
+            long mtime = binary.lastModified();
+            if (!"90s ago".equals(NetworkSummary.writtenAgo(binary, mtime + 90000)))
+                throw new AssertionError("age");
+            if (!"in the future".equals(NetworkSummary.writtenAgo(binary, mtime - 90000)))
+                throw new AssertionError("future age");
+        } finally {
+            Files.delete(binary.toPath());
+        }
+        if (!"absent".equals(NetworkSummary.daemonBinary(binary)))
+            throw new AssertionError("absent daemon");
+        if (!"unavailable".equals(NetworkSummary.writtenAgo(binary, 0)))
+            throw new AssertionError("missing age");
+        // The last consented guest check: codes and age, validated.
+        File last = Files.createTempFile("network-check", ".last").toFile();
+        try {
+            Files.write(last.toPath(), "++S 1000000\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            if (!"++S, 60s ago".equals(NetworkSummary.lastNetworkCheck(last, 1060000)))
+                throw new AssertionError("last check");
+            for (String bad : new String[] {"", "++S", "++S soon", "xyz 1000000", "++++ 1000000",
+                    "++S -5", "++S 2000000"}) {
+                Files.write(last.toPath(), bad.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                if (!"unavailable".equals(NetworkSummary.lastNetworkCheck(last, 1060000)))
+                    throw new AssertionError("bad last check: " + bad);
+            }
+        } finally {
+            Files.delete(last.toPath());
+        }
+        if (!"none recorded".equals(NetworkSummary.lastNetworkCheck(last, 1060000)))
+            throw new AssertionError("no last check");
         System.out.println("NetworkSummaryTest passed");
     }
 }

@@ -912,7 +912,11 @@ func dnsBinaryInstalled(root string) (bool, error) {
 // Bump whenever installerJob, locationJob, or the DNS job definition changes.
 // own-v2: a root whose stamp was written while ownJobs still skipped the DNS job
 // for want of an mDNSResponder MachServices dictionary must be checked again.
-const ownJobsStampVersion = "own-v2"
+// own-v3: own-v2 was also written by a build that stamped without reading the
+// cache back, so an own-v2 stamp matching the cache cannot vouch for sole
+// ownership of com.apple.dnssd.service; such a root is verified once more
+// before its stamp is trusted again.
+const ownJobsStampVersion = "own-v3"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	dns, _ := dnsBinaryInstalled(root)

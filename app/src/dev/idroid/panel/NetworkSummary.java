@@ -7,6 +7,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 
 /** What NetworkLink last wrote, even when the panel has since stopped. */
 final class NetworkSummary {
@@ -56,6 +58,90 @@ final class NetworkSummary {
             if (line) count++;
             return Integer.toString(count);
         } catch (IOException | SecurityException e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * Whether NetworkLink's publisher lock is held. The kernel trusts the
+     * published DNS servers and route only while it is (dns_publisher_alive),
+     * so a count in network-dns with no lock held is a stale file the guest
+     * is not using, however fresh it looks. Trying the lock is the test:
+     * held by this process it overlaps, held by another it is refused, and
+     * free it is taken and let go again at once.
+     */
+    static String publisherLock(File lockFile) {
+        if (!lockFile.isFile()) return "unavailable";
+        try (RandomAccessFile file = new RandomAccessFile(lockFile, "rw")) {
+            FileLock lock;
+            try {
+                lock = file.getChannel().tryLock();
+            } catch (OverlappingFileLockException e) {
+                return "held";
+            }
+            if (lock == null) return "held";
+            lock.release();
+            return "not held";
+        } catch (IOException | SecurityException e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * When a published file was last written, as an age: a network-dns older
+     * than the boot beside a fresh network-v4 is either an unchanged server
+     * list (NetworkLink does not rewrite those) or a publisher that stopped,
+     * and the lock above is what tells those apart.
+     */
+    static String writtenAgo(File file, long nowMillis) {
+        try {
+            if (!file.isFile()) return "unavailable";
+            long seconds = (nowMillis - file.lastModified()) / 1000;
+            return seconds < 0 ? "in the future" : seconds + "s ago";
+        } catch (SecurityException e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * The DNS daemon binary in the root, by size alone: which build of it the
+     * guest has is otherwise invisible in a log, and a package built without
+     * the iOS SDK carries an older one than its source says.
+     */
+    static String daemonBinary(File file) {
+        try {
+            if (!file.isFile()) return "absent";
+            return file.length() + " bytes";
+        } catch (SecurityException e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * The last guest network check the user ran from Settings, as its stage
+     * codes and age. The check itself is consent-gated (it sends the guest to
+     * example.com), so a log archive only ever reports one already run; the
+     * detailed line the guest helper writes is in ikernel.log. The file is
+     * validated rather than copied: codes are the helper's alphabet and the
+     * time a plain epoch, anything else is not a check result.
+     */
+    static String lastNetworkCheck(File file, long nowMillis) {
+        try {
+            if (!file.isFile()) return "none recorded";
+            byte[] bytes = new byte[64];
+            int n;
+            try (InputStream in = new FileInputStream(file)) {
+                n = in.read(bytes);
+                if (n < 0 || in.read() >= 0) return "unavailable";
+            }
+            String text = new String(bytes, 0, n, java.nio.charset.StandardCharsets.US_ASCII).trim();
+            String[] parts = text.split(" ");
+            if (parts.length != 2 || !parts[0].matches("[+\\-DHSTB]{1,3}")) return "unavailable";
+            long at = Long.parseLong(parts[1]);
+            long seconds = (nowMillis - at) / 1000;
+            if (at <= 0 || seconds < 0) return "unavailable";
+            return parts[0] + ", " + seconds + "s ago";
+        } catch (IOException | RuntimeException e) {
             return "unavailable";
         }
     }
