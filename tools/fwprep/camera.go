@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -268,6 +269,18 @@ func cameraCmd(args []string) error {
 	if len(module) == 0 {
 		return fmt.Errorf("empty camera provider")
 	}
+	// Which slices the provider carries, against the board it is installed
+	// for: a Duo's cameracaptured is arm64e_x1 and the provider built without
+	// that SDK is arm64e only (scripts/build-camera.sh), so a black camera
+	// there may be dyld refusing the slice before ISPCaptureDeviceCreate is
+	// ever called. Say so here, where the bytes are in hand, instead of
+	// leaving the guest log's silence to be read either way.
+	slices := providerSlices(module)
+	cameraLogf("provider slices: %s", strings.Join(slices, ", "))
+	if choice.board == "V68" && !slicesContain(slices, "arm64e_x1") {
+		cameraLogf("provider has no arm64e_x1 slice for this V68 (arm64e_x1) guest: " +
+			"whether its cameracaptured loads the arm64e slice is unverified")
+	}
 	target := filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")
 	if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 		return err
@@ -331,6 +344,55 @@ func cameraCmd(args []string) error {
 	cameraLogf("profile %s configured (streams above), provider %d bytes installed, services published",
 		rel(path), len(module))
 	return nil
+}
+
+// providerSlices names the Mach-O slices of the camera provider by CPU
+// subtype (arm64e is 2, arm64e_x1 is 12; identity.go), thin or fat. Anything
+// unrecognised is named by its numbers rather than dropped: the log line is
+// evidence about the exact bytes installed.
+func providerSlices(module []byte) []string {
+	name := func(cputype, subtype uint32) string {
+		subtype &^= 0xFF000000 // CPU_SUBTYPE_MASK's capability bits
+		switch {
+		case cputype == 0x0100000C && subtype == 2:
+			return "arm64e"
+		case cputype == 0x0100000C && subtype == 12:
+			return "arm64e_x1"
+		case cputype == 0x0100000C && subtype == 0:
+			return "arm64"
+		default:
+			return fmt.Sprintf("cputype %#x subtype %d", cputype, subtype)
+		}
+	}
+	if len(module) >= 8 && binary.BigEndian.Uint32(module) == 0xCAFEBABE {
+		var slices []string
+		for i, n := 0, int(binary.BigEndian.Uint32(module[4:])); i < n; i++ {
+			at := 8 + i*20
+			if at+8 > len(module) {
+				break
+			}
+			slices = append(slices, name(binary.BigEndian.Uint32(module[at:]),
+				binary.BigEndian.Uint32(module[at+4:])))
+		}
+		if len(slices) > 0 {
+			return slices
+		}
+		return []string{"fat header with no readable slices"}
+	}
+	if len(module) >= 12 && binary.LittleEndian.Uint32(module) == 0xFEEDFACF {
+		return []string{name(binary.LittleEndian.Uint32(module[4:]),
+			binary.LittleEndian.Uint32(module[8:]))}
+	}
+	return []string{fmt.Sprintf("not a Mach-O (%d bytes)", len(module))}
+}
+
+func slicesContain(slices []string, want string) bool {
+	for _, s := range slices {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyCameraFile reads an installed camera file back and says whether it is

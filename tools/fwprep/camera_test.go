@@ -945,3 +945,34 @@ func TestCameraZeroMatchKeepsPreviousConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderSlices(t *testing.T) {
+	thin := func(subtype uint32) []byte {
+		b := make([]byte, 32)
+		b[0], b[1], b[2], b[3] = 0xCF, 0xFA, 0xED, 0xFE
+		b[4], b[7] = 0x0C, 0x01 // CPU_TYPE_ARM64, little-endian
+		b[8] = byte(subtype)
+		b[11] = 0x80 // CPU_SUBTYPE_MASK capability bit, as arm64e carries
+		return b
+	}
+	if got := providerSlices(thin(2)); !reflect.DeepEqual(got, []string{"arm64e"}) {
+		t.Fatalf("thin arm64e = %v", got)
+	}
+	if got := providerSlices(thin(12)); !reflect.DeepEqual(got, []string{"arm64e_x1"}) {
+		t.Fatalf("thin arm64e_x1 = %v", got)
+	}
+	fat := []byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2}
+	for _, subtype := range []uint32{2, 12} {
+		entry := make([]byte, 20)
+		entry[0], entry[3] = 0x01, 0x0C // CPU_TYPE_ARM64, big-endian
+		entry[7] = byte(subtype)
+		fat = append(fat, entry...)
+	}
+	if got := providerSlices(fat); !reflect.DeepEqual(got, []string{"arm64e", "arm64e_x1"}) {
+		t.Fatalf("fat = %v", got)
+	}
+	if got := providerSlices([]byte("new provider")); len(got) != 1 ||
+		!strings.Contains(got[0], "not a Mach-O") {
+		t.Fatalf("not Mach-O = %v", got)
+	}
+}

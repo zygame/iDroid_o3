@@ -1326,6 +1326,56 @@ void log_crash_messages() {
   }
 }
 
+// Which cache image pc, lr and each frame return into, as path+offset: a bare
+// pc (cameracaptured's 0x18ec543d0 brk, 1503) names no module, and the cache
+// on the build machine is not the guest's, so sym.sh cannot answer for a log
+// collected from a device. The nearest image at or below the address is its
+// owner where the offset is image-sized; anything further is said to be none
+// rather than attributed to whatever library happens to precede it.
+void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp) {
+  struct Addr {
+    const char* what;
+    uint64_t addr;
+    uint64_t image;
+    uint32_t path_offset;
+  };
+  Addr addrs[34];
+  int n = 0;
+  addrs[n++] = {"pc", pc & 0x0000007FFFFFFFFFull, 0, 0};
+  addrs[n++] = {"lr", lr & 0x0000007FFFFFFFFFull, 0, 0};
+  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2] = {};
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    static char names[32][12];
+    snprintf(names[i], sizeof names[i], "frame %d", i);
+    addrs[n++] = {names[i], pair[1] & 0x0000007FFFFFFFFFull, 0, 0};
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2];
+  if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    for (int k = 0; k < n; ++k)
+      if (info.address <= addrs[k].addr && info.address > addrs[k].image) {
+        addrs[k].image = info.address;
+        addrs[k].path_offset = info.path_offset;
+      }
+  }
+  for (int k = 0; k < n; ++k) {
+    if (!addrs[k].image || addrs[k].addr - addrs[k].image >= (64ull << 20)) {
+      logf("  %s %#llx in no cache image", addrs[k].what, (unsigned long long)addrs[k].addr);
+      continue;
+    }
+    char path[256];
+    read_guest_string(base + addrs[k].path_offset, path, sizeof path);
+    logf("  %s %#llx in %s+%#llx", addrs[k].what, (unsigned long long)addrs[k].addr,
+         path[0] ? path : "?", (unsigned long long)(addrs[k].addr - addrs[k].image));
+  }
+}
+
 namespace {
 
 // --probe: debugging breakpoints in guest code. A probe logs the registers when its
@@ -1586,10 +1636,17 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
-  if (sig == SIGILL && si->si_code == ILL_ILLOPC && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
+  if ((sig == SIGILL || sig == SIGTRAP) && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
     uint32_t insn = 0;
-    if (read_guest(m.pc, &insn, sizeof insn))
-      logf("  insn %#010x", insn);
+    if (read_guest(m.pc, &insn, sizeof insn)) {
+      // A brk's immediate is the difference between an abort (brk #1, what a
+      // self-terminating daemon reaches) and a trap/assert site of its own;
+      // ikernel's probe brks (#0x7d0/#0x7d1) are handled before this report.
+      if ((insn & 0xFFE0001Fu) == 0xD4200000u)
+        logf("  insn %#010x (brk #%u)", insn, (insn >> 5) & 0xFFFFu);
+      else
+        logf("  insn %#010x", insn);
+    }
   }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
@@ -1597,6 +1654,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  log_crash_images(m.pc, m.regs[30], m.regs[29]);
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }

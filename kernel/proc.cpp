@@ -1312,6 +1312,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
+  // cameracaptured's starts are counted in the shared log (LogShare): its
+  // exits were already logged, but with no start line a crash-looping capture
+  // daemon and one that never launched read the same in a collected log.
+  if (strcmp(resolved, "/usr/libexec/cameracaptured") == 0)
+    logf("ikernel: cameracaptured start pid %d", self_pid());
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
