@@ -613,7 +613,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
       int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       0x0100000C, 2, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+                       0x0100000C, static_cast<int32_t>(identity::get().cpu_subtype), 0, ncpu(), ncpu(), ncpu(),
+                       ncpu(), 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -640,7 +641,7 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     case 12: {  // HOST_PREFERRED_USER_ARCH
       if (cap < 2) return 0;
       out[0] = 0x0100000C;
-      out[1] = 2;
+      out[1] = static_cast<int32_t>(identity::get().cpu_subtype);
       return 2;
     }
     default: {
@@ -989,7 +990,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (flavor == 1) {  // PROCESSOR_BASIC_INFO
         words.clear();
         for (int i = 0; i < count; ++i)
-          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+          words.insert(words.end(), {0x0100000c, identity::get().cpu_subtype, 1, uint32_t(i), uint32_t(i == 0)});
       } else {  // PROCESSOR_CPU_LOAD_INFO
         words.assign(count * 4, 0);
         processor_load(words.data(), count);
@@ -1054,7 +1055,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
       int which = arg<int32_t>(rq, 4);
       int kr = 0;
-      if (which == 3) name = ipc::kobject_port(Kobj::kIoMain, 0);  // HOST_IO_MAIN_PORT
+      if (which == 3) name = ipc::io_main_port();  // HOST_IO_MAIN_PORT
       else kr = ipc::host_special_get(which, &name);
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
@@ -1293,8 +1294,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_io_main: {
-      // A new send right each time (names cached across fork would be stale).
-      uint32_t name = ipc::kobject_port(Kobj::kIoMain, 0), disp = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t name = ipc::io_main_port(), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -2046,6 +2046,58 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_policy: {
+      // (policy, baseCnt, base[baseCnt], set_limit) -> RetCode (used by pthread_setschedparam).
+      if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int32_t policy = arg<int32_t>(rq, 0);
+      const uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > qos_nice::kPolicyBaseMax || rq.data_size < 12 + 4 * count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t base[qos_nice::kPolicyBaseMax] = {};
+      if (count) memcpy(base, rq.data + 8, 4 * count);
+      const auto act = qos_nice::decode_thread_policy(policy, count, base);
+      if (act.kr == KERN_SUCCESS && act.op != qos_nice::PolicyOp::kNoop)
+        threads::qos_nice_apply_policy(rq.remote, act);
+      n = r.simple(act.kr);
+      return 0;
+    }
+    case gen::MIG_thread_set_policy: {
+      // (pset[port], policy, baseCnt, base[baseCnt], limitCnt, limit[limitCnt]) -> RetCode.
+      uint32_t dcnt = 0;
+      if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+      if (kind != Kobj::kThread || !(rq.bits & MACH_MSGH_BITS_COMPLEX) || dcnt != 1 ||
+          rq.nports != 1 || !rq.ports[0] || rq.data_size < 12) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int32_t policy = arg<int32_t>(rq, 0);
+      const uint32_t base_count = arg<uint32_t>(rq, 4);
+      if (base_count > qos_nice::kPolicyBaseMax || rq.data_size < 12 + 4 * base_count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t limit_off = 8 + 4 * base_count;
+      const uint32_t limit_count = arg<uint32_t>(rq, limit_off);
+      if (limit_count > qos_nice::kPolicyLimitMax ||
+          rq.data_size < limit_off + 4 + 4 * limit_count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t base[qos_nice::kPolicyBaseMax] = {};
+      int32_t limit[qos_nice::kPolicyLimitMax] = {};
+      if (base_count) memcpy(base, rq.data + 8, 4 * base_count);
+      if (limit_count) memcpy(limit, rq.data + limit_off + 4, 4 * limit_count);
+      const auto act = qos_nice::decode_thread_set_policy(policy, base_count, base, limit_count, limit);
+      if (act.kr == KERN_SUCCESS && act.op != qos_nice::PolicyOp::kNoop)
+        threads::qos_nice_apply_policy(rq.remote, act);
+      n = r.simple(act.kr);
+      return 0;
+    }
     case gen::MIG_thread_policy_set: {
       // (flavor, policy_infoCnt, policy_info[policy_infoCnt]) -> RetCode.
       if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8) {
@@ -2209,8 +2261,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_thread_set_policy:
-    case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
     case gen::MIG_thread_depress_abort_from_user:
       n = r.simple(KERN_SUCCESS);
