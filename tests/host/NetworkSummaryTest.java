@@ -131,6 +131,29 @@ public final class NetworkSummaryTest {
         }
         if (!"none recorded".equals(NetworkSummary.lastNetworkCheck(last, 1060000)))
             throw new AssertionError("no last check");
+        // DNS daemon evidence: the last kernel/daemon lines, bounded and
+        // printable, never an address or a name the guest asked for.
+        File log = Files.createTempFile("ikernel", ".log").toFile();
+        try {
+            Files.write(log.toPath(), ("ikernel: wifi: on\n"
+                    + "ikernel: dns4: guest poll publisher=not-held route-match=1 servers=0\n"
+                    + "[pid 42 fd 2] idroid-dns: published en0 service up=1 router=1 dns_servers=2\n"
+                    + "ikernel: dns4: guest poll publisher=held route-match=1 servers=1\n"
+                    + "ikernel: resolve4: queries=64 answered=60 empty=4 via-android=64 via-udp=0 last=answered\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String evidence = NetworkSummary.daemonEvidence(log);
+            if (!evidence.contains("publisher=held") || evidence.contains("not-held")
+                    || !evidence.contains("queries=64")
+                    || !evidence.contains("idroid-dns: published en0"))
+                throw new AssertionError("daemon evidence: " + evidence);
+            Files.write(log.toPath(), "ikernel: wifi: on\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!"none in ikernel.log tail".equals(NetworkSummary.daemonEvidence(log)))
+                throw new AssertionError("no daemon evidence");
+        } finally {
+            Files.delete(log.toPath());
+        }
+        if (!"unavailable".equals(NetworkSummary.daemonEvidence(log)))
+            throw new AssertionError("missing log evidence");
         System.out.println("NetworkSummaryTest passed");
     }
 }

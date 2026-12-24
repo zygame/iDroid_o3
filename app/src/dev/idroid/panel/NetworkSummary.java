@@ -88,10 +88,10 @@ final class NetworkSummary {
     }
 
     /**
-     * When a published file was last written, as an age: a network-dns older
-     * than the boot beside a fresh network-v4 is either an unchanged server
-     * list (NetworkLink does not rewrite those) or a publisher that stopped,
-     * and the lock above is what tells those apart.
+     * When a published file was last written, as an age. NetworkLink confirms
+     * an unchanged DNS list by touching network-dns rather than renaming a
+     * copy over it, so the age is when the list was last confirmed, and the
+     * lock above is what says whether the kernel trusts it at all.
      */
     static String writtenAgo(File file, long nowMillis) {
         try {
@@ -113,6 +113,55 @@ final class NetworkSummary {
             if (!file.isFile()) return "absent";
             return file.length() + " bytes";
         } catch (SecurityException e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * The last DNS-layer evidence in ikernel.log's tail: the kernel's dns4
+     * poll line (the daemon asking what servers to publish, and whether the
+     * publisher lock and route let the kernel answer), its resolve4 outcome
+     * counts, and the daemon's own last line. Counts and booleans only --
+     * a line that is not plain printable ASCII of bounded length is dropped
+     * rather than copied into a shared archive. No line at all is itself
+     * the finding: the daemon never polled, or its binary predates the
+     * logging and the kernel lines have not been seen either.
+     */
+    static String daemonEvidence(File log) {
+        try {
+            if (!log.isFile()) return "unavailable";
+            long length = log.length();
+            int tail = (int) Math.min(length, 1 << 20);
+            byte[] bytes = new byte[tail];
+            try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
+                in.seek(length - tail);
+                in.readFully(bytes);
+            }
+            String dns4 = null, resolve4 = null, daemon = null;
+            for (String line : new String(bytes, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                String text = line.trim();
+                if (text.length() > 200) continue;
+                boolean printable = true;
+                for (int i = 0; i < text.length(); i++) {
+                    char c = text.charAt(i);
+                    if (c < 0x20 || c > 0x7e) { printable = false; break; }
+                }
+                if (!printable) continue;
+                if (text.startsWith("ikernel: dns4:")) dns4 = text;
+                else if (text.startsWith("ikernel: resolve4:")) resolve4 = text;
+                else if (text.contains("] idroid-dns:")) daemon = text.substring(text.indexOf("] ") + 2);
+                else if (text.startsWith("idroid-dns:")) daemon = text;
+            }
+            if (dns4 == null && resolve4 == null && daemon == null)
+                return "none in ikernel.log tail";
+            StringBuilder out = new StringBuilder();
+            for (String part : new String[] {dns4, resolve4, daemon}) {
+                if (part == null) continue;
+                if (out.length() > 0) out.append("; ");
+                out.append(part);
+            }
+            return out.toString();
+        } catch (IOException | SecurityException e) {
             return "unavailable";
         }
     }

@@ -174,10 +174,16 @@ public final class NetworkDnsReplay {
         update(first);
         expect(wanted);
         Path saved = Files.createLink(dns.getParent().resolve("saved-dns"), dns);
+        // An unchanged list is confirmed, not rewritten: same inode, but the
+        // mtime moves so the age in a log archive is the last confirmation,
+        // not the day the server list last changed.
+        Files.setLastModifiedTime(dns, java.nio.file.attribute.FileTime.fromMillis(1000000));
         block();
         update(next);
         expect(wanted);
         check(Files.isSameFile(saved, dns), "duplicate replaced the publication");
+        check(Files.getLastModifiedTime(dns).toMillis() > 1000000,
+                "duplicate did not confirm the publication's age");
         check(Files.exists(staging.resolve("busy")), "duplicate touched staging");
     }
 

@@ -759,8 +759,18 @@ kernel trusts is held, and the size of the `idroid-dns` binary in the root;
 collecting logs never runs the check itself. `idroid-dns` likewise says in
 `ikernel.log` when its proxy state changes (kinds only) and what configd made
 of its published service (the global DNS server count and whether it is the
-primary IPv4 service). An absent helper or a missing report leaves the guest
-status unknown.
+primary IPv4 service). The kernel adds the evidence a daemon binary older
+than that logging cannot: an `ikernel: dns4:` line when what it hands the
+daemon's poll changes (publisher lock held, route match, server count --
+never the addresses), and an `ikernel: resolve4:` outcome count (answered
+against empty, Android's resolver against the UDP fallback, never the name
+asked for) on the first query, an outcome flip, and every 64th. `device.txt`
+quotes the last of each. The publisher lock is a live holder, not a file
+that can go stale: NetworkLink takes it before publishing, retries it on
+every refresh and boot if it failed once, and confirms an unchanged server
+list by touching `network-dns`, so its age is the last confirmation rather
+than the day the list last changed. An absent helper or a missing report
+leaves the guest status unknown.
 
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use

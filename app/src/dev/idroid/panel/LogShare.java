@@ -55,6 +55,8 @@ final class LogShare {
                     + ", publisher lock " + NetworkSummary.publisherLock(new File(home, "network-dns.lock")) + ")"
                     + "\n- idroid-dns in root: "
                     + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    + "\n- DNS daemon evidence: "
+                    + NetworkSummary.daemonEvidence(new File(home, "ikernel.log"))
                     // Only a check the user ran and consented to (Settings): collecting
                     // logs must not itself send the guest to example.com.
                     + "\n- Last guest network check (en0/libc DNS/HTTPS): "
