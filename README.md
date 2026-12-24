@@ -4,7 +4,7 @@
 
 ## O3 1507 · 网络与线程调度预览版
 
-[下载 1507 APK 和查看发布说明](https://github.com/zygame/iDroid_o3/releases/tag/o3-1507) · [1507 源码](https://github.com/zygame/iDroid_o3/tree/fix/xring-o3-1507)
+[查看 1507 发布说明与源码](https://github.com/zygame/iDroid_o3/releases/tag/o3-1507) · [1507 源码](https://github.com/zygame/iDroid_o3/tree/fix/xring-o3-1507)
 
 小米 18 Fold（玄戒 O3）测试版，版本号 0.12.0-1507-o3，可覆盖安装同签名的 1505 和 1506。请先备份重要数据。
 
