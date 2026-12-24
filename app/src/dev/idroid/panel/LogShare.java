@@ -63,6 +63,7 @@ final class LogShare {
                     + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
+                    + "\n- Panel bitmap draws (process)=" + PanelView.bitmapDraws.get()
                     + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));

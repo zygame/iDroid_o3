@@ -174,6 +174,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
+    private Bitmap spareFrame;
+    static final java.util.concurrent.atomic.AtomicLong bitmapDraws = new java.util.concurrent.atomic.AtomicLong();
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
@@ -1191,7 +1193,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
-                if (layerOnScreen) frame = null;
+                if (layerOnScreen) frame = spareFrame = null;
                 showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
             }
@@ -1249,6 +1251,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                                 // the GPU's layer is over it and fades in instead (placeLayer), the animation
                                 // whole under it.
                                 if (frame != null && panelOn && shown > 0 && shownHereOrLater(frame)) {
+                                    bitmapDraws.incrementAndGet();
                                     if (quarterTurns == 0) {
                                         c.drawBitmap(frame, null, screen, bitmapPaint);
                                     } else {
@@ -1540,7 +1543,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
-            frame = null;
+            frame = spareFrame = null;
         }
         if (hadFrame) draw();
         // A Mac's or a TV's first frame says that its system is up (up()), and may come once
@@ -1660,7 +1663,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hadFrame;
         synchronized (lock) {
             hadFrame = frame != null;
-            frame = null;
+            frame = spareFrame = null;
             ++linkFrames;
         }
         if (hadFrame) draw();
@@ -1729,11 +1732,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (skipLinkFrame()) return false; // GPU may have taken over while waiting
             synchronized (lock) {
                 if (keptAside(width, height, pixels)) return false;
-                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                    resized = true;
-                }
-                frame.copyPixelsFromBuffer(pixels);
+                resized = frame == null || frame.getWidth() != width || frame.getHeight() != height;
+                // Avoid overwriting the last bitmap submitted to the hardware canvas.
+                Bitmap next = resized ? null : spareFrame;
+                if (next == null || next.getWidth() != width || next.getHeight() != height)
+                    next = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                next.copyPixelsFromBuffer(pixels);
+                spareFrame = resized ? null : frame;
+                frame = next;
                 ++linkFrames;
             }
         }

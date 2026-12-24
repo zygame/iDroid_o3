@@ -3588,11 +3588,11 @@ public final class SettingsActivity extends Activity {
         Dialogs.builder(this).setTitle(R.string.settings_feedback)
                 .setItems(choices, (dialog, which) -> {
                     // Use the field ids in bug.yml. A body parameter bypasses the required form.
-                    String url = which == 0 ? android.net.Uri.parse(UPSTREAM + "/issues/new").buildUpon()
+                    String url = which == 0 ? android.net.Uri.parse(SOURCE + "/issues/new").buildUpon()
                             .appendQueryParameter("template", "bug.yml")
                             .appendQueryParameter("version", version)
                             .appendQueryParameter("device", phone).build().toString()
-                            : UPSTREAM + "/issues/new/choose";
+                            : SOURCE + "/issues/new/choose";
                     UpdateCheck.open(this, url);
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }

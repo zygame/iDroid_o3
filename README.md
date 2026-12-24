@@ -2,6 +2,13 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
 
+## O3 1508 · 相机诊断与输入闪烁测试版
+
+- “提交问题”的预填表单和模板选择均转到 zygame/iDroid_o3，需仓库管理员开启 Issues。
+- 1507 日志显示相机服务收到请求，但没有打开视频流。1508 在指定 Duo 缓存上记录 ISP 调用目标，不跳过未经确认的函数。
+- 备用显示路径交替使用两张位图，增加一帧内存开销。复现输入闪烁后请在同一进程导出日志，对照 device.txt 中的 Panel bitmap draws 和 Layer submit。
+- 黑屏和闪烁均需真机验证。请勿公开完整日志。
+
 ## O3 1507 · 网络与线程调度预览版
 
 [查看 1507 发布说明与源码](https://github.com/zygame/iDroid_o3/releases/tag/o3-1507) · [1507 源码](https://github.com/zygame/iDroid_o3/tree/fix/xring-o3-1507)

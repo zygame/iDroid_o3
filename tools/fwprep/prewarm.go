@@ -480,6 +480,25 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 		prewarmLogf("CMCapture at %#x does not export FigCapturePreloadShaders where this can read it", imageAddr)
 	}
 	if prewarm == 0 {
+		// Return PCs from the 1507 ISP bundle load. Read only, never patch by proximity.
+		if imageAddr == 0x1b0404000 && preload == 0x1b074d93c {
+			for _, pc := range []uint64{0x1b074e658, 0x1b0750284, 0x1b0490740} {
+				if !header.inText(pc) {
+					continue
+				}
+				b, ok := readCacheAt(files, pc, 4)
+				if !ok {
+					continue
+				}
+				w := le.Uint32(b)
+				if w>>26 != 0x25 {
+					prewarmLogf("ISP %#x no direct BL", pc)
+					continue
+				}
+				dst := uint64(int64(pc) + int64(int32(w<<6)>>4))
+				prewarmLogf("ISP %#x BL %#x local=%t sha256=%s", pc, dst, header.inText(dst), wordDigest(w))
+			}
+		}
 		prewarmLogf("PrewarmThreadSafeSBPs is not exported by CMCapture, so its call site cannot be " +
 			"located by name and no address is guessed; the prewarm is left as it is. " +
 			"Locating it needs the Duo cache's local symbols (the .symbols file the install discards) " +
