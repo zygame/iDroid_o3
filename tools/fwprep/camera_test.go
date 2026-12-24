@@ -785,3 +785,163 @@ func TestCameraAmbiguousProfileOverwritesNothing(t *testing.T) {
 		}
 	}
 }
+
+// A Duo's V68 profile as the 1502 boot logged it: 12 devices, no
+// "Front Camera" (only front metadata devices), against a 3-lens
+// inventory. The two back lenses must configure and the front lens be
+// skipped, not fail the whole profile and leave the provider uninstalled.
+func TestCameraPartialMatchV68(t *testing.T) {
+	names := []string{"Back Camera", "Back Ultra Wide Camera", "Back Dual Wide Camera",
+		"Inner Ultra Wide Camera", "Outer Ultra Wide Camera", "Omaha Ultra Wide Camera",
+		"Inner Wide Camera", "Outer Wide Camera", "Omaha Wide Camera",
+		"Front Ultra Wide Metadata Camera", "Reno Front Ultra Wide Metadata Camera", "Microphone"}
+	var devices []any
+	for _, name := range names {
+		device := map[string]any{"uniqueName": name}
+		if name != "Microphone" {
+			device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}
+		}
+		devices = append(devices, device)
+	}
+	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lenses := map[string]cameraLens{
+		"Back Camera":   {Width: 4096, Height: 3072},
+		ultraWideCamera: {Width: 4096, Height: 3072},
+		"Front Camera":  {Width: 2304, Height: 1728},
+	}
+	out, err := configureCameraProfile(source, lenses, true)
+	if err != nil {
+		t.Fatalf("2 of 3 matched must configure, got %v", err)
+	}
+	var got struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AVCaptureDevices) != 3 {
+		t.Fatalf("%d devices, want the 2 back lenses and the microphone: %v",
+			len(got.AVCaptureDevices), got.AVCaptureDevices)
+	}
+	want := []struct {
+		name   string
+		stream uint64
+		port   string
+	}{
+		{"Back Camera", 5, "PortTypeBack"},
+		{ultraWideCamera, 6, "PortTypeBackSuperWide"},
+	}
+	for i, w := range want {
+		d := got.AVCaptureDevices[i]
+		if d["uniqueName"] != w.name || d["iDroidStream"] != w.stream || d["iDroidPortType"] != w.port {
+			t.Fatalf("device %d = %v, want %s stream %d %s", i, d, w.name, w.stream, w.port)
+		}
+		fig := d["MultiStream"].(map[string]any)["FigCaptureStreamFormats"].(map[string]any)
+		if len(fig) != 1 {
+			t.Fatalf("%s carries %d FigCaptureStreamFormats, want exactly 1", w.name, len(fig))
+		}
+	}
+	if got.AVCaptureDevices[2]["uniqueName"] != "Microphone" {
+		t.Fatalf("third device = %v, want the microphone, not a renamed metadata camera",
+			got.AVCaptureDevices[2]["uniqueName"])
+	}
+	for _, d := range got.AVCaptureDevices {
+		if strings.Contains(d["uniqueName"].(string), "Metadata") {
+			t.Fatalf("metadata device was mapped onto a lens: %v", d["uniqueName"])
+		}
+	}
+}
+
+// Zero usable streams still fails, naming each skipped lens and why; a
+// lens whose device has no presets is skipped while the others configure.
+func TestCameraPartialMatchZeroAndNoPresets(t *testing.T) {
+	profile := func(devices ...any) []byte {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	withPresets := func(name string) map[string]any {
+		return map[string]any{"uniqueName": name, "MultiStream": map[string]any{
+			"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}}}}
+	}
+	lens := cameraLens{Width: 1280, Height: 720}
+	// Only metadata/virtual devices and a microphone: nothing usable.
+	_, err := configureCameraProfile(profile(
+		map[string]any{"uniqueName": "Front Ultra Wide Metadata Camera"},
+		map[string]any{"uniqueName": "Back Dual Wide Camera"},
+		map[string]any{"uniqueName": "Microphone"},
+	), map[string]cameraLens{"Back Camera": lens, "Front Camera": lens}, true)
+	if err == nil || !strings.Contains(err.Error(), "0 of 2 matched") ||
+		!strings.Contains(err.Error(), `"Back Camera" (no profile device maps to this lens)`) ||
+		!strings.Contains(err.Error(), `"Front Camera" (no profile device maps to this lens)`) {
+		t.Fatalf("zero match error = %v, want both lenses named with reasons", err)
+	}
+	// The back device has no presets; the front lens still configures.
+	out, err := configureCameraProfile(profile(
+		map[string]any{"uniqueName": "Back Camera"},
+		withPresets("Front Camera"),
+	), map[string]cameraLens{"Back Camera": lens, "Front Camera": lens}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AVCaptureDevices) != 1 || got.AVCaptureDevices[0]["uniqueName"] != "Front Camera" {
+		t.Fatalf("devices = %v, want only the front camera", got.AVCaptureDevices)
+	}
+}
+
+// A configure failure (zero match) writes nothing: the previous boot's
+// board profile, its D27 copy and the installed provider stay as they were.
+func TestCameraZeroMatchKeepsPreviousConfig(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	board := filepath.Join(framework, "V68", "AVCaptureSession.plist")
+	if err := os.MkdirAll(filepath.Dir(board), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The board profile's original matches no inventory lens.
+	if err := writePlist(board+".idroid-original", map[string]any{"AVCaptureDevices": []any{
+		map[string]any{"uniqueName": "Front Ultra Wide Metadata Camera"},
+		map[string]any{"uniqueName": "Microphone"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	previous := map[string]string{
+		board:                              "previous configured V68 profile",
+		filepath.Join(root, cameraProfile): "previous D27 copy",
+		filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"): "previous provider",
+	}
+	for path, contents := range previous {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("new provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Front Camera":{"width":2304,"height":1728}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, module, caps, "-microphone"}); err == nil ||
+		!strings.Contains(err.Error(), "0 of 1 matched") {
+		t.Fatalf("cameraCmd error = %v, want a zero-match failure", err)
+	}
+	for path, contents := range previous {
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != contents {
+			t.Fatalf("%s = %q, error %v: the previous configuration was overwritten", path, b, err)
+		}
+	}
+}

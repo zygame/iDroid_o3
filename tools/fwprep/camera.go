@@ -157,6 +157,16 @@ const ultraWideCamera = "Back Ultra Wide Camera"
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
+// Deliberately not mapped onto "Front Camera": V68's "Front Ultra Wide
+// Metadata Camera" (and its Reno variant). The name says metadata, not
+// capture, and nothing yet shows it carries session presets, a Fig format
+// or a front port type of its own; the provider would accept any device
+// fwprep stamps stream 7 / PortTypeFront with one synthesized Fig format,
+// so provider acceptance is no evidence CMCapture would open it as the
+// front camera. It stays unmapped (and logged with its preset/Fig counts)
+// until a profile dump shows capture fields; the back lenses configure
+// without it meanwhile.
+
 var cameraLensKinds = map[string]struct {
 	stream int
 	port   string
@@ -315,8 +325,11 @@ func cameraCmd(args []string) error {
 	if err = verifyCameraServices(filepath.Join(root, registryDir, registryFile)); err != nil {
 		return err
 	}
-	cameraLogf("profile %s configured for %s, provider %d bytes installed, services published",
-		rel(path), strings.Join(names, ", "), len(module))
+	// Not "for <every inventory lens>": a partial match configures only the
+	// lenses configureCameraProfile logged as streams, and naming the whole
+	// inventory here would claim the skipped ones too.
+	cameraLogf("profile %s configured (streams above), provider %d bytes installed, services published",
+		rel(path), len(module))
 	return nil
 }
 
@@ -406,8 +419,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	cameraLogf("profile carries %d devices: %s", len(devices), strings.Join(carried, ", "))
 	var active []any
 	var streams []string
+	var configured []string
 	var microphone map[string]any
 	seen := map[string]bool{}
+	// Why an inventory lens got no stream, where a profile device named it
+	// but could not serve it. A lens no device maps to is filled in at the
+	// end. One usable stream is enough to configure (a board whose profile
+	// has no device for one lens — V68 has no "Front Camera" — must not lose
+	// the lenses it does match, and with them the provider install); only
+	// zero usable streams fails, before anything is written, so the
+	// previous boot's profile and provider stay in place.
+	skipped := map[string]string{}
 	// The back camera's preset names, which the ultra wide device takes where it has none.
 	backPresets := map[string]any{}
 	hasFront := false
@@ -445,7 +467,18 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			case unique == "Microphone":
 				cameraLogf("device %q: microphone, kept only with -microphone (now %v)", unique, withMic)
 			case name == "":
-				cameraLogf("device %q: skipped, no lens mapping for this uniqueName", unique)
+				// The counts are the evidence a future mapping decision
+				// needs: a metadata or virtual device that carries no
+				// session presets or Fig formats of its own is not a
+				// capture stream waiting for a name, and one that does
+				// still needs its position/port fields checked before
+				// it is renamed onto a lens.
+				multi, _ := device["MultiStream"].(map[string]any)
+				presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+				fig, _ := multi["FigCaptureStreamFormats"].(map[string]any)
+				cameraLogf("device %q: skipped, no lens mapping for this uniqueName "+
+					"(%d session presets, %d FigCaptureStreamFormats in this profile)",
+					unique, len(presets), len(fig))
 			case seen[name]:
 				cameraLogf("device %q: skipped, %q already has a stream", unique, name)
 			default:
@@ -468,12 +501,13 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			}
 		}
 		if len(presets) == 0 {
-			if name == ultraWideCamera { // optional: only this lens is left out
-				cameraLogf("device %q -> %q: skipped, no session presets in this profile", unique, name)
-				delete(seen, name)
-				continue
-			}
-			return nil, fmt.Errorf("%s has no session presets in this profile", name)
+			// This lens is left out, not the whole profile: another
+			// device for the same lens later in the profile may still
+			// serve it, and the other lenses configure regardless.
+			cameraLogf("device %q -> %q: skipped, no session presets in this profile", unique, name)
+			skipped[name] = fmt.Sprintf("profile device %q has no session presets", unique)
+			delete(seen, name)
+			continue
 		}
 		format := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
 		video := format
@@ -550,6 +584,8 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port
 		active = append(active, device)
+		configured = append(configured, name)
+		delete(skipped, name)
 		// The stream the guest provider will make of this device: its byte to
 		// the app, its port type, and the format counts it checks (exactly one
 		// FigCaptureStreamFormats entry, or it skips the lens).
@@ -558,15 +594,38 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		streams = append(streams, stream)
 		cameraLogf("device %q: %s", unique, stream)
 	}
-	// The ultra wide lens is optional: a profile without its device keeps the other two.
-	want := len(lenses)
-	if _, wide := lenses[ultraWideCamera]; wide && !seen[ultraWideCamera] {
-		cameraLogf("the profile has no usable ultra wide device; %s left out", ultraWideCamera)
-		want--
+	// Partial match is a configuration, not a failure: every inventory lens
+	// either has a stream above or is named here with why it was skipped.
+	// Only zero usable streams fails (the microphone does not count), and
+	// it fails here, before cameraCmd writes the profile or installs the
+	// provider, so the previous boot's camera files stay usable.
+	var unmatched []string
+	names := make([]string, 0, len(lenses))
+	for name := range lenses {
+		names = append(names, name)
 	}
-	if len(active) == 0 || len(active) != want {
-		return nil, fmt.Errorf("no matching profile for the available lenses (%d of %d matched): profile carries %s",
-			len(active), want, strings.Join(carried, ", "))
+	sort.Strings(names)
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		reason := skipped[name]
+		if reason == "" {
+			reason = "no profile device maps to this lens"
+		}
+		unmatched = append(unmatched, fmt.Sprintf("%q (%s)", name, reason))
+	}
+	if len(active) == 0 {
+		return nil, fmt.Errorf("no matching profile for the available lenses (0 of %d matched): "+
+			"skipped %s; profile carries %s",
+			len(lenses), strings.Join(unmatched, ", "), strings.Join(carried, ", "))
+	}
+	if len(unmatched) > 0 {
+		cameraLogf("partial match: configured %d of %d lenses [%s]; skipped %s",
+			len(active), len(lenses), strings.Join(configured, ", "), strings.Join(unmatched, ", "))
+	} else {
+		cameraLogf("full match: configured %d of %d lenses [%s]",
+			len(active), len(lenses), strings.Join(configured, ", "))
 	}
 	cameraLogf("configured %d streams: %s", len(streams), strings.Join(streams, "; "))
 	// Camera needs the firmware audio presets to create its AVCaptureDeviceInput.
