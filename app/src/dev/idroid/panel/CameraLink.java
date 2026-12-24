@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 import org.json.JSONException;
 import dev.idroid.panel.CameraSelection.Request;
@@ -63,11 +64,48 @@ final class CameraLink implements Closeable {
         // told, as the streams deliver them (before rotation), for every camera opened after.
         String sentCameraId;
         Size sentPreview, sentStill;
+        /** Sender thread only: this connection's first frame has gone to the guest. */
+        boolean firstFrameSent;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
             this.wide = wide;
         }
+    }
+
+    // Cumulative since this link was made, so a pause (or a log archive) can tell
+    // a guest that never connected from one whose handshake failed and one that
+    // connected and went away: "paused, no stream" alone could not. Counted at
+    // accept, after the UID check, and after the first byte (the stream mode:
+    // 5 back, 6 ultra wide, 7 front, 8/9 the encoders), then at Camera2 open,
+    // session ready and the first frame sent on each connection.
+    private final AtomicInteger accepted = new AtomicInteger();
+    private final AtomicInteger uidPassed = new AtomicInteger();
+    private final AtomicInteger uidRejected = new AtomicInteger();
+    private final AtomicInteger firstBytes = new AtomicInteger();
+    private final AtomicInteger streams = new AtomicInteger();
+    private final AtomicInteger encodersSeen = new AtomicInteger();
+    private final AtomicInteger ended = new AtomicInteger();
+    private final AtomicInteger cameraOpened = new AtomicInteger();
+    private final AtomicInteger sessionReady = new AtomicInteger();
+    private final AtomicInteger firstFrames = new AtomicInteger();
+    private final AtomicInteger framesSent = new AtomicInteger();
+
+    private String counts() {
+        return "accepted=" + accepted.get() + " uidPassed=" + uidPassed.get()
+                + " uidRejected=" + uidRejected.get() + " firstBytes=" + firstBytes.get()
+                + " streams=" + streams.get() + " encoders=" + encodersSeen.get()
+                + " ended=" + ended.get() + " cameraOpened=" + cameraOpened.get()
+                + " sessionReady=" + sessionReady.get() + " firstFrames=" + firstFrames.get()
+                + " framesSent=" + framesSent.get();
+    }
+
+    /** What the counts say about the guest, for the pause/resume lines. */
+    private String guestState() {
+        if (current != null) return "iOS connected";
+        if (accepted.get() == 0) return "no stream (guest never connected)";
+        if (streams.get() == 0) return "no stream (guest connected but no handshake completed)";
+        return "no stream (guest disconnected)";
     }
 
     private final File path;
@@ -118,6 +156,7 @@ final class CameraLink implements Closeable {
         if (manager != null) manager.registerAvailabilityCallback(availability, handler);
         socketThread.start();
         sender = new Handler(socketThread.getLooper());
+        Log.i("iDroidCamera", "listening on " + path + " (" + counts() + ")");
         new Thread(this::serve, "camera-link").start();
     }
 
@@ -125,6 +164,8 @@ final class CameraLink implements Closeable {
         while (!closed) {
             try {
                 LocalSocket peer = listener.accept();
+                Log.i("iDroidCamera", "guest connection accepted (#" + accepted.incrementAndGet()
+                        + ", " + counts() + ")");
                 if (closed) {
                     try { peer.close(); } catch (IOException ignored) {}
                     break;
@@ -139,11 +180,26 @@ final class CameraLink implements Closeable {
     private void handleClient(LocalSocket peer) {
         Client client = null;
         try (LocalSocket socket = peer) {
-            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
+            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) {
+                uidRejected.incrementAndGet();
+                Log.w("iDroidCamera", "guest connection rejected: peer is not this app (" + counts() + ")");
+                return;
+            }
+            Log.i("iDroidCamera", "guest connection UID ok (#" + uidPassed.incrementAndGet()
+                    + ", " + counts() + ")");
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
+            if (mode < 0) {
+                Log.w("iDroidCamera", "guest connection closed before its first byte (" + counts() + ")");
+                return;
+            }
+            Log.i("iDroidCamera", "guest first byte " + mode + " (#" + firstBytes.incrementAndGet()
+                    + (mode == 5 ? " back" : mode == 6 ? " back ultra wide" : mode == 7 ? " front"
+                       : mode == 8 || mode == 9 ? " encoder" : " unknown")
+                    + ", " + counts() + ")");
             if (mode == 8 || mode == 9) {
+                encodersSeen.incrementAndGet();
                 synchronized (this) {
                     if (closed) return;
                     encoders.add(socket);
@@ -159,7 +215,8 @@ final class CameraLink implements Closeable {
                 return;
             }
             Log.i("iDroidCamera", "guest stream connected, mode " + mode
-                    + (mode == 7 ? " (front)" : mode == 6 ? " (back ultra wide)" : " (back)"));
+                    + (mode == 7 ? " (front)" : mode == 6 ? " (back ultra wide)" : " (back)")
+                    + " (#" + streams.incrementAndGet() + ", " + counts() + ")");
             socket.setSoTimeout(0);
             client = new Client(socket, mode == 7, mode == 6);
             Client previous;
@@ -178,7 +235,7 @@ final class CameraLink implements Closeable {
             while (in.read() == 1)
                 handler.post(() -> captureStill(active));
         } catch (IOException e) {
-            if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
+            if (!closed) Log.w("iDroidCamera", "Capture connection closed (" + counts() + ")", e);
         } finally {
             if (client != null) {
                 Client finishing = client;
@@ -187,7 +244,9 @@ final class CameraLink implements Closeable {
                     wasCurrent = (current == finishing);
                     if (wasCurrent) current = null;
                 }
-                if (wasCurrent) Log.i("iDroidCamera", "stream ended" + (paused ? " while away" : ""));
+                ended.incrementAndGet();
+                Log.i("iDroidCamera", "stream ended" + (paused ? " while away" : "")
+                        + (wasCurrent ? "" : " (already replaced)") + " (" + counts() + ")");
                 if (wasCurrent) handler.post(() -> releaseCameraIf(finishing));
             }
         }
@@ -248,9 +307,13 @@ final class CameraLink implements Closeable {
                 manager.openCamera(source.id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
                         if (opened != generation || current != client || closed || paused) {
+                            Log.w("iDroidCamera", "Camera2 " + device.getId()
+                                    + " opened stale (replaced, closed or paused): closing it (" + counts() + ")");
                             device.close();
                             return;
                         }
+                        Log.i("iDroidCamera", "Camera2 opened " + device.getId()
+                                + " (#" + cameraOpened.incrementAndGet() + ", " + counts() + ")");
                         camera = device;
                         cameraRotation = rotation;
                         zoomRatio = source.zoom;
@@ -584,9 +647,10 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
-                    Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
+                    Log.i("iDroidCamera", "Camera2 session ready " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
-                          + (zoomRatio == null ? "" : " zoom " + zoomRatio));
+                          + (zoomRatio == null ? "" : " zoom " + zoomRatio)
+                          + " (#" + sessionReady.incrementAndGet() + ", " + counts() + ")");
                     configured.setRepeatingRequest(preview, null, handler);
                     TorchLink.cameraStreaming(camera.getId(), torch);
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
@@ -663,8 +727,20 @@ final class CameraLink implements Closeable {
                 }
                 sending = true;
                 sender.post(() -> {
-                    try { out.write(frame); }
-                    catch (IOException e) { disconnect(client.socket); }
+                    try {
+                        out.write(frame);
+                        framesSent.incrementAndGet();
+                        if (!client.firstFrameSent) {
+                            client.firstFrameSent = true;
+                            Log.i("iDroidCamera", "first frame sent to the guest ("
+                                    + (client.front ? "front" : client.wide ? "back ultra wide" : "back")
+                                    + ", tag " + frame[0] + ", " + frame.length + " bytes, #"
+                                    + firstFrames.incrementAndGet() + ", " + counts() + ")");
+                        }
+                    } catch (IOException e) {
+                        Log.w("iDroidCamera", "sending a frame to the guest failed (" + counts() + ")", e);
+                        disconnect(client.socket);
+                    }
                     handler.post(() -> {
                         sending = false;
                         if (tag == 1) onImageAvailable(source);
@@ -749,7 +825,7 @@ final class CameraLink implements Closeable {
      *  iOS does not reconnect a stream that is cut, and its preview stayed frozen. */
     void pause() {
         paused = true;
-        Log.i("iDroidCamera", "paused, " + (current != null ? "iOS connected" : "no stream"));
+        Log.i("iDroidCamera", "paused, " + guestState() + " (" + counts() + ")");
         releaseNow();
     }
 
@@ -759,7 +835,7 @@ final class CameraLink implements Closeable {
         lost = false;
         retries = errors = 0;
         Client client = current;
-        Log.i("iDroidCamera", "resumed, " + (client != null ? "iOS connected" : "no stream"));
+        Log.i("iDroidCamera", "resumed, " + guestState() + " (" + counts() + ")");
         if (client != null) startWhenAllowed(client);
     }
 

@@ -319,13 +319,29 @@ final class Gpu {
         Collections.addAll(options, "--gpu", socket);
         // An earlier boot may have installed the ISP. Leave its files intact.
         // IOKit omits the camera if cameracaptured cannot use the GPU.
-        boolean capture = enableCamera && hasCameraProvider(home);
+        boolean provider = hasCameraProvider(home);
+        boolean capture = enableCamera && provider;
+        String cameraOption;
         if (restricted) {
             Collections.addAll(options, "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
             if (capture) Collections.addAll(options, "--gpu-only", "cameracaptured");
+            cameraOption = capture ? "--gpu-only cameracaptured"
+                    : "none (restricted: cameracaptured gets no GPU)";
         } else if (!capture) {
             Collections.addAll(options, "--gpu-not", "cameracaptured");
+            cameraOption = "--gpu-not cameracaptured";
+        } else {
+            cameraOption = "none (cameracaptured unrestricted)";
         }
+        // The camera's GPU gate in one line: whether the setting asked for a
+        // camera, whether an ISP file is in the root (a file's presence only:
+        // it does not say this boot's preparation succeeded or the guest
+        // service started), and the parameter ikernel finally got. A black
+        // guest camera otherwise leaves a gated-out cameracaptured looking
+        // like a guest that never connected.
+        Log.i(TAG, "camera GPU gate: enableCamera=" + enableCamera
+                + " hasCameraProvider=" + provider + " restricted=" + restricted
+                + " capture=" + capture + " option=" + cameraOption);
         return options;
     }
 

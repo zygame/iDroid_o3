@@ -327,10 +327,18 @@ final class GuestFiles {
         }
     }
 
+    /** The fwprep camera command, or why there is none; and whether its lens inventory is this boot's. */
+    static final class CameraCommand {
+        ProcessBuilder builder; // null where preparation is skipped
+        boolean staleInventory; // the last boot's inventory, Camera2 having none this boot
+        String skip;            // why builder is null
+    }
+
     // A transient Camera2 failure leaves the installed ISP usable. Rebuild its profile
     // with the last lens inventory so a microphone setting change still takes effect.
-    static ProcessBuilder cameraCommand(File fwprep, File root, File provider, File inventory,
-                                        org.json.JSONObject lenses, boolean microphone) throws IOException {
+    static CameraCommand cameraCommand(File fwprep, File root, File provider, File inventory,
+                                       org.json.JSONObject lenses, boolean microphone) throws IOException {
+        CameraCommand command = new CameraCommand();
         android.util.AtomicFile file = new android.util.AtomicFile(inventory);
         if (lenses != null && lenses.length() != 0) {
             FileOutputStream out = file.startWrite();
@@ -341,55 +349,120 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-        } else if (!new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile()
-                || !inventory.isFile()) {
-            return null;
+        } else {
+            boolean installed = new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile();
+            if (!installed || !inventory.isFile()) {
+                command.skip = "no lens inventory this boot and "
+                        + (!installed && !inventory.isFile() ? "no provider installed yet and no saved inventory"
+                           : !installed ? "no provider installed yet" : "no saved inventory");
+                return command;
+            }
+            command.staleInventory = true;
         }
-        ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+        command.builder = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                 provider.getPath(), inventory.getPath());
-        if (microphone) camera.command().add("-microphone");
-        return camera;
+        if (microphone) command.builder.command().add("-microphone");
+        return command;
     }
 
+    /**
+     * The camera preparation, said whole in one summary line (logcat, and the head and
+     * tail of fwprep-camera.log): this boot's run id, what the package carried, what
+     * Camera2 reported, whether the inventory fwprep got was this boot's or a stale
+     * one, why preparation stopped early where it did, and the fwprep exit code. A
+     * black guest camera with only "paused, no stream" left every one of those
+     * indistinguishable, and an old fwprep-camera.log read as this boot's.
+     */
     private static void camera(Context c, File root) {
-        File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copyCached(c, "assets/camera/", staging) == 0) {
-            Log.w(TAG, "Camera preparation skipped: no camera provider in this build");
-            return;
+        String run = System.currentTimeMillis() + "-"
+                + Integer.toHexString((int) (System.nanoTime() & 0xffff));
+        // Beside the root (files/duo/ on an iPhone Duo), where LogShare collects
+        // the other fwprep logs from: in files/ itself it never reached a log
+        // archive, so a failed preparation was indistinguishable from success.
+        File logFile = new File(root.getParentFile() != null ? root.getParentFile() : c.getFilesDir(),
+                "fwprep-camera.log");
+        int assets = -1;
+        long staged = -1;
+        String lenses = "unavailable", inventory = "none", fwprep = "not run", result = "failed";
+        try (FileOutputStream out = new FileOutputStream(logFile)) {
+            out.write(("camera preparation run=" + run + " started\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "Camera preparation run=" + run + ": cannot write " + logFile, e);
         }
-        org.json.JSONObject lenses = null;
         try {
-            lenses = CameraLink.capabilities(c);
-            if (lenses.length() != 0) {
-                c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                        .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
-            }
-        } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
-            Log.w(TAG, "Cannot refresh camera inventory", e);
-        }
-        Log.i(TAG, "Camera inventory: " + (lenses == null ? "unavailable" : lenses.toString()));
-        try {
-            ProcessBuilder camera = cameraCommand(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"),
-                    root, new File(staging, "ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
-                    lenses, MicLink.available(c));
-            if (camera == null) {
-                Log.w(TAG, "Camera preparation skipped: no lens inventory and no provider installed yet");
+            File staging = new File(c.getFilesDir(), "camera-provider");
+            assets = copyCached(c, "assets/camera/", staging);
+            File provider = new File(staging, "ISP.mediacapture");
+            staged = provider.isFile() ? provider.length() : -1;
+            Log.i(TAG, "Camera preparation run=" + run + ": assets/camera copied " + assets
+                    + " files, staged provider " + (staged < 0 ? "missing" : staged + " bytes"));
+            if (assets == 0) {
+                result = "skipped: no camera provider in this build";
                 return;
             }
-            // Beside the root (files/duo/ on an iPhone Duo), where LogShare collects
-            // the other fwprep logs from: in files/ itself it never reached a log
-            // archive, so a failed preparation was indistinguishable from success.
-            Process p = camera.redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-camera.log")).start();
+            org.json.JSONObject found = null;
+            try {
+                found = CameraLink.capabilities(c);
+                if (found.length() != 0) {
+                    c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                            .putBoolean(CameraLink.HAS_WIDE, found.has(CameraLink.ULTRA_WIDE)).apply();
+                }
+            } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException
+                    | SecurityException e) {
+                Log.w(TAG, "Camera preparation run=" + run + ": cannot refresh camera inventory", e);
+            }
+            if (found != null) {
+                StringBuilder names = new StringBuilder();
+                for (java.util.Iterator<String> keys = found.keys(); keys.hasNext(); ) {
+                    if (names.length() != 0) names.append(", ");
+                    names.append(keys.next());
+                }
+                lenses = found.length() + " [" + names + "]";
+            }
+            Log.i(TAG, "Camera inventory run=" + run + ": " + lenses
+                    + (found == null ? "" : " " + found));
+            boolean microphone = MicLink.available(c);
+            CameraCommand command = cameraCommand(
+                    new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"),
+                    root, provider, new File(c.getFilesDir(), "camera-capabilities.json"),
+                    found, microphone);
+            if (command.builder == null) {
+                result = "skipped: " + command.skip;
+                return;
+            }
+            inventory = command.staleInventory ? "stale (saved from an earlier boot)" : "fresh";
+            Log.i(TAG, "Camera preparation run=" + run + ": running fwprep camera with "
+                    + inventory + " inventory, microphone=" + microphone);
+            Process p = command.builder.redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile)).start();
             if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
-                Log.w(TAG, "Camera preparation timed out");
-            } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (fwprep-camera.log)");
-            else Log.i(TAG, "Camera preparation done (fwprep-camera.log)");
+                fwprep = "timed out after 30s, killed";
+                result = "failed: fwprep camera timed out";
+            } else {
+                fwprep = "exit " + p.exitValue();
+                result = p.exitValue() == 0 ? "done" : "failed: fwprep camera exit " + p.exitValue();
+            }
         } catch (IOException | SecurityException e) {
-            Log.w(TAG, "Cannot prepare camera", e);
+            fwprep = fwprep.equals("not run") ? "failed to start" : fwprep;
+            result = "failed: " + e;
+            Log.w(TAG, "Camera preparation run=" + run + ": cannot prepare camera", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            result = "failed: interrupted waiting for fwprep camera";
+        } finally {
+            String summary = "Camera preparation run=" + run + " summary: assets=" + assets
+                    + " stagedProviderBytes=" + staged + " camera2Lenses=" + lenses
+                    + " inventory=" + inventory + " fwprep=" + fwprep + " result=" + result
+                    + " (fwprep-camera.log)";
+            if (result.equals("done")) Log.i(TAG, summary);
+            else Log.w(TAG, summary);
+            try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+                out.write((summary + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                Log.w(TAG, "Camera preparation run=" + run + ": cannot append to " + logFile, e);
+            }
         }
     }
 
