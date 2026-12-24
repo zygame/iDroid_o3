@@ -142,7 +142,7 @@ func runEnsureOwnJobs(t *testing.T, root string) (string, error) {
 
 // The DNS migration boundaries, through the old-cache refresh entry: installing the
 // job is separate from removing mDNSResponder's declaration, missing is separate
-// from unparseable, and no failure leaves a new own-v2 stamp behind. Every case runs
+// from unparseable, and no failure leaves a new stamp behind. Every case runs
 // twice; the second run must rewrite neither the cache nor the stamp.
 func TestDNSJobMigration(t *testing.T) {
 	const control = "com.apple.mDNSResponder.control"
@@ -485,7 +485,7 @@ func TestDNSJobMigration(t *testing.T) {
 
 // The first-build entry (pruneLaunchdCache, from the firmware's .orig) holds the same
 // boundary: a conflict writes neither cache nor stamps, and a clean cache is stamped
-// own-v2 only after the read-back, then left alone.
+// only after the read-back, then left alone.
 func TestPruneDNSOwnershipStamps(t *testing.T) {
 	const control = "com.apple.mDNSResponder.control"
 	const otherKey = "/System/Library/LaunchDaemons/com.example.other.plist"
@@ -579,4 +579,61 @@ func TestPruneDNSOwnershipStamps(t *testing.T) {
 			t.Fatal("second prune touched the cache", err)
 		}
 	})
+}
+
+// A root stamped own-v2 by the build that wrote the stamp without reading the
+// cache back can carry a duplicate declaration of com.apple.dnssd.service
+// behind a stamp that matches the cache exactly. The stamp alone must not be
+// trusted for such a root: it is rechecked, the conflict surfaces, and no new
+// stamp is left behind.
+func TestOwnV2StampIsRecheckedNotTrusted(t *testing.T) {
+	const control = "com.apple.mDNSResponder.control"
+	const otherKey = "/System/Library/LaunchDaemons/com.example.other.plist"
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	cache := filepath.Join(xpc, "launchd.plist")
+	dns := filepath.Join(root, "usr/libexec/idroid-dns")
+	for _, dir := range []string{xpc, filepath.Dir(dns)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(dns, []byte("fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jobs := map[string]any{
+		installerJobKey: installerJob(),
+		dnsJobKey:       dnsJob(),
+		mdnsJobKey: map[string]any{"Label": "com.apple.mDNSResponder",
+			"MachServices": map[string]any{control: true}},
+		otherKey: map[string]any{"Label": "com.example.other",
+			"MachServices": map[string]any{dnsService: true}},
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stamp the unverified migration would have written for this cache.
+	stamp := strings.Replace(ownJobsStamp(root, st), ownJobsStampVersion, "own-v2", 1)
+	stampPath := filepath.Join(xpc, ".launchd.own")
+	if err := os.WriteFile(stampPath, []byte(stamp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := runEnsureOwnJobs(t, root)
+	if err == nil || !strings.Contains(err.Error(), otherKey) {
+		t.Fatalf("ensureOwnJobs = %v, log:\n%s; want the duplicate claimant named", err, log)
+	}
+	if raw, err := os.ReadFile(cache); err != nil || !bytes.Equal(raw, initial) {
+		t.Fatal("conflicting cache was rewritten", err)
+	}
+	if got, err := os.ReadFile(stampPath); err != nil || string(got) != stamp {
+		t.Fatalf("stamp = %q, %v; want the own-v2 stamp left as it was", got, err)
+	}
 }

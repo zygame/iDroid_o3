@@ -83,6 +83,10 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	changed := false
+	// Said with the outcome below: a proxy the guest is told to use is one of
+	// the layers a shared log must be able to rule in or out, and until now
+	// nothing in the log package mentioned it at all.
+	proxyNote := ""
 	services, _ := doc["NetworkServices"].(map[string]any)
 	if services == nil && enable {
 		services = map[string]any{}
@@ -157,8 +161,9 @@ func syncWifiService(root string, enable bool) error {
 		// dev.idroid.en0. Mirror that service whenever it has a Proxies
 		// dictionary, including the disabled dictionary Settings leaves after
 		// the user clears the proxy.
-		if proxies, found := primaryServiceProxies(services, curOrder); found &&
-			!reflect.DeepEqual(svc["Proxies"], proxies) {
+		proxies, found := primaryServiceProxies(services, curOrder)
+		proxyNote = " (" + proxySummary(proxies, found) + ")"
+		if found && !reflect.DeepEqual(svc["Proxies"], proxies) {
 			svc["Proxies"] = clonePlistValue(proxies)
 			changed = true
 		}
@@ -210,7 +215,7 @@ func syncWifiService(root string, enable bool) error {
 
 	if !changed {
 		if enable {
-			fmt.Fprintf(os.Stderr, "fwprep: wifi service %s current\n", wifiServiceID)
+			fmt.Fprintf(os.Stderr, "fwprep: wifi service %s current%s\n", wifiServiceID, proxyNote)
 		}
 		return nil
 	}
@@ -225,9 +230,49 @@ func syncWifiService(root string, enable bool) error {
 	if err := writeFileAtomicMode(path, out, st.Mode().Perm()); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "fwprep: wifi service %s %s\n", wifiServiceID,
-		map[bool]string{true: "registered", false: "removed"}[enable])
+	fmt.Fprintf(os.Stderr, "fwprep: wifi service %s %s%s\n", wifiServiceID,
+		map[bool]string{true: "registered", false: "removed"}[enable], proxyNote)
 	return nil
+}
+
+// proxySummary says which proxy kinds the real en0 service has enabled, for
+// fwprep-job.log: kinds only, never the proxy's host or port, which are the
+// user's. "proxy none" is no Proxies dictionary on that service at all and
+// "proxy off" a dictionary with nothing enabled; the guest daemon treats
+// both as disabled, but they are different states to tell apart in a log.
+func proxySummary(proxies map[string]any, found bool) string {
+	if !found {
+		return "proxy none"
+	}
+	var kinds []string
+	for _, kind := range []struct{ key, name string }{
+		{"HTTPEnable", "http"}, {"HTTPSEnable", "https"}, {"SOCKSEnable", "socks"},
+		{"ProxyAutoConfigEnable", "pac"}, {"ProxyAutoDiscoveryEnable", "wpad"},
+	} {
+		if plistTruthy(proxies[kind.key]) {
+			kinds = append(kinds, kind.name)
+		}
+	}
+	if len(kinds) == 0 {
+		return "proxy off"
+	}
+	return "proxy " + strings.Join(kinds, "+")
+}
+
+// plistTruthy mirrors the guest daemon's reading of an enable flag: a boolean
+// or a nonzero number.
+func plistTruthy(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int64:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return v != 0
+	}
+	return false
 }
 
 // primaryServiceProxies returns the Proxies dictionary of the first real en0

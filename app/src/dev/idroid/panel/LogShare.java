@@ -45,10 +45,20 @@ final class LogShare {
         return archive(LogProvider.dir(c), out -> {
             Device guest = Device.current(c);
             File home = guest.home(c);
+            long now = System.currentTimeMillis();
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + " (network-v4 written " + NetworkSummary.writtenAgo(new File(home, "network-v4"), now) + ")"
                     + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
+                    + " (network-dns written " + NetworkSummary.writtenAgo(new File(home, "network-dns"), now)
+                    + ", publisher lock " + NetworkSummary.publisherLock(new File(home, "network-dns.lock")) + ")"
+                    + "\n- idroid-dns in root: "
+                    + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    // Only a check the user ran and consented to (Settings): collecting
+                    // logs must not itself send the guest to example.com.
+                    + "\n- Last guest network check (en0/libc DNS/HTTPS): "
+                    + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));

@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 // A fixed destination. Even a server redirect must not trigger a second request.
 @interface IDroidNetworkCheck : NSObject <NSURLSessionTaskDelegate>
@@ -28,6 +34,41 @@ static BOOL guestInterfaceUp(void) {
   }
   freeifaddrs(list);
   return up;
+}
+
+// A TCP connection to the address libc gave, by number: the transport layer
+// alone, with no name lookup and no TLS, so a failure here is not read as a
+// DNS or certificate failure and the other way round. The errno, or 0.
+static int tcpConnect(struct in_addr address) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return errno;
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    int error = errno;
+    close(fd);
+    return error;
+  }
+  struct sockaddr_in target = {.sin_len = sizeof target, .sin_family = AF_INET,
+                               .sin_port = htons(443), .sin_addr = address};
+  int error = 0;
+  if (connect(fd, (struct sockaddr *)&target, sizeof target) < 0) {
+    if (errno != EINPROGRESS) {
+      error = errno;
+    } else {
+      struct pollfd ready = {.fd = fd, .events = POLLOUT};
+      int waited = poll(&ready, 1, 2000);
+      if (waited == 0) {
+        error = ETIMEDOUT;
+      } else if (waited < 0) {
+        error = errno;
+      } else {
+        socklen_t length = sizeof error;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0) error = errno;
+      }
+    }
+  }
+  close(fd);
+  return error;
 }
 
 static char httpsResult(NSURLResponse *response, NSError *error) {
@@ -62,13 +103,38 @@ static void checkNetwork(void) {
   NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
-      write(fd, guestInterfaceUp() ? "+" : "-", 1);
+      BOOL up = guestInterfaceUp();
+      write(fd, up ? "+" : "-", 1);
       struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *answer = NULL;
       int err = getaddrinfo("example.com.", NULL, &hints, &answer);
       BOOL found = !err && answer && answer->ai_addr && answer->ai_family == AF_INET &&
                    ((struct sockaddr_in *)answer->ai_addr)->sin_addr.s_addr;
+      int addresses = 0;
+      struct in_addr first = {0};
+      for (struct addrinfo *i = answer; i; i = i->ai_next) {
+        if (i->ai_family != AF_INET || !i->ai_addr) continue;
+        if (!addresses) first = ((struct sockaddr_in *)i->ai_addr)->sin_addr;
+        addresses++;
+      }
       if (answer) freeaddrinfo(answer);
-      if (NSProcessInfo.processInfo.systemUptime - start >= 10) { finish('T'); return; }
+      // The four layers a shared log has to tell apart, said once with their
+      // error codes: en0, libc's getaddrinfo (mDNSResponder and configd),
+      // TCP to the address by number, and HTTPS through Network.framework,
+      // whose NSURLError code separates its own name lookup (-1003) from
+      // connecting (-1004) and from TLS (the -1200s). stderr is closed for
+      // this daemon, so ikernel keeps the line in ikernel.log, which the log
+      // archive collects; the three stage codes alone could not say which
+      // layer an HTTPS failure was. No address and no user name is logged.
+      NSTimeInterval tcpStart = NSProcessInfo.processInfo.systemUptime;
+      int tcp = found ? tcpConnect(first) : -1;
+      long tcpMs = (long)((NSProcessInfo.processInfo.systemUptime - tcpStart) * 1000);
+      if (NSProcessInfo.processInfo.systemUptime - start >= 10) {
+        fprintf(stderr, "idroid-network-check: en0=%d gai=%d addresses=%d tcp=%d tcp_ms=%ld "
+                        "https=T url_error=0 http=0\n",
+                up, err, addresses, tcp, tcpMs);
+        finish('T');
+        return;
+      }
       // URLSession can resolve through Network.framework even when libc fails.
       // 'D' keeps HTTPS pending. Older helpers ended the report with '-' instead.
       write(fd, found ? "+" : "D", 1);
@@ -86,7 +152,14 @@ static void checkNetwork(void) {
       [req setValue:@"iDroid" forHTTPHeaderField:@"User-Agent"];
       [req setValue:@"*" forHTTPHeaderField:@"Accept-Language"];
       [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        finish(httpsResult(response, error));
+        char result = httpsResult(response, error);
+        NSInteger http = [response isKindOfClass:NSHTTPURLResponse.class]
+                             ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        fprintf(stderr, "idroid-network-check: en0=%d gai=%d addresses=%d tcp=%d tcp_ms=%ld "
+                        "https=%c url_error=%ld http=%ld\n",
+                up, err, addresses, tcp, tcpMs, result,
+                error ? (long)error.code : 0L, (long)http);
+        finish(result);
       }] resume];
       [session finishTasksAndInvalidate];
     }

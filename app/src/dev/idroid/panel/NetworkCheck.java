@@ -140,6 +140,13 @@ final class NetworkCheck {
             return c.getString(R.string.net_not_running);
         // 只读取本次独占创建的文件描述符，旧进程的迟到结果无法写入下一次检查。
         File file = new File(device.home(c), "network-check.report");
+        // The result outlives the dialog in network-check.last, for the log
+        // archive: a check the user consented to and ran is the one piece of
+        // guest-side network evidence a shared log can carry. Cleared first,
+        // so a helper that never answers leaves "none recorded", not a stale
+        // pass from an earlier network.
+        File last = new File(device.home(c), "network-check.last");
+        Files.deleteIfExists(last.toPath());
         Files.deleteIfExists(file.toPath());
         FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW
                 | OsConstants.O_RDONLY | OsConstants.O_CLOEXEC, 0600);
@@ -155,7 +162,16 @@ final class NetworkCheck {
                 if (NetworkReport.complete(codes, n)) break;
                 SystemClock.sleep(150);
             }
-            return report(c, device.system, new String(codes, 0, n, StandardCharsets.US_ASCII));
+            String result = new String(codes, 0, n, StandardCharsets.US_ASCII);
+            if (n > 0) {
+                try {
+                    Files.write(last.toPath(), (result + " " + System.currentTimeMillis() + "\n")
+                            .getBytes(StandardCharsets.US_ASCII));
+                } catch (IOException ignored) {
+                    // The dialog still shows the result; only the log archive loses it.
+                }
+            }
+            return report(c, device.system, result);
         } finally {
             try { Os.close(fd); } finally { Files.deleteIfExists(file.toPath()); }
         }

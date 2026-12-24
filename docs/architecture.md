@@ -711,14 +711,26 @@ the app's network access:
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's
-`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc and
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc,
+connect by TCP to the address libc gave, and
 send a single HTTPS HEAD to `https://example.com/` even if libc returns no address.
 URLSession can resolve independently. A lookup taking ten seconds or more still
 ends the check before HTTPS. The session uses no cookies,
 credentials or cache and declines redirects. The site can see the public source IP.
 The guest writes one status byte per stage to a fresh private file beside the
-root through `/dev/idroid-network-report`. The report contains no addresses.
-An absent helper or a missing report leaves the guest status unknown.
+root through `/dev/idroid-network-report`, and one detailed line to its stderr
+(`idroid-network-check:` in `ikernel.log`): the `getaddrinfo` error, the TCP
+errno, and the HTTPS stage's `NSURLError` code and HTTP status, which separate
+Network.framework's name lookup from connecting and from TLS. The report
+contains no addresses. The stage codes and their time are kept beside the root
+(`network-check.last`) and named in a shared log archive's `device.txt`, with
+the published route and DNS files' ages, whether the DNS publisher lock the
+kernel trusts is held, and the size of the `idroid-dns` binary in the root;
+collecting logs never runs the check itself. `idroid-dns` likewise says in
+`ikernel.log` when its proxy state changes (kinds only) and what configd made
+of its published service (the global DNS server count and whether it is the
+primary IPv4 service). An absent helper or a missing report leaves the guest
+status unknown.
 
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
