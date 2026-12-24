@@ -25,6 +25,28 @@ const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/
 // The iPad's (iPad14,1, board J310), which CMCapture itself reads there.
 const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J310/AVCaptureSession.plist"
 
+// cameraProfilePath is the capture profile CMCapture itself reads in this root: the
+// board's own directory under CMCapture.framework (J310 on an iPad, V68 on an iPhone
+// Duo), which cameraCmd then also copies to the D27 path the provider reads. A root
+// whose only profile is the D27 one (the phone's, or a copy an earlier boot made for
+// a board since removed) uses that.
+func cameraProfilePath(root string) string {
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	if _, err := os.Stat(filepath.Join(root, padCameraProfile)); err == nil {
+		return filepath.Join(root, padCameraProfile)
+	}
+	entries, _ := os.ReadDir(framework) // sorted by name: the choice is the same every boot
+	for _, e := range entries {
+		if e.IsDir() && e.Name() != "D27" {
+			path := filepath.Join(framework, e.Name(), "AVCaptureSession.plist")
+			if _, err := os.Stat(path); err == nil {
+				return path
+			}
+		}
+	}
+	return filepath.Join(root, cameraProfile)
+}
+
 // The lens names the app's inventory uses, and what the guest provider makes of each: the stream
 // byte its open of the kernel's device sends the app (iDroidStream) and the Fig port type its
 // stream answers (iDroidPortType). "Back Ultra Wide Camera" is the back camera at its widest zoom
@@ -78,11 +100,8 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	// An iPad root has its own board's profile (and, after this, our D27 copy of it).
-	path := filepath.Join(root, padCameraProfile)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = filepath.Join(root, cameraProfile)
-	}
+	// A root has its own board's profile (and, after this, our D27 copy of it).
+	path := cameraProfilePath(root)
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	if os.IsNotExist(err) {
