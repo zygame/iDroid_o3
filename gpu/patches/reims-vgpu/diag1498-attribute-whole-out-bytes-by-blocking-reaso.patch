@@ -1,0 +1,1090 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Thu, 24 Dec 2026 01:28:28 +0000
+Subject: [PATCH] diag1498: attribute whole-out bytes by blocking reason and
+ next access
+
+Record only, no behaviour change: no copy is deferred, merged or
+dropped any differently, and the existing diag1498 counts stay at
+the same points. The 1500 run left 7056 whole-out copies of
+125.5GB with SIGNAL_EVENT at 5080 of 5406 next-not-render
+lookaheads, but counts alone cannot say how many bytes crossing a
+signal could save, nor whether the next access reads the backing
+or overwrites it whole.
+
+Each recorded whole-out copy (surface_cache now returns its block,
+shape, plane, texel bytes, buffer span and into/over blockers) is
+attributed at the point it is recorded to why it was not deferred
+past there: signal-event and wait-event split out of
+next-not-render, next-not-render-other, no-next-eof,
+desc-parse-fail, each attach place, non-render-op, use-heaps, icb,
+fence, names-none, names-blocked, over-held, into, over,
+into-over, flush-split and flush-end, counted with the copy's
+actual bytes as diag1498-whole-out-by-<reason>(-bytes).
+
+The next access to the backing in the rest of the same command
+buffer is classified statically and crossed with the reason in
+the snapshot (wo_by_reason / wo_by_next / wo_cross): full-overwrite
+only where a later pass clears the same shape's whole extent and
+stores it, read where it is loaded or bound read-only,
+partial-overwrite for an attachment without that proof, alias for
+another shape or a texture over the buffer itself, none-in-cb
+where the rest names none of the block, and unknown wherever the
+scan cannot name what an op touches (blit or video encoder, heap,
+icb, unnamed op, storage binding, malformed header, scan cap, or
+a dealt chunk's end). Nothing here proves anything about
+observers outside the buffer, so a signal still blocks as before.
+
+Samples are logged rate-limited (each reason's first four copies,
+then every 1024th) as diag1498 whole-out-sample with reason, next,
+block, shape, plane, span, bytes, write generation in the buffer,
+queue, cb seqno, blocking tag and event object/value.
+
+Tests: whole_out 7/7 and surface_shapes 139/139 serially
+(--test-threads=1, testkit), including a new attribution test
+(signal then clear, signal then alias bind, lone encoder at EOF);
+cargo check for aarch64-linux-android (reims-vgpu-c, vulkan).
+
+Signed-off-by: iDroid <idroid@localhost>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 663 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   7 +
+ .../src/graphics/decode/surface_cache.rs      |  37 +-
+ .../src/graphics/decode/surface_shapes.rs     |  98 +++
+ 4 files changed, 780 insertions(+), 25 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 723b03983f3956f02aaea0b3bc74c014f8e93e19..a8b4ca332cecfe84cdb649f0602aea4519780a33 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -188,7 +188,7 @@ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
+ use reims_vgpu_vulkan::core::platform::render::{
+     Instances, RenderCmd, RenderEncoder, RunCmd, VertexDraw, Vertices,
+ };
+-use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Texture as _};
+ use reims_vgpu_vulkan::core::platform::types::{ClearColor, MtlSamplePosition};
+ use reims_vgpu_vulkan::core::platform::values::{
+     ColorAttachmentSet, ComputePassDesc, DepthAttachmentSet, PassSet, StencilAttachmentSet,
+@@ -212,7 +212,7 @@ use super::sequencer::Ticket;
+ use super::shares::FanOut;
+ use super::split::{Estimate, PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold};
+ use super::surface_cache::shapes::ShapeRef;
+-use super::surface_cache::{FENCE_REFUSED, Failure, Reach, SyncLanding, Uses};
++use super::surface_cache::{FENCE_REFUSED, Failure, Reach, SyncLanding, Uses, WholeOutCopy};
+ use super::surface_order::{AheadEntry, BEGIN_WAIT_LOGGED, Marks, Signalled};
+ use super::tables::{FOUND_A_HOLD, QueueCounts};
+ use super::{
+@@ -3573,7 +3573,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let cut = (walked, clock.now_mono());
+         cb.add_completion_seen_handler(ON, parts.part_handler(place, Some(cut)))?;
+         let joins = !behind && joins_next::<P>(cb, s);
+-        self.flush_deferred_whole_out(cb)?;
++        self.flush_deferred_whole_out(cb, WO_FLUSH_SPLIT, rest)?;
+         self.name_firsts();
+         match cb.split(ON)? {
+             Some(next) => {
+@@ -3725,6 +3725,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
+         // diag1498: this command buffer's render-encoder count from its op headers.
+         self.diag1498_shape_writes.borrow_mut().clear();
++        self.diag1498_chunked.set(false);
+         diag1498_cb_render_encoders(ops);
+         self.find_named(ops);
+         self.laid_uses.borrow_mut().clear();
+@@ -3827,6 +3828,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             }
+         }
+         self.walk_begins(ops);
++        self.diag1498_chunked.set(true);
+         let slots = Slots::new(n);
+         let clock = self.shared.platform.clock();
+         let handed = clock.now_mono();
+@@ -3994,6 +3996,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         slots: &Slots<Walked<P>>,
+         handed: MonoTime,
+     ) {
++        self.diag1498_chunked.set(true);
+         let clock = self.shared.platform.clock();
+         for (at, range, (mut cb, place)) in chunks {
+             if !slots.starts(at) {
+@@ -4513,9 +4516,15 @@ impl<P: Platform> GraphicsDecoder<P> {
+             .map(|(block, _)| *block)
+             .collect();
+         let over_held = over.iter().any(|(block, _)| held_blocks.contains(block));
+-        let defer = (has_deferred || !written.is_empty())
+-            && !over_held
+-            && self.can_defer_whole_out(rest, &written);
++        // diag1498 byte attribution: the verdict that keeps the copies from
++        // deferring, where the lookahead ran at all (its counts are as before:
++        // an `over` on a held block still short-circuits it).
++        let verdict = if (has_deferred || !written.is_empty()) && !over_held {
++            Some(self.can_defer_whole_out(rest, &written))
++        } else {
++            None
++        };
++        let defer = verdict.as_ref().is_some_and(|v| v.at == 0);
+         diag1498_reconcile_count(if defer { 3 } else { 4 }, 1);
+         if !defer {
+             let prior = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
+@@ -4528,7 +4537,18 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 .surface_caches
+                 .reconcile_shapes(cb, &combined, &over, false)?;
+             self.fail(failure);
+-            self.record_whole_out(whole_out);
++            // diag1498: these copies went now because deferring was blocked:
++            // by the lookahead's reason, or by an `over` on a held block
++            // (which kept the lookahead from running), or, where neither
++            // written nor held shapes were in play, for no reason the
++            // attribution names (no whole-out copy is recorded then).
++            let (reason, tag, event) = match &verdict {
++                Some(v) => (wo_reason_of(v), v.tag, v.event),
++                None if over_held => (WO_OVER_HELD, None, None),
++                None => (WO_UNKNOWN_REASON, None, None),
++            };
++            self.diag1498_attribute(&whole_out, Some(reason), tag, event, rest);
++            self.record_whole_out(&whole_out);
+         } else {
+             // `over` is reconciled now even where nothing is written: only
+             // the eligible whole-outs are held, per block.
+@@ -4543,7 +4563,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 // (its block took an `over` write, or another shape of its
+                 // plane took it) is no longer held: a later flush would
+                 // copy it over the buffer bytes since reconciled.
+-                held.retain(|(b, s)| !whole_out.contains(&(*b, s.id())));
++                held.retain(|(b, s)| !whole_out.iter().any(|c| c.block == *b && c.shape == s.id()));
+                 for entry in deferred {
+                     let key = (entry.0, entry.1.id());
+                     if !held.iter().any(|(b, s)| (*b, s.id()) == key) {
+@@ -4551,24 +4571,352 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                 }
+             }
+-            self.record_whole_out(whole_out);
++            // diag1498: a copy recorded although the next encoder was
++            // exempt was kept from deferring per shape, by another shape of
++            // its plane taking the write (`into`), by this encoder's write
++            // over the buffer (`over`), or by both.
++            self.diag1498_attribute(&whole_out, None, None, None, rest);
++            self.record_whole_out(&whole_out);
+         }
+         Ok(())
+     }
+ 
+-    fn record_whole_out(&self, whole_out: Vec<(u64, u64)>) {
++    fn record_whole_out(&self, whole_out: &[WholeOutCopy]) {
+         if whole_out.is_empty() {
+             return;
+         }
+         let mut noted = self.shapes_whole_out.borrow_mut();
+-        for entry in whole_out {
++        for copy in whole_out {
++            let entry = (copy.block, copy.shape);
+             if !noted.contains(&entry) {
+                 noted.push(entry);
+             }
+         }
+     }
+ 
+-    fn flush_deferred_whole_out(&self, cb: &P::CommandBuffer) -> RaiseResult<()> {
++    /// diag1498 (record only, no behaviour change): attributes each whole-out
++    /// copy recorded now to the reason it was not deferred past this point
++    /// (`reason`, or per copy its `into`/`over` where `None`), with the copy's
++    /// actual texel bytes, and classifies the next access to its backing in
++    /// the rest of this command buffer ([`Self::diag1498_next_access`]).
++    /// Samples are logged rate-limited (each reason's first four copies, then
++    /// every 1024th) with the backing, span, write generation, command
++    /// buffer and blocking event, for the `diag1498` snapshot lines.
++    fn diag1498_attribute(
++        &self,
++        copies: &[WholeOutCopy],
++        reason: Option<usize>,
++        tag: Option<u16>,
++        event: Option<(u64, u64)>,
++        rest: &[u8],
++    ) {
++        for copy in copies {
++            let reason = reason.unwrap_or(match (copy.into, copy.over) {
++                (true, true) => WO_INTO_OVER,
++                (true, false) => WO_INTO,
++                (false, true) => WO_OVER,
++                (false, false) => WO_UNKNOWN_REASON,
++            });
++            let next = self.diag1498_next_access(rest, copy);
++            let n = diag1498_wo_count(reason, next, copy.bytes);
++            if n <= 4 || n.is_multiple_of(1024) {
++                let write_gen = (self.diag1498_shape_writes.borrow().iter())
++                    .find(|(b, i, _)| *b == copy.block && *i == copy.shape)
++                    .map_or(0, |(_, _, n)| *n);
++                let cb_seqno = self
++                    .committed
++                    .borrow()
++                    .as_ref()
++                    .map_or(0, |(_, seqno)| *seqno);
++                eprintln!(
++                    "diag1498 whole-out-sample reason={} next={} block={:#x} shape={:#x} \
++                     plane={} span={}..{} bytes={} write_gen={} cb_queue={} cb_seqno={} \
++                     tag={} event_obj={} event_value={} into={} over={}",
++                    DIAG1498_WO_REASON[reason],
++                    DIAG1498_WO_NEXT[next],
++                    copy.block,
++                    copy.shape,
++                    copy.plane,
++                    copy.span.start,
++                    copy.span.end,
++                    copy.bytes,
++                    write_gen,
++                    self.walk_queue.get(),
++                    cb_seqno,
++                    tag.map_or_else(|| "-".to_owned(), |t| format!("{t:#06x}")),
++                    event.map_or_else(|| "-".to_owned(), |(id, _)| id.to_string()),
++                    event.map_or_else(|| "-".to_owned(), |(_, v)| v.to_string()),
++                    copy.into,
++                    copy.over,
++                );
++            }
++        }
++    }
++
++    /// diag1498: the next access in `rest` (the rest of this command buffer)
++    /// to `copy`'s backing, statically classified, as an index of
++    /// [`DIAG1498_WO_NEXT`]: a full overwrite only where a later render pass
++    /// clears the same shape's whole extent and stores it; a read where the
++    /// shape is loaded or bound through a texture that may not write; a
++    /// partial overwrite where it is an attachment without that proof
++    /// (dont-care or restricted clear, resolve, depth or stencil); an alias
++    /// where another shape, or a texture over the buffer itself, over the
++    /// same block is named; none where the rest names none of the block; and
++    /// unknown wherever the scan cannot name what an op touches (a blit or
++    /// video encoder, a heap or indirect command buffer, an unnamed op, an
++    /// unknown object, a storage binding, a malformed header, or the scan
++    /// cap). Nothing here proves anything about observers outside this
++    /// command buffer (the guest CPU after a signal, another queue): a
++    /// signal or wait in `rest` is stepped over, as the classification is of
++    /// the next GPU access in this buffer alone.
++    fn diag1498_next_access(&self, mut rest: &[u8], copy: &WholeOutCopy) -> usize {
++        // What naming object `id` does to `copy`'s backing: `Some(next)` for
++        // a classified access, `None` for an object of another backing.
++        let named = |id: u64| -> Option<usize> {
++            let Some(e) = self.entry(id) else {
++                return Some(WO_NEXT_UNKNOWN);
++            };
++            if matches!(e.handle, ObjHandle::Heap(_) | ObjHandle::Icb(_)) {
++                return Some(WO_NEXT_UNKNOWN);
++            }
++            if let Some(shape) = &e.shape {
++                if shape.block != copy.block {
++                    return None;
++                }
++                return Some(if shape.reference.id() != copy.shape {
++                    WO_NEXT_ALIAS
++                } else if shape.writes {
++                    WO_NEXT_UNKNOWN
++                } else {
++                    WO_NEXT_READ
++                });
++            }
++            if let Some(unshaped) = &e.unshaped {
++                if unshaped.block != copy.block {
++                    return None;
++                }
++                let overlaps =
++                    unshaped.span.start < copy.span.end && copy.span.start < unshaped.span.end;
++                return overlaps.then_some(WO_NEXT_ALIAS);
++            }
++            if let Some(laid) = &e.laid_use {
++                return (laid.block == copy.block).then_some(WO_NEXT_ALIAS);
++            }
++            if e.over_cache {
++                let block = self
++                    .surface_block_of(id)
++                    .or_else(|| e.span.map(|(block, _)| block));
++                return match block {
++                    Some(block) if block == copy.block => Some(WO_NEXT_ALIAS),
++                    Some(_) => None,
++                    None => Some(WO_NEXT_UNKNOWN),
++                };
++            }
++            if let Some((block, _)) = e.span
++                && block == copy.block
++            {
++                return Some(WO_NEXT_ALIAS);
++            }
++            None
++        };
++        let mut scanned = 0usize;
++        while !rest.is_empty() {
++            scanned += 1;
++            if scanned > 8192 {
++                return WO_NEXT_UNKNOWN;
++            }
++            let Some((tag, body, len)) = next_op(rest) else {
++                return WO_NEXT_UNKNOWN;
++            };
++            rest = &rest[len..];
++            match tag {
++                RGFX_OP_SURFACE_USE
++                | RGFX_OP_SUBMITTED
++                | RGFX_OP_SCHEDULED_WANTED
++                | RGFX_OP_SURFACE_ORDER
++                | RGFX_OP_COMMIT_ORDER
++                | RGFX_OP_GUEST_TIMES
++                | RGFX_OP_UPLOADS_WRITTEN
++                | RGFX_OP_QUEUE_BARRIER
++                | RGFX_OP_SIGNAL_EVENT
++                | RGFX_OP_WAIT_EVENT
++                | RGFX_OP_ENCODER_END => {}
++                RGFX_OP_ENCODER_BEGIN_RENDER => {
++                    if let Some(next) = self.diag1498_next_attachment(body, copy, &named) {
++                        return next;
++                    }
++                }
++                RGFX_OP_ENCODER_BEGIN_COMPUTE => {}
++                RGFX_OP_ENCODER_BEGIN_BLIT | RGFX_OP_ENCODER_BEGIN_VIDEO => {
++                    return WO_NEXT_UNKNOWN;
++                }
++                _ if op_group(tag) == RGFX_OP_GROUP_RENDER
++                    || op_group(tag) == RGFX_OP_GROUP_COMPUTE =>
++                {
++                    let mut ids = Vec::new();
++                    let names = if op_group(tag) == RGFX_OP_GROUP_RENDER {
++                        render::names(tag, body, &mut |id| {
++                            ids.push(id);
++                            true
++                        })
++                    } else {
++                        compute::names(tag, body, &mut |id| {
++                            ids.push(id);
++                            true
++                        })
++                    };
++                    if names.is_none() {
++                        return WO_NEXT_UNKNOWN;
++                    }
++                    for id in ids {
++                        if let Some(next) = named(id) {
++                            return next;
++                        }
++                    }
++                }
++                _ => return WO_NEXT_UNKNOWN,
++            }
++        }
++        if self.diag1498_chunked.get() {
++            // The rest of the buffer is in other chunks, unseen here.
++            WO_NEXT_UNKNOWN
++        } else {
++            WO_NEXT_NONE
++        }
++    }
++
++    /// diag1498: what a render pass beginning with body `body` does to
++    /// `copy`'s backing through its attachments, as
++    /// [`Self::diag1498_next_access`] classifies it; `None` where no
++    /// attachment names the block. A colour attachment of the same shape
++    /// proves a full overwrite only with a clear load, a store, level, slice
++    /// and depth plane 0, and no render-target size below the shape's.
++    fn diag1498_next_attachment(
++        &self,
++        body: &[u8],
++        copy: &WholeOutCopy,
++        named: &dyn Fn(u64) -> Option<usize>,
++    ) -> Option<usize> {
++        let Ok((desc, _)) = RgfxRenderPassDesc::read_from_prefix(body) else {
++            return Some(WO_NEXT_UNKNOWN);
++        };
++        let color_start = RGFX_RENDER_PASS_COLOR_OFFSET as usize;
++        let stride = size_of::<RgfxRenderPassColorAttachment>();
++        for i in 0..desc.color_count as usize {
++            let at = color_start + i * stride;
++            let Some(a) = body
++                .get(at..at + stride)
++                .and_then(|s| RgfxRenderPassColorAttachment::read_from_bytes(s).ok())
++            else {
++                return Some(WO_NEXT_UNKNOWN);
++            };
++            if a.texture_obj_id != 0 {
++                // The same shape as this attachment, where the entry says so.
++                let same_shape = self.entry(a.texture_obj_id).is_some_and(|e| {
++                    e.shape.as_ref().is_some_and(|shape| {
++                        shape.block == copy.block && shape.reference.id() == copy.shape
++                    })
++                });
++                if same_shape {
++                    let rt_covers = desc.flags & RGFX_PASS_FLAG_RT_SIZE == 0
++                        || (u64::from(desc.render_target_width) >= copy.width
++                            && u64::from(desc.render_target_height) >= copy.height);
++                    // A view smaller than the shape clears only its part.
++                    let view_covers = self.entry(a.texture_obj_id).is_some_and(|e| {
++                        matches!(&e.handle, ObjHandle::Texture(t)
++                            if t.width() >= copy.width && t.height() >= copy.height)
++                    });
++                    return Some(match a.load_action {
++                        // MTLLoadActionClear, stored whole: a full overwrite.
++                        2 if matches!(a.store_action, 1 | 3)
++                            && a.level == 0
++                            && a.slice == 0
++                            && a.depth_plane == 0
++                            && rt_covers
++                            && view_covers =>
++                        {
++                            WO_NEXT_FULL
++                        }
++                        // MTLLoadActionLoad: the old texels are read.
++                        1 => WO_NEXT_READ,
++                        _ => WO_NEXT_PARTIAL,
++                    });
++                }
++                if let Some(next) = named(a.texture_obj_id) {
++                    return Some(next);
++                }
++            }
++            if a.resolve_texture_obj_id != 0
++                && let Some(next) = named(a.resolve_texture_obj_id)
++            {
++                // A resolve into the same shape writes it, coverage unproven.
++                return Some(if next == WO_NEXT_READ || next == WO_NEXT_UNKNOWN {
++                    WO_NEXT_PARTIAL
++                } else {
++                    next
++                });
++            }
++        }
++        for id in [
++            desc.depth.texture_obj_id,
++            desc.depth.resolve_texture_obj_id,
++            desc.stencil.texture_obj_id,
++            desc.stencil.resolve_texture_obj_id,
++        ] {
++            if id != 0
++                && let Some(next) = named(id)
++            {
++                return Some(if next == WO_NEXT_READ || next == WO_NEXT_UNKNOWN {
++                    WO_NEXT_PARTIAL
++                } else {
++                    next
++                });
++            }
++        }
++        // The visibility result buffer and the rasterization rate map, after
++        // the colour attachments and any sample positions.
++        let mut off = color_start + desc.color_count as usize * stride;
++        if desc.flags & RGFX_PASS_FLAG_SAMPLE_POSITIONS != 0 {
++            off += size_of::<RgfxRenderPassSamplePositions>();
++        }
++        if desc.flags & RGFX_PASS_FLAG_VISIBILITY_RESULT != 0 {
++            let size = size_of::<RgfxRenderPassVisibility>();
++            let Some(v) = body
++                .get(off..off + size)
++                .and_then(|s| RgfxRenderPassVisibility::read_from_bytes(s).ok())
++            else {
++                return Some(WO_NEXT_UNKNOWN);
++            };
++            if v.buffer_obj_id != 0
++                && let Some(next) = named(v.buffer_obj_id)
++            {
++                return Some(next);
++            }
++            off += size;
++        }
++        if desc.flags & RGFX_PASS_FLAG_RATE_MAP != 0 {
++            let size = size_of::<RgfxRenderPassRateMap>();
++            let Some(r) = body
++                .get(off..off + size)
++                .and_then(|s| RgfxRenderPassRateMap::read_from_bytes(s).ok())
++            else {
++                return Some(WO_NEXT_UNKNOWN);
++            };
++            if r.map_obj_id != 0
++                && let Some(next) = named(r.map_obj_id)
++            {
++                return Some(next);
++            }
++        }
++        None
++    }
++
++    fn flush_deferred_whole_out(
++        &self,
++        cb: &P::CommandBuffer,
++        reason: usize,
++        rest: &[u8],
++    ) -> RaiseResult<()> {
+         let deferred = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
+         if deferred.is_empty() {
+             return Ok(());
+@@ -4579,11 +4927,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.surface_caches
+                 .reconcile_shapes(cb, &deferred, &[], false)?;
+         self.fail(failure);
+-        self.record_whole_out(whole_out);
++        self.diag1498_attribute(&whole_out, Some(reason), None, None, rest);
++        self.record_whole_out(&whole_out);
+         Ok(())
+     }
+ 
+-    /// Whether the whole-outs of `written` and of the shapes already held
++    /// The verdict on whether the whole-outs of `written` and of the shapes already held
+     /// may stay deferred across the next encoder in `rest`
+     /// ([`next_render_exempt_from_whole_out`]). An object over a cache's
+     /// buffer blocks only where its block is one of those shapes' blocks:
+@@ -4592,7 +4941,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// Where an object's block is not known, and for heaps and indirect
+     /// command buffers, whose contents may name any block unseen, it
+     /// blocks as before.
+-    fn can_defer_whole_out(&self, rest: &[u8], written: &[(u64, ShapeRef)]) -> bool {
++    fn can_defer_whole_out(&self, rest: &[u8], written: &[(u64, ShapeRef)]) -> ExemptVerdict {
+         let mut blocks: Vec<u64> = written.iter().map(|(block, _)| *block).collect();
+         blocks.extend(
+             self.deferred_whole_out
+@@ -4733,7 +5082,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         if encoder.is_some() {
+             return Err(op_fault("the op stream ended with an encoder still open"));
+         }
+-        self.flush_deferred_whole_out(cb)?;
++        self.flush_deferred_whole_out(cb, WO_FLUSH_END, &[])?;
+         Ok(Ok(()))
+     }
+ 
+@@ -5679,7 +6028,7 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+ fn next_render_exempt_from_whole_out(
+     mut rest: &[u8],
+     mut is_blocked_obj: impl FnMut(u64) -> bool,
+-) -> bool {
++) -> ExemptVerdict {
+     let is_metadata = |tag: u16| {
+         matches!(
+             tag,
+@@ -5702,7 +6051,7 @@ fn next_render_exempt_from_whole_out(
+             continue;
+         }
+         if tag != RGFX_OP_ENCODER_BEGIN_RENDER {
+-            return diag1498_exempt(2, Some(tag));
++            return diag1498_exempt_event(2, tag, body);
+         }
+         break body;
+     };
+@@ -5801,7 +6150,7 @@ fn next_render_exempt_from_whole_out(
+             continue;
+         }
+         if op_group(tag) != RGFX_OP_GROUP_RENDER {
+-            return diag1498_exempt(12, Some(tag));
++            return diag1498_exempt_event(12, tag, body);
+         }
+         if matches!(
+             tag,
+@@ -5930,10 +6279,20 @@ static DIAG1498_EXEMPT_SAID: [AtomicBool; 18] = [const { AtomicBool::new(false)
+ static DIAG1498_EXEMPT_TAGS: std::sync::Mutex<Vec<(usize, u16, u64)>> =
+     std::sync::Mutex::new(Vec::new());
+ 
++/// [`next_render_exempt_from_whole_out`]'s answer: the [`DIAG1498_EXEMPT`] index
++/// (0 exempt), the blocking op's tag where the reason has one, and, where that op
++/// signals or waits for an event, the event and its value (diag1498's whole-out
++/// byte attribution records them).
++struct ExemptVerdict {
++    at: usize,
++    tag: Option<u16>,
++    event: Option<(u64, u64)>,
++}
++
+ /// Counts [`next_render_exempt_from_whole_out`]'s answer numbered `at` of
+ /// [`DIAG1498_EXEMPT`], of the op `tag` where the reason has one, logs the process's
+ /// first of the reason, and answers as the function does: exempt only for `at` 0.
+-fn diag1498_exempt(at: usize, tag: Option<u16>) -> bool {
++fn diag1498_exempt(at: usize, tag: Option<u16>) -> ExemptVerdict {
+     DIAG1498_EXEMPT_COUNTS[at].fetch_add(1, Ordering::Relaxed);
+     reims_vgpu_vulkan::answer::count_kind(DIAG1498_EXEMPT[at]);
+     if let Some(tag) = tag
+@@ -5953,7 +6312,235 @@ fn diag1498_exempt(at: usize, tag: Option<u16>) -> bool {
+             DIAG1498_EXEMPT[at]
+         );
+     }
+-    at == 0
++    ExemptVerdict {
++        at,
++        tag,
++        event: None,
++    }
++}
++
++/// [`diag1498_exempt`] for a blocking op that may be an event signal or wait:
++/// its event and value ride along where its body parses as one.
++fn diag1498_exempt_event(at: usize, tag: u16, body: &[u8]) -> ExemptVerdict {
++    let mut verdict = diag1498_exempt(at, Some(tag));
++    if matches!(tag, RGFX_OP_SIGNAL_EVENT | RGFX_OP_WAIT_EVENT)
++        && let Ok((op, _)) = RgfxOpEvent::read_from_prefix(body)
++    {
++        verdict.event = Some((op.event_obj_id, op.value));
++    }
++    verdict
++}
++
++/// diag1498 whole-out byte attribution (record only): why a recorded whole-out
++/// copy was not deferred past the point it was recorded at, counted per copy
++/// with its actual texel bytes. The first reasons split
++/// [`DIAG1498_EXEMPT`]'s answers (a signal or wait between encoders out of
++/// next-not-render, each attachment place its own), then the per-shape
++/// blockers (`into`, `over`, both, an `over` on a held block), the flushes of
++/// held copies (at a split cut, at the walk's end), and the leftovers.
++pub(super) const DIAG1498_WO_REASON: [&str; 27] = [
++    "signal-event",
++    "wait-event",
++    "next-not-render-other",
++    "no-next-eof",
++    "desc-parse-fail",
++    "attach-color",
++    "attach-resolve",
++    "attach-depth",
++    "attach-depth-resolve",
++    "attach-stencil",
++    "attach-stencil-resolve",
++    "attach-visibility",
++    "attach-rate-map",
++    "non-render-op",
++    "use-heaps",
++    "icb",
++    "fence",
++    "names-none",
++    "names-blocked",
++    "over-held",
++    "into",
++    "over",
++    "into-over",
++    "flush-split",
++    "flush-end",
++    "exempt",
++    "unknown-reason",
++];
++const WO_OVER_HELD: usize = 19;
++const WO_INTO: usize = 20;
++const WO_OVER: usize = 21;
++const WO_INTO_OVER: usize = 22;
++const WO_FLUSH_SPLIT: usize = 23;
++const WO_FLUSH_END: usize = 24;
++const WO_UNKNOWN_REASON: usize = 26;
++
++/// diag1498: the degradation codes of [`DIAG1498_WO_REASON`]'s copies, and of
++/// their bytes, in that array's order.
++const DIAG1498_WO_REASON_CODES: [&str; 27] = [
++    "diag1498-whole-out-by-signal-event",
++    "diag1498-whole-out-by-wait-event",
++    "diag1498-whole-out-by-next-not-render-other",
++    "diag1498-whole-out-by-no-next-eof",
++    "diag1498-whole-out-by-desc-parse-fail",
++    "diag1498-whole-out-by-attach-color",
++    "diag1498-whole-out-by-attach-resolve",
++    "diag1498-whole-out-by-attach-depth",
++    "diag1498-whole-out-by-attach-depth-resolve",
++    "diag1498-whole-out-by-attach-stencil",
++    "diag1498-whole-out-by-attach-stencil-resolve",
++    "diag1498-whole-out-by-attach-visibility",
++    "diag1498-whole-out-by-attach-rate-map",
++    "diag1498-whole-out-by-non-render-op",
++    "diag1498-whole-out-by-use-heaps",
++    "diag1498-whole-out-by-icb",
++    "diag1498-whole-out-by-fence",
++    "diag1498-whole-out-by-names-none",
++    "diag1498-whole-out-by-names-blocked",
++    "diag1498-whole-out-by-over-held",
++    "diag1498-whole-out-by-into",
++    "diag1498-whole-out-by-over",
++    "diag1498-whole-out-by-into-over",
++    "diag1498-whole-out-by-flush-split",
++    "diag1498-whole-out-by-flush-end",
++    "diag1498-whole-out-by-exempt",
++    "diag1498-whole-out-by-unknown-reason",
++];
++const DIAG1498_WO_REASON_BYTE_CODES: [&str; 27] = [
++    "diag1498-whole-out-by-signal-event-bytes",
++    "diag1498-whole-out-by-wait-event-bytes",
++    "diag1498-whole-out-by-next-not-render-other-bytes",
++    "diag1498-whole-out-by-no-next-eof-bytes",
++    "diag1498-whole-out-by-desc-parse-fail-bytes",
++    "diag1498-whole-out-by-attach-color-bytes",
++    "diag1498-whole-out-by-attach-resolve-bytes",
++    "diag1498-whole-out-by-attach-depth-bytes",
++    "diag1498-whole-out-by-attach-depth-resolve-bytes",
++    "diag1498-whole-out-by-attach-stencil-bytes",
++    "diag1498-whole-out-by-attach-stencil-resolve-bytes",
++    "diag1498-whole-out-by-attach-visibility-bytes",
++    "diag1498-whole-out-by-attach-rate-map-bytes",
++    "diag1498-whole-out-by-non-render-op-bytes",
++    "diag1498-whole-out-by-use-heaps-bytes",
++    "diag1498-whole-out-by-icb-bytes",
++    "diag1498-whole-out-by-fence-bytes",
++    "diag1498-whole-out-by-names-none-bytes",
++    "diag1498-whole-out-by-names-blocked-bytes",
++    "diag1498-whole-out-by-over-held-bytes",
++    "diag1498-whole-out-by-into-bytes",
++    "diag1498-whole-out-by-over-bytes",
++    "diag1498-whole-out-by-into-over-bytes",
++    "diag1498-whole-out-by-flush-split-bytes",
++    "diag1498-whole-out-by-flush-end-bytes",
++    "diag1498-whole-out-by-exempt-bytes",
++    "diag1498-whole-out-by-unknown-reason-bytes",
++];
++
++/// diag1498: the next access to a whole-out copy's backing in the rest of its
++/// command buffer, statically classified
++/// ([`GraphicsDecoder::diag1498_next_access`]): fully overwritten, read,
++/// partly overwritten, reached through an alias, not named again in the
++/// buffer, or unknown. Counted per copy with its bytes, crossed with
++/// [`DIAG1498_WO_REASON`] in the snapshot lines, so a reason's bytes are
++/// never read as savable without the access that follows them.
++pub(super) const DIAG1498_WO_NEXT: [&str; 6] = [
++    "full-overwrite",
++    "read",
++    "partial-overwrite",
++    "alias",
++    "none-in-cb",
++    "unknown",
++];
++const WO_NEXT_FULL: usize = 0;
++const WO_NEXT_READ: usize = 1;
++const WO_NEXT_PARTIAL: usize = 2;
++const WO_NEXT_ALIAS: usize = 3;
++const WO_NEXT_NONE: usize = 4;
++const WO_NEXT_UNKNOWN: usize = 5;
++
++/// diag1498: the degradation codes of [`DIAG1498_WO_NEXT`]'s copies, and of
++/// their bytes, in that array's order.
++const DIAG1498_WO_NEXT_CODES: [&str; 6] = [
++    "diag1498-whole-out-next-full-overwrite",
++    "diag1498-whole-out-next-read",
++    "diag1498-whole-out-next-partial-overwrite",
++    "diag1498-whole-out-next-alias",
++    "diag1498-whole-out-next-none-in-cb",
++    "diag1498-whole-out-next-unknown",
++];
++const DIAG1498_WO_NEXT_BYTE_CODES: [&str; 6] = [
++    "diag1498-whole-out-next-full-overwrite-bytes",
++    "diag1498-whole-out-next-read-bytes",
++    "diag1498-whole-out-next-partial-overwrite-bytes",
++    "diag1498-whole-out-next-alias-bytes",
++    "diag1498-whole-out-next-none-in-cb-bytes",
++    "diag1498-whole-out-next-unknown-bytes",
++];
++
++/// diag1498's whole-out attribution counts and bytes beside their codes, for
++/// its snapshot lines: by reason, by next access, and crossed.
++static DIAG1498_WO_REASON_COUNTS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
++static DIAG1498_WO_REASON_BYTES: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
++static DIAG1498_WO_NEXT_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++static DIAG1498_WO_NEXT_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++static DIAG1498_WO_CROSS_COUNTS: [[AtomicU64; 6]; 27] =
++    [const { [const { AtomicU64::new(0) }; 6] }; 27];
++static DIAG1498_WO_CROSS_BYTES: [[AtomicU64; 6]; 27] =
++    [const { [const { AtomicU64::new(0) }; 6] }; 27];
++
++/// The [`DIAG1498_WO_REASON`] index of an exempt lookahead's verdict.
++fn wo_reason_of(verdict: &ExemptVerdict) -> usize {
++    match verdict.at {
++        0 => 25, // exempt: no copy is attributed to it in the normal flow
++        1 => 3,  // no-next-eof
++        2 => match verdict.tag {
++            Some(RGFX_OP_SIGNAL_EVENT) => 0,
++            Some(RGFX_OP_WAIT_EVENT) => 1,
++            _ => 2,
++        },
++        3 => 4,                   // desc-parse-fail
++        4..=11 => verdict.at + 1, // attach-*, in DIAG1498_EXEMPT's order
++        12 => match verdict.tag {
++            Some(RGFX_OP_SIGNAL_EVENT) => 0,
++            Some(RGFX_OP_WAIT_EVENT) => 1,
++            _ => 13, // non-render-op
++        },
++        13 => 14, // use-heaps
++        14 => 15, // icb
++        15 => 16, // fence
++        16 => 17, // names-none
++        17 => 18, // names-blocked
++        _ => WO_UNKNOWN_REASON,
++    }
++}
++
++/// Counts one diag1498 whole-out copy of `bytes` texel bytes under reason
++/// `reason` and next access `next`; answers the reason's copy count so far,
++/// for the sample rate limit.
++fn diag1498_wo_count(reason: usize, next: usize, bytes: u64) -> u64 {
++    let n = DIAG1498_WO_REASON_COUNTS[reason].fetch_add(1, Ordering::Relaxed) + 1;
++    DIAG1498_WO_REASON_BYTES[reason].fetch_add(bytes, Ordering::Relaxed);
++    DIAG1498_WO_NEXT_COUNTS[next].fetch_add(1, Ordering::Relaxed);
++    DIAG1498_WO_NEXT_BYTES[next].fetch_add(bytes, Ordering::Relaxed);
++    DIAG1498_WO_CROSS_COUNTS[reason][next].fetch_add(1, Ordering::Relaxed);
++    DIAG1498_WO_CROSS_BYTES[reason][next].fetch_add(bytes, Ordering::Relaxed);
++    reims_vgpu_vulkan::answer::count_kind(DIAG1498_WO_REASON_CODES[reason]);
++    reims_vgpu_vulkan::answer::count_kind_by(DIAG1498_WO_REASON_BYTE_CODES[reason], bytes);
++    reims_vgpu_vulkan::answer::count_kind(DIAG1498_WO_NEXT_CODES[next]);
++    reims_vgpu_vulkan::answer::count_kind_by(DIAG1498_WO_NEXT_BYTE_CODES[next], bytes);
++    n
++}
++
++/// diag1498's whole-out attribution so far, for its snapshot lines and tests:
++/// (reason counts, reason bytes, next counts, next bytes), each in its
++/// array's order.
++pub(super) fn diag1498_wo_counts() -> ([u64; 27], [u64; 27], [u64; 6], [u64; 6]) {
++    (
++        std::array::from_fn(|i| DIAG1498_WO_REASON_COUNTS[i].load(Ordering::Relaxed)),
++        std::array::from_fn(|i| DIAG1498_WO_REASON_BYTES[i].load(Ordering::Relaxed)),
++        std::array::from_fn(|i| DIAG1498_WO_NEXT_COUNTS[i].load(Ordering::Relaxed)),
++        std::array::from_fn(|i| DIAG1498_WO_NEXT_BYTES[i].load(Ordering::Relaxed)),
++    )
+ }
+ 
+ /// Counts an exempt lookahead that crossed an `updateFence:` (diag1498).
+@@ -6050,12 +6637,41 @@ fn diag1498_snapshot() {
+         .map(|n| n.load(Ordering::Relaxed))
+         .collect();
+     let (whole, whole_bytes) = super::surface_cache::diag1498_whole_counts();
++    // diag1498 whole-out byte attribution: copies and actual texel bytes by
++    // the reason they were not deferred, by the next access to their backing
++    // in the same command buffer, and crossed (nonzero cells only), so e.g.
++    // signal-event bytes followed by a full overwrite are read apart from
++    // those followed by a read, an alias, or an unknown access.
++    let (wo_reasons, wo_reason_bytes, wo_next, wo_next_bytes) = diag1498_wo_counts();
++    let wo_by_reason: Vec<String> = DIAG1498_WO_REASON
++        .iter()
++        .zip(wo_reasons.iter().zip(&wo_reason_bytes))
++        .filter(|(_, (n, _))| **n > 0)
++        .map(|(name, (n, bytes))| format!("{name}={n}({bytes}B)"))
++        .collect();
++    let wo_by_next: Vec<String> = DIAG1498_WO_NEXT
++        .iter()
++        .zip(wo_next.iter().zip(&wo_next_bytes))
++        .filter(|(_, (n, _))| **n > 0)
++        .map(|(name, (n, bytes))| format!("{name}={n}({bytes}B)"))
++        .collect();
++    let mut wo_cross: Vec<String> = Vec::new();
++    for (r, reason) in DIAG1498_WO_REASON.iter().enumerate() {
++        for (x, next) in DIAG1498_WO_NEXT.iter().enumerate() {
++            let n = DIAG1498_WO_CROSS_COUNTS[r][x].load(Ordering::Relaxed);
++            if n > 0 {
++                let bytes = DIAG1498_WO_CROSS_BYTES[r][x].load(Ordering::Relaxed);
++                wo_cross.push(format!("{reason}/{next}={n}({bytes}B)"));
++            }
++        }
++    }
+     eprintln!(
+         "diag1498 whole-out-snapshot exempt[{}] tags[{tags}] reconcile[{}] \
+          cb_render_encoders[0/1/2/3+]={:?} cb_shapes_written[0/1/2/3+]={:?} \
+          cb_shape_max_writes[0/1/2/3+]={:?} shape_write_ordinal[1st/2nd/3rd/4+]={:?} \
+          whole[eligible={}({}B) into_blocked={}({}B) into_nonempty={}({}B) \
+-         over_blocked={}({}B) defer_ok={}({}B) out_done={}({}B) not_to_buffer={}({}B)]",
++         over_blocked={}({}B) defer_ok={}({}B) out_done={}({}B) not_to_buffer={}({}B)] \
++         wo_by_reason[{}] wo_by_next[{}] wo_cross[{}]",
+         exempt.join(" "),
+         reconcile.join(" "),
+         &hist[0..4],
+@@ -6076,6 +6692,9 @@ fn diag1498_snapshot() {
+         whole_bytes[5],
+         whole[6],
+         whole_bytes[6],
++        wo_by_reason.join(" "),
++        wo_by_next.join(" "),
++        wo_cross.join(" "),
+     );
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 4fceaf3e68f7496360a44ce3f1863c4001feec34..016aad1f444d2cce073afa91925ecd5667306d12 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1868,6 +1868,12 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// and id with how many of its encoders wrote it, for the whole-out diagnostics'
+     /// distributions; cleared at each walk's begin.
+     diag1498_shape_writes: RefCell<Vec<(u64, u64, u64)>>,
++    /// diag1498: the walk in progress is one chunk of a command buffer dealt
++    /// to two threads, so the rest of its stream is not the rest of the
++    /// buffer: the whole-out attribution's next-access scan answers unknown
++    /// rather than none-in-cb at a chunk's end. Cleared at each walk's begin,
++    /// set by the dealt walk.
++    diag1498_chunked: Cell<bool>,
+     /// The shapes, each by its block and id, whose views the command buffer being walked named so
+     /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
+     /// the walk did not see is not taken as one of these, whose access the walk judged
+@@ -2213,6 +2219,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             shapes_whole_out: RefCell::new(Vec::new()),
+             deferred_whole_out: RefCell::new(Vec::new()),
+             diag1498_shape_writes: RefCell::new(Vec::new()),
++            diag1498_chunked: Cell::new(false),
+             shapes_named: RefCell::new(Vec::new()),
+             over_caches: RefCell::new(Vec::new()),
+             failed: Cell::new(Failure::None),
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 03dbbd5e47938063f2c4f4b8cc3a7eac594a379a..6ff4c57a774297efaa7c37ae56d7863081485aae 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -755,6 +755,27 @@ pub(crate) fn diag1498_whole_counts() -> ([u64; 7], [u64; 7]) {
+     )
+ }
+ 
++/// One whole-out copy [`SurfaceCaches::reconcile_shapes`] recorded: a written shape's
++/// whole extent into its cache's buffer, for the decoder's whole-out record and its
++/// diag1498 byte attribution (which reason kept the copy from deferring, and what
++/// access to the backing follows it in the command buffer). `bytes` is the texel
++/// bytes the copy moves ([`ShapeKey::bytes`]); `span` is the buffer bytes the shape
++/// covers, pitch padding included ([`ShapeKey::span`]). `into`/`over` say whether
++/// another shape of the plane took the write, or the encoder wrote over the buffer,
++/// either of which keeps the copy from deferring even across an exempt encoder.
++#[derive(Clone, Debug)]
++pub(crate) struct WholeOutCopy {
++    pub(crate) block: u64,
++    pub(crate) shape: u64,
++    pub(crate) plane: u64,
++    pub(crate) bytes: u64,
++    pub(crate) span: std::ops::Range<u64>,
++    pub(crate) width: u64,
++    pub(crate) height: u64,
++    pub(crate) into: bool,
++    pub(crate) over: bool,
++}
++
+ /// Whether a shape was made over a plane holding one of the other kind ([`shapes::ORDER_CASE`]):
+ /// its line is logged the first time alone, the rest counted (docs/conventions.md).
+ static ORDER_CASE_LOGGED: AtomicBool = AtomicBool::new(false);
+@@ -6453,7 +6474,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         block: u64,
+         (written, over): (&[u64], &[std::ops::Range<u64>]),
+         failed: &mut Failure,
+-        whole_out: &mut Vec<(u64, u64)>,
++        whole_out: &mut Vec<WholeOutCopy>,
+         defer_whole_out: bool,
+         deferred: &mut Vec<(u64, u64)>,
+     ) -> RaiseResult<Vec<P::Texture>> {
+@@ -6541,7 +6562,17 @@ impl<P: Platform> SurfaceCaches<P> {
+                 if to_buffer && copied.recorded() {
+                     diag1498_whole(5, key.bytes());
+                     self.counts.shapes.unshaped_out += 1;
+-                    whole_out.push((block, source));
++                    whole_out.push(WholeOutCopy {
++                        block,
++                        shape: source,
++                        plane: key.plane,
++                        bytes: key.bytes(),
++                        span: key.span(),
++                        width: key.width,
++                        height: key.height,
++                        into: !into.is_empty(),
++                        over: !over.is_empty(),
++                    });
+                 }
+                 if !copied.recorded() {
+                     *failed = (*failed).max(Failure::Internal);
+@@ -12527,7 +12558,7 @@ impl<P: Platform> Caches<P> {
+         written: &[(u64, shapes::ShapeRef)],
+         over: &[(u64, std::ops::Range<u64>)],
+         defer_whole_out: bool,
+-    ) -> RaiseResult<(Failure, Vec<(u64, u64)>, Vec<(u64, shapes::ShapeRef)>)> {
++    ) -> RaiseResult<(Failure, Vec<WholeOutCopy>, Vec<(u64, shapes::ShapeRef)>)> {
+         let mut blocks: Vec<u64> = (written.iter().map(|(block, _)| *block))
+             .chain(over.iter().map(|(block, _)| *block))
+             .collect();
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index b5bb3abf78a34a97daacf969df729334a5f49244..6c7e1ebb835e1ad7dbe88b7f03211971f71c8d98 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -4220,6 +4220,104 @@ mod tests {
+         assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 6);
+     }
+ 
++    /// diag1498 whole-out byte attribution records, without changing any copy, why a
++    /// whole-out was not deferred and what access to its backing follows in the same
++    /// command buffer: a signal before a clear-and-store pass over the same shape is
++    /// signal-event/full-overwrite, a signal before a pass binding the unshaped
++    /// texture over the buffer is signal-event/alias, and a lone encoder at the
++    /// stream's end is no-next-eof/none-in-cb, each with the copy's actual bytes.
++    #[test]
++    fn whole_out_attribution_counts_reason_next_access_and_bytes() {
++        use reims_vgpu_graphics::ops::render::{
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, RgfxOpSetFragmentTexture,
++        };
++        use reims_vgpu_graphics::ops::{RGFX_OP_ENCODER_END, RGFX_OP_SIGNAL_EVENT, RgfxOpEvent};
++        use reims_vgpu_graphics::wire::{RGFX_CMD_EVENT_CREATE, RgfxMsgHeader, RgfxObjectCreate};
++        use zerocopy::IntoBytes as _;
++        let mut r = shaped();
++        let _a = texture_image(&mut r, 21, 80, (32, 8));
++        over_buffer(&mut r, 30, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++        let event_create = RgfxObjectCreate {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_EVENT_CREATE,
++                size: size_of::<RgfxObjectCreate>() as u32,
++                seqno: 0,
++            },
++            obj_id: 50,
++        };
++        assert_eq!(
++            r.dec.decode(&r.device, event_create.as_bytes()).unwrap(),
++            Ok(())
++        );
++        let signal = raw_op(
++            RGFX_OP_SIGNAL_EVENT,
++            RgfxOpEvent {
++                event_obj_id: 50,
++                value: 1,
++            }
++            .as_bytes(),
++        );
++        let end = raw_op(RGFX_OP_ENCODER_END, &[]);
++        // (reason, next) indices in cmdbuf's DIAG1498_WO_REASON / DIAG1498_WO_NEXT.
++        let (signal_event, no_next_eof) = (0, 3);
++        let (full, alias, none) = (0, 3, 4);
++        let bytes = 32 * 8 * 4;
++
++        // Signal, then the same shape cleared and stored: full overwrite.
++        let before = super::super::cmdbuf::diag1498_wo_counts();
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&end);
++        ops.extend_from_slice(&signal);
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&end);
++        send_ops_cb(&mut r, 0x101, &ops);
++        let after = super::super::cmdbuf::diag1498_wo_counts();
++        assert_eq!(after.0[signal_event] - before.0[signal_event], 1);
++        assert_eq!(after.1[signal_event] - before.1[signal_event], bytes);
++        assert_eq!(after.2[full] - before.2[full], 1);
++        assert_eq!(after.3[full] - before.3[full], bytes);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // Signal, then a pass binding the unshaped texture: an alias access.
++        let before = super::super::cmdbuf::diag1498_wo_counts();
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&end);
++        ops.extend_from_slice(&signal);
++        ops.extend_from_slice(&render_begin_color(0));
++        ops.extend_from_slice(&raw_op(
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
++            RgfxOpSetFragmentTexture {
++                texture_obj_id: 30,
++                index: 0,
++            }
++            .as_bytes(),
++        ));
++        ops.extend_from_slice(&end);
++        send_ops_cb(&mut r, 0x102, &ops);
++        let after = super::super::cmdbuf::diag1498_wo_counts();
++        assert_eq!(after.0[signal_event] - before.0[signal_event], 1);
++        assert_eq!(after.1[signal_event] - before.1[signal_event], bytes);
++        assert_eq!(after.2[alias] - before.2[alias], 1);
++        assert_eq!(after.3[alias] - before.3[alias], bytes);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        // A lone encoder at the stream's end: no next encoder, no next access.
++        let before = super::super::cmdbuf::diag1498_wo_counts();
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&end);
++        send_ops_cb(&mut r, 0x103, &ops);
++        let after = super::super::cmdbuf::diag1498_wo_counts();
++        assert_eq!(after.0[no_next_eof] - before.0[no_next_eof], 1);
++        assert_eq!(after.1[no_next_eof] - before.1[no_next_eof], bytes);
++        assert_eq!(after.2[none] - before.2[none], 1);
++        assert_eq!(after.3[none] - before.3[none], bytes);
++    }
++
+     /// While a texture over the cache's buffer itself lives, a command buffer that uses the cache
+     /// has the dirty shapes copied into the buffer before it runs, as a video one does, so its
+     /// reads through that texture see their writes: here a write no encoder's end copied, one the

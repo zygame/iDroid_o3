@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Private class layouts, stream properties and callback signatures were
 // observed at the provider boundary on the iPhone14,7 guest.
+//
+// The camera-provider log lines below (module load, ISPCaptureDeviceCreate
+// entry, per-lens skips, the valid-stream count and return value, and the
+// guest device open) are source only until this file is rebuilt with an iOS
+// SDK (scripts/build-camera.sh) and the new ISP.mediacapture is packaged: a
+// build machine without that SDK ships the previous provider binary, which
+// has none of these lines. Their absence in a guest log therefore says
+// nothing about whether cameracaptured called the provider.
 #include <Accelerate/Accelerate.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CMFormatDescription.h>
@@ -13,12 +21,14 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "base.h"
 #include "encoder.h"
+#include "nv12.h"
 
 extern bool cameraEncoderStarting(void);
 
@@ -366,9 +376,13 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
     };
     if (fmt) {
+      // Keep NV12 first and leave the JPEG/still branch's formats alone.
+      NSMutableDictionary *video = [output mutableCopy];
+      video[@"SupportedPixelFormats"] = [output[@"SupportedPixelFormats"]
+          arrayByAddingObject:@(kCVPixelFormatType_32BGRA)];
       *out = CFRetain((CFTypeRef) @[ @{
         @"SupportedOutputs" :
-            @{@"PrimaryScaler" : output, @"StillImage" : output},
+            @{@"PrimaryScaler" : video, @"StillImage" : output},
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
         @"FormatDescription" : (id)fmt,
@@ -378,6 +392,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
         // Round up to whole microseconds; Fig caps it at exactly 1/minFrameRate.
         @"VideoMaxIntegrationTime" : @((1000000 + minFrameRate - 1) / minFrameRate)
       } ]);
+      [video release];
       CFRelease(fmt);
     }
   }
@@ -452,12 +467,8 @@ static int stop_stream(CFTypeRef stream) {
   pthread_mutex_unlock(&state->lock);
   return 0;
 }
-static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width,
-                      size_t height) {
-  if (CVPixelBufferGetPlaneCount(pixel) != 2 || CVPixelBufferLockBaseAddress(pixel, 0))
-    return false;
-  const size_t dstWidth = CVPixelBufferGetWidthOfPlane(pixel, 0);
-  const size_t dstHeight = CVPixelBufferGetHeightOfPlane(pixel, 0);
+static bool scale_nv12(vImage_Buffer planes[2], uint8_t *bytes, size_t width, size_t height) {
+  const size_t dstWidth = planes[0].width, dstHeight = planes[0].height;
   size_t cropWidth = width, cropHeight = height;
   if (width * dstHeight > height * dstWidth)
     cropWidth = (height * dstWidth / dstHeight) & ~(size_t)1;
@@ -466,16 +477,14 @@ static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width,
   // NV12 shares one CbCr pair among four luma samples. Use the same even origin for both planes.
   const size_t left = ((width - cropWidth) / 2) & ~(size_t)1;
   const size_t top = ((height - cropHeight) / 2) & ~(size_t)1;
+  if (!cropWidth || !cropHeight) return false;
   vImage_Error err = kvImageNoError;
   for (size_t p = 0; p < 2 && !err; ++p) {
     size_t subsample = p ? 2 : 1;
     uint8_t *plane = p ? bytes + width * height : bytes;
     uint8_t *start = plane + (top / subsample) * width + left;
     vImage_Buffer src = {start, cropHeight / subsample, cropWidth / subsample, width};
-    vImage_Buffer dst = {CVPixelBufferGetBaseAddressOfPlane(pixel, p),
-                         CVPixelBufferGetHeightOfPlane(pixel, p),
-                         CVPixelBufferGetWidthOfPlane(pixel, p),
-                         CVPixelBufferGetBytesPerRowOfPlane(pixel, p)};
+    vImage_Buffer dst = planes[p];
     if (src.width == dst.width && src.height == dst.height) {
       for (size_t y = 0; y < src.height; ++y)
         memcpy((uint8_t *)dst.data + y * dst.rowBytes, start + y * width, cropWidth);
@@ -484,9 +493,23 @@ static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width,
               : vImageScale_Planar8(&src, &dst, NULL, kvImageNoFlags);
     }
   }
-  CVPixelBufferUnlockBaseAddress(pixel, 0);
   return err == kvImageNoError;
 }
+
+static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height) {
+  if (CVPixelBufferGetPlaneCount(pixel) != 2 || CVPixelBufferLockBaseAddress(pixel, 0))
+    return false;
+  vImage_Buffer planes[2];
+  for (size_t p = 0; p < 2; ++p)
+    planes[p] = (vImage_Buffer){CVPixelBufferGetBaseAddressOfPlane(pixel, p),
+                                 CVPixelBufferGetHeightOfPlane(pixel, p),
+                                 CVPixelBufferGetWidthOfPlane(pixel, p),
+                                 CVPixelBufferGetBytesPerRowOfPlane(pixel, p)};
+  bool ok = scale_nv12(planes, bytes, width, height);
+  CVPixelBufferUnlockBaseAddress(pixel, 0);
+  return ok;
+}
+
 static bool read_all(int fd, void *out, size_t length) {
   uint8_t *p = out;
   while (length) {
@@ -504,6 +527,37 @@ struct FrameSize { uint32_t width, height; };
 static bool supported_size(struct FrameSize size) {
   return size.width >= 2 && size.height >= 2 && !((size.width | size.height) & 1) &&
          (uint64_t)size.width * size.height <= 4096 * 3072;
+}
+
+// A video-data output may request packed BGRA independently of the viewfinder.
+// Convert the wire planes directly at native size. Reuse one pump-local scratch
+// buffer for resized outputs so they use the same crop as the NV12 path.
+struct NV12Scratch { uint8_t *bytes; size_t capacity; };
+
+static bool fill_bgra(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height,
+                      struct NV12Scratch *scratch) {
+  size_t w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel);
+  vImage_Buffer planes[2] = {{bytes, height, width, width},
+                             {bytes + width * height, height / 2, width / 2, width}};
+  if (w != width || h != height) {
+    if (w > UINT32_MAX || h > UINT32_MAX || !supported_size((struct FrameSize){w, h}))
+      return false;
+    size_t length = w * h * 3 / 2;
+    if (length > scratch->capacity) {
+      uint8_t *grown = realloc(scratch->bytes, length);
+      if (!grown) return false;
+      scratch->bytes = grown;
+      scratch->capacity = length;
+    }
+    uint8_t *data = scratch->bytes;
+    planes[0] = (vImage_Buffer){data, h, w, w};
+    planes[1] = (vImage_Buffer){data + w * h, h / 2, w / 2, w};
+    if (!scale_nv12(planes, bytes, width, height)) return false;
+  }
+  if (CVPixelBufferLockBaseAddress(pixel, 0)) return false;
+  bool ok = nv12_to_bgra(planes, pixel, kvImage_YpCbCrToARGBMatrix_ITU_R_601_4, false);
+  CVPixelBufferUnlockBaseAddress(pixel, 0);
+  return ok;
 }
 
 // Fig supplies a handler and pool per enabled output. A video-data consumer
@@ -542,6 +596,7 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
 
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
+  struct NV12Scratch scratch = {0};
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   uint8_t *buf = NULL;
   int count = 0;
@@ -612,15 +667,19 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
                   NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))
             continue;  // a busy pool must not starve the other consumers
           OSType format = CVPixelBufferGetPixelFormatType(pixel);
-          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
-              !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
+          bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+          bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight)
+                             : !still && format == kCVPixelFormatType_32BGRA &&
+                                   fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch);
+          if (!filled) {
             CVPixelBufferRelease(pixel);
             continue;
           }
-          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                                kCVAttachmentMode_ShouldPropagate);
+          if (nv12)
+            CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
+                                  kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldPropagate);
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
                                 (CFTypeRef) @{@"PortType" : (NSString *)port},
                                 kCVAttachmentMode_ShouldPropagate);
@@ -640,6 +699,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     }
   }
   [outputs release];
+  free(scratch.bytes);
   free(buf);
   close(fd);
   int staleControl = -1;
@@ -679,6 +739,10 @@ static int start_stream(CFTypeRef stream) {
   }
   bool hasStillOutput;
   if (!stream_outputs(state->properties, &hasStillOutput, true).count) {
+    fprintf(stderr,
+            "camera-provider start %s: no enabled output with a handler and "
+            "pool, returning -12780 without opening the guest device\n",
+            state->device ? state->device : "(none)");
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
@@ -689,11 +753,17 @@ static int start_stream(CFTypeRef stream) {
 
   int fd = open(device, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
-    perror("camera-provider open");
+    int openErrno = errno;
+    fprintf(stderr, "camera-provider open %s failed: errno %d (%s), returning -12780\n",
+            device, openErrno, strerror(openErrno));
     return -12780;
   }
+  fprintf(stderr, "camera-provider open %s ok (fd %d)\n", device, fd);
   int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (control < 0) {
+    int dupErrno = errno;
+    fprintf(stderr, "camera-provider dup of %s failed: errno %d (%s), returning -12780\n",
+            device, dupErrno, strerror(dupErrno));
     close(fd);
     return -12780;
   }
@@ -792,13 +862,26 @@ static const struct Table dev_table = {NULL, &dev_base, device_methods};
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
   (void)deviceID;
+  // Every lens this skips is a stream the guest never opens, so the Android
+  // side sees no connection at all: say which lens and why, and end with the
+  // valid-stream count and the return value. No entry line at all means this
+  // provider was not loaded or not called (or is the previous binary: see the
+  // note at the top of this file).
+  fprintf(stderr, "camera-provider ISPCaptureDeviceCreate entered\n");
   NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
       @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
   NSMutableArray *streams = [NSMutableArray array];
   NSArray *devices = profile[@"AVCaptureDevices"];
+  fprintf(stderr,
+          "camera-provider profile D27/AVCaptureSession.plist %s, %lu devices\n",
+          profile ? "read" : "unreadable or missing",
+          (unsigned long)devices.count);
   for (NSDictionary *device in devices) {
     NSString *name = device[@"uniqueName"];
-    if (![name isKindOfClass:[NSString class]]) continue;
+    if (![name isKindOfClass:[NSString class]]) {
+      fprintf(stderr, "camera-provider skip device: uniqueName is not a string\n");
+      continue;
+    }
     // fwprep names each prepared device's stream; a profile prepared before it did, by name.
     int kind = [device[@"iDroidStream"] intValue];
     if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
@@ -806,7 +889,12 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
                      : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
-    if (!path) continue;
+    if (!path) {
+      fprintf(stderr,
+              "camera-provider skip \"%s\": iDroidStream %d names no guest device\n",
+              name.UTF8String, kind);
+      continue;
+    }
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
@@ -814,10 +902,20 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
-    if (!format) continue;
+    if (!format) {
+      fprintf(stderr,
+              "camera-provider skip \"%s\": %lu FigCaptureStreamFormats, want exactly 1\n",
+              name.UTF8String, (unsigned long)formats.count);
+      continue;
+    }
     CFTypeRef stream = NULL;
     int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);
-    if (err) return err;
+    if (err) {
+      fprintf(stderr,
+              "camera-provider create stream for \"%s\" failed: %d, %lu valid streams so far\n",
+              name.UTF8String, err, (unsigned long)streams.count);
+      return err;
+    }
     struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
     pthread_mutex_init(&state->lock, NULL);
     pthread_cond_init(&state->done, NULL);
@@ -831,15 +929,30 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     [streams addObject:(id)stream];
     CFRelease(stream);
+    fprintf(stderr,
+            "camera-provider stream \"%s\": kind %d, %s, port %s, %dx%d, "
+            "1 FigCaptureStreamFormat\n",
+            name.UTF8String, kind, path, port.UTF8String, state->width,
+            state->height);
   }
-  if (!streams.count) return -12780;
+  if (!streams.count) {
+    fprintf(stderr,
+            "camera-provider ISPCaptureDeviceCreate: 0 valid streams of %lu "
+            "devices, returning -12780\n",
+            (unsigned long)devices.count);
+    return -12780;
+  }
   int err = CMDerivedObjectCreate(alloc, &dev_table, FigCaptureDeviceGetClassID(), out);
   if (!err)
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
-  fprintf(stderr, "camera-provider create %d\n", err);
+  fprintf(stderr,
+          "camera-provider ISPCaptureDeviceCreate: %lu valid streams, "
+          "returning %d\n",
+          (unsigned long)streams.count, err);
   return err;
 }
 
 __attribute__((constructor)) static void registerCameraEncoder(void) {
+  fprintf(stderr, "camera-provider module loaded\n");
   registerVideoEncoder(kCMVideoCodecType_H264, nil);
 }
