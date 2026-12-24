@@ -76,10 +76,15 @@ final class LogShare {
     // How often the capture daemon started and how it ended, counted from the
     // same ikernel.log tail the archive carries: a black camera with no start
     // is a launch problem, starts with a brk each is a crash loop, and one
-    // start with no exit means it is up and the session never connected.
+    // start with no exit means it is up and the session never connected. The
+    // provider counts are ikernel's load evidence (kernel/bsd.cpp): opens
+    // with no exec mmap is dyld refusing the provider slice, an exec mmap is
+    // it loaded, no open is a hang before the factory, and a stream open is
+    // the provider running a stream.
     static String cameraDaemonCounts(File log) {
         if (!log.isFile()) return "no ikernel.log";
         int starts = 0, crashes = 0, ended = 0;
+        int providerOpens = 0, providerExecMmaps = 0, providerStdio = 0, streamOpens = 0;
         try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
             long from = Math.max(0, in.length() - LOG_TAIL);
             in.seek(from);
@@ -89,11 +94,19 @@ final class LogShare {
                 if (line.contains("cameracaptured start pid")) starts++;
                 else if (line.contains("guest breakpoint (brk) (/usr/libexec/cameracaptured")) crashes++;
                 else if (line.contains("(/usr/libexec/cameracaptured") && line.contains("ended")) ended++;
+                else if (line.contains("camera-provider open pid")) providerOpens++;
+                else if (line.contains("camera-provider mmap pid") && line.contains(" exec "))
+                    providerExecMmaps++;
+                else if (line.startsWith("[cameracaptured fd ")) providerStdio++;
+                else if (line.contains("camera stream open pid")) streamOpens++;
             }
         } catch (IOException ignored) {
             return "unreadable ikernel.log";
         }
-        return starts + " starts, " + crashes + " brk crashes, " + ended + " other exits";
+        return starts + " starts, " + crashes + " brk crashes, " + ended + " other exits"
+                + "; provider " + providerOpens + " opens, " + providerExecMmaps
+                + " exec mmaps, " + providerStdio + " stdio lines, " + streamOpens
+                + " stream opens";
     }
 
     private static int thermalStatus(Context c) {

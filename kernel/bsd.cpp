@@ -131,6 +131,52 @@ int copy_in_str(uint64_t p, char* out, size_t cap) {
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
+// The camera provider's load evidence, in the kernel log unconditionally.
+// cameracaptured dlopens /System/Library/MediaCapture/ISP.mediacapture
+// (guest/camera) through dyld, and a black Duo camera left two hangs that
+// read the same from outside: dyld refusing the provider's arm64e slice in
+// the arm64e_x1 guest (fwprep logs the slices it installed), and the daemon
+// hanging before or after the load (the shader-preload candidate). The
+// provider's own stderr cannot separate them: the shipped binary predates
+// provider.m's module-loaded line (fwprep says whether the bytes carry it),
+// and a launchd daemon's stderr goes to /dev/null besides. The syscalls
+// can: an open of the provider, an executable mmap of it, and its close are
+// dyld accepting the slice; an open and close with no executable mmap is
+// dyld refusing it; no open at all is a hang before the factory is reached.
+// cameracaptured's stdout/stderr writes are kept too (capped), since the old
+// binary does say "camera-provider create %d" and dyld says why it refused.
+bool is_cameracaptured() { return !strcmp(g_exe_path, "/usr/libexec/cameracaptured"); }
+
+bool provider_path(const char* p) {
+  return p && std::string_view(p).ends_with("/System/Library/MediaCapture/ISP.mediacapture");
+}
+
+bool provider_fd(int fd) {
+  if (!is_cameracaptured() || fd < 0) return false;
+  char proc[64], host[path::kMax];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  ssize_t n = readlink(proc, host, sizeof host - 1);
+  if (n <= 0) return false;
+  host[n] = 0;
+  return provider_path(host);
+}
+
+void log_camera_stdio(int fd, uint64_t buf, size_t len) {
+  if (!is_cameracaptured() || (fd != 1 && fd != 2) || !len) return;
+  static std::atomic<int> kept{0};
+  int n = kept.fetch_add(1);
+  if (n == 256) logf("ikernel: cameracaptured stdio log capped at 256 writes");
+  if (n >= 256) return;
+  char t[900];
+  size_t m = len > sizeof t - 1 ? sizeof t - 1 : len;
+  if (!copy_in(t, buf, m)) return;
+  for (size_t q = 0; q < m; ++q)
+    if ((t[q] < 0x20 && t[q] != '\n') || t[q] > 0x7e) t[q] = '.';
+  while (m && t[m - 1] == '\n') --m;
+  t[m] = 0;
+  if (m) logf("[cameracaptured fd %d] %s", fd, t);
+}
+
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
@@ -346,9 +392,22 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
 }
 
 Sys open_camera(int flags, uint8_t stream) {
-  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+  // The provider opening a stream device is the far end of the load evidence
+  // above: it proves the module loaded, ISPCaptureDeviceCreate ran and a
+  // stream started, where the app's camera link only sees the connection.
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR) {
+    logf("ikernel: camera stream open pid %d (%s) stream %d -> errno %d", proc::self_pid(),
+         g_exe_path, stream, d::EACCES_);
     return Sys::fail(d::EACCES_);
-  return open_bridge(flags, "camera.sock", stream);
+  }
+  Sys r = open_bridge(flags, "camera.sock", stream);
+  if (r.err)
+    logf("ikernel: camera stream open pid %d stream %d -> errno %d", proc::self_pid(), stream,
+         r.err);
+  else
+    logf("ikernel: camera stream open pid %d stream %d -> fd %llu", proc::self_pid(), stream,
+         (unsigned long long)r.v0);
+  return r;
 }
 
 // The screen iOS sends to an AirPlay receiver (guest/airplay): the video conference daemon
@@ -871,13 +930,24 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path_str(dirfd, gpth, follow, host_path)) return Sys::fail(e);
+  if (int e = at_path_str(dirfd, gpth, follow, host_path)) {
+    if (provider_path(gpth))
+      logf("ikernel: camera-provider open pid %d (%s) %s -> errno %d", proc::self_pid(),
+           g_exe_path, gpth, e);
+    return Sys::fail(e);
+  }
+  const bool provider = provider_path(host_path);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
-  if (sandbox::host_path_denied(host_path, destructive)) return Sys::fail(d::EPERM_);
+  if (sandbox::host_path_denied(host_path, destructive)) {
+    if (provider)
+      logf("ikernel: camera-provider open pid %d (%s) flags %#x -> errno %d (sandbox)",
+           proc::self_pid(), g_exe_path, dflags, d::EPERM_);
+    return Sys::fail(d::EPERM_);
+  }
   if ((lflags & O_DIRECTORY) && sandbox::profile_vault_denied(host_path, -1)) return Sys::fail(d::EPERM_);
   // Under /Volumes, checked with its folder pinned against an attach placing a volume there
   // (pin_volume_path, VolumePin), and opened through that folder (open_name) with nothing held.
@@ -1029,6 +1099,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!opening) return Sys::fail(d::EBUSY_);
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                 : checked_write_open(open_name, lflags, create_mode, creating);
+  const int open_errno = errno;
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
@@ -1041,6 +1112,15 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
   ILOG(kPath, "open %s -> %d", host_path, fd);
+  if (provider) {
+    if (fd >= 0)
+      logf("ikernel: camera-provider open pid %d (%s) flags %#x -> fd %d", proc::self_pid(),
+           g_exe_path, dflags, fd);
+    else
+      logf("ikernel: camera-provider open pid %d (%s) flags %#x -> errno %d", proc::self_pid(),
+           g_exe_path, dflags, d::err(open_errno));
+  }
+  if (fd < 0) errno = open_errno;
   return host(fd);
 }
 
@@ -1245,6 +1325,13 @@ Sys do_mmap(const uint64_t* a) {
   int fd = static_cast<int>(a[4]);
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
+  // dyld mapping the provider's segments executable is the slice accepted;
+  // reads of its header alone (a PROT_READ mmap, or none) are not.
+  const bool provider = !(flags & d::MAP_ANON_) && provider_fd(fd);
+  if (provider)
+    logf("ikernel: camera-provider mmap pid %d prot %d%s flags %#x fd %d off %#llx len %#llx",
+         proc::self_pid(), prot, (prot & PROT_EXEC) ? " exec" : "", flags, fd,
+         (unsigned long long)off, (unsigned long long)len);
   bool anon = flags & d::MAP_ANON_;
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
@@ -1282,6 +1369,8 @@ Sys do_mmap(const uint64_t* a) {
                      anon ? -1 : fd, anon ? 0 : off, need_meta ? &meta : nullptr);
   if (r == MAP_FAILED) {
     int e = errno;
+    if (provider)
+      logf("ikernel: camera-provider mmap pid %d -> errno %d", proc::self_pid(), d::err(e));
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
@@ -1326,6 +1415,9 @@ Sys do_mmap(const uint64_t* a) {
   if (anon && !shared && prot == (PROT_READ | PROT_WRITE)) memobj::note_region(addr, len);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
+  if (provider)
+    logf("ikernel: camera-provider mmap pid %d -> %#llx", proc::self_pid(),
+         (unsigned long long)addr);
   return Sys::ok(addr);
 }
 
@@ -3196,6 +3288,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (len && !copy_in(staged.data(), args[0], len)) return Sys::fail(d::EFAULT_);
         return net_ctl_write(fd, staged.data(), len);
       }
+      if (!guarded) log_camera_stdio(fd, args[0], len);
       if (!guarded && log_on(Log::kTrap) && len < 1024) {
         char t[200];
         size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
@@ -3295,6 +3388,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      if (!guarded && is_cameracaptured() && (fd == 1 || fd == 2)) {
+        for (int k = 0; k < count && k < 8; ++k) {
+          iovec part{};
+          if (!copy_in(&part, args[0] + static_cast<size_t>(k) * sizeof part, sizeof part)) break;
+          log_camera_stdio(fd, reinterpret_cast<uint64_t>(part.iov_base), part.iov_len);
+        }
+      }
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           iovec part{};
@@ -3331,6 +3431,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
+      if (provider_fd(fd))
+        logf("ikernel: camera-provider close pid %d fd %d", proc::self_pid(), fd);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);

@@ -277,6 +277,17 @@ func cameraCmd(args []string) error {
 	// leaving the guest log's silence to be read either way.
 	slices := providerSlices(module)
 	cameraLogf("provider slices: %s", strings.Join(slices, ", "))
+	// Which of provider.m's log lines the installed bytes can even say: the
+	// module-loaded and create-entry lines are source-only until the provider
+	// is rebuilt with an iOS SDK, so their absence from a guest log is only
+	// evidence where this says the binary carries them. The kernel keeps
+	// cameracaptured's stderr and the provider's open/mmap either way.
+	if lines := providerLogLines(module); len(lines) > 0 {
+		cameraLogf("provider log lines in binary: %s", strings.Join(lines, ", "))
+	} else {
+		cameraLogf("provider log lines in binary: none of the known lines; " +
+			"its silence in the guest log says nothing about being loaded")
+	}
 	if choice.board == "V68" && !slicesContain(slices, "arm64e_x1") {
 		cameraLogf("provider has no arm64e_x1 slice for this V68 (arm64e_x1) guest: " +
 			"whether its cameracaptured loads the arm64e slice is unverified")
@@ -384,6 +395,27 @@ func providerSlices(module []byte) []string {
 			binary.LittleEndian.Uint32(module[8:]))}
 	}
 	return []string{fmt.Sprintf("not a Mach-O (%d bytes)", len(module))}
+}
+
+// providerLogLines names the guest/camera/provider.m log lines whose format
+// strings the provider binary carries, oldest first: the pre-1502 binary
+// says only create/open/stopped, a rebuilt one also module-loaded and the
+// ISPCaptureDeviceCreate entry. A fat binary is scanned whole, so a line in
+// either slice counts.
+func providerLogLines(module []byte) []string {
+	var lines []string
+	for _, known := range []struct{ name, text string }{
+		{"create", "camera-provider create %d"},
+		{"open", "camera-provider open"},
+		{"stopped", "camera-provider stopped after %d frames"},
+		{"module-loaded", "camera-provider module loaded"},
+		{"create-entered", "camera-provider ISPCaptureDeviceCreate entered"},
+	} {
+		if bytes.Contains(module, []byte(known.text)) {
+			lines = append(lines, known.name)
+		}
+	}
+	return lines
 }
 
 func slicesContain(slices []string, want string) bool {
