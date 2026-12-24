@@ -23,14 +23,13 @@ Signed-off-by: iDroid <idroid@localhost>
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 375 ++++++++++++++++--
  crates/reims-vgpu/src/graphics/decode/mod.rs  |   5 +
  .../src/graphics/decode/surface_cache.rs      |  70 ++++
- docs/degradation-codes.md                     |  81 ++++
- 5 files changed, 663 insertions(+), 42 deletions(-)
+ 4 files changed, 582 insertions(+), 42 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda624497054eb2 100644
+index 149364f5c0956a5f50f1bc62e48f04a6c69b482c..0b49461844338b305e9f0900fc1473d92931a481 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -549,6 +549,148 @@ pub const IMPORTS_UNFOLD_SHORT_KIB: &str = "rt-imports-unfold-short-kib";
+@@ -574,6 +574,148 @@ pub const IMPORTS_UNFOLD_SHORT_KIB: &str = "rt-imports-unfold-short-kib";
  /// at the refusal point"), counted per import asked, each counted as [`IMPORTS_REFUSED`] too.
  pub const IMPORTS_DMA_BUF_AND_POINTER_REFUSED: &str = "rt-imports-dma-buf-and-pointer-refused";
  
@@ -179,7 +178,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
  /// The code of a Managed no-copy buffer asked over a dma-buf's block, a block rt does not map (the
  /// module's docs, "Dma-bufs of the pages"), counted per buffer.
  pub const MANAGED_OVER_DMA_BUF: &str = "rt-managed-over-dma-buf";
-@@ -1948,6 +2090,7 @@ pub(super) fn import_pages(
+@@ -1960,6 +2102,7 @@ pub(super) fn import_pages(
          }))))
      };
      if access.read_only() {
@@ -187,20 +186,21 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
          let why = "pages whose GPU writes are dropped";
          let made = copied(
              device,
-@@ -1970,10 +2113,12 @@ pub(super) fn import_pages(
+@@ -2004,11 +2147,13 @@ pub(super) fn import_pages(
      #[cfg(any(target_os = "linux", target_os = "android"))]
      {
          if crate::os::through_dma_bufs(at, len) {
 +            diag1498_import_attempt(sel, codes.made, len, 2);
              let made = unpinnable(device, sel, codes, (at, len), &then, held)?;
+             not_again(device, sel, codes, made.0.id);
              return Some(made_import(sel, codes, made, first - start, &noted));
          }
      }
 +    diag1498_import_attempt(sel, codes.made, len, 3);
      let made = by_pointer(device, sel, codes, (at, len), &then, held)?;
-     Some(made_import(sel, codes, made, first - start, &noted))
- }
-@@ -2033,6 +2178,12 @@ static POINTER_REFUSED_WARNED: AtomicBool = AtomicBool::new(false);
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+     not_again(device, sel, codes, made.0.id);
+@@ -2140,6 +2285,12 @@ static POINTER_REFUSED_WARNED: AtomicBool = AtomicBool::new(false);
  /// capture the exact `rt::Error` before falling back to dma-buf or CPU copy.
  fn warn_pointer_refused(sel: &'static str, len: u64, error: &rt::Error) {
      if matches!(error, rt::Error::Quiesced) {
@@ -213,7 +213,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
          return;
      }
      if !POINTER_REFUSED_WARNED.swap(true, Ordering::Relaxed) {
-@@ -2067,6 +2218,7 @@ fn by_pointer(
+@@ -2174,6 +2325,7 @@ fn by_pointer(
      };
      match imported {
          Ok((block, _)) => {
@@ -221,7 +221,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
              if block.is_non_coherent_import() {
                  super::copied::note_import(&block);
              }
-@@ -2075,6 +2227,7 @@ fn by_pointer(
+@@ -2182,6 +2334,7 @@ fn by_pointer(
              Some((block, 0))
          }
          Err(error) => {
@@ -229,7 +229,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
              warn_pointer_refused(sel, len, &error);
              by_dma_buf(device, sel, codes, (at, len), then, &error)
          }
-@@ -2100,13 +2253,23 @@ fn unpinnable(
+@@ -2207,13 +2360,23 @@ fn unpinnable(
      let kind = codes.made;
      let no = match dma_buf(device, sel, (at, len), released_into(codes, then)) {
          Ok(made) => {
@@ -254,7 +254,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
      };
      // rt's refusal of the view's one dma-buf, which it answers only at the call: the views made
      // from now on are mapped from their files at once, so their imports map none of their pages
-@@ -2115,11 +2278,13 @@ fn unpinnable(
+@@ -2222,11 +2385,13 @@ fn unpinnable(
          crate::os::views_need_files(&no.why());
      }
      if !crate::os::map_for_pointer(at, len) {
@@ -268,7 +268,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
          return refused(device, sel, codes, (at, len), then, &no, None);
      }
      let release = holding(released(codes, then, None, LivePath::Pointer), held);
-@@ -2142,6 +2307,7 @@ fn unpinnable(
+@@ -2249,6 +2414,7 @@ fn unpinnable(
                  DmaBufNo::Rt(_) => (ImportPath::Pointer, IMPORTS_FROM_FILES_DMA_BUF_REFUSED, 1),
                  DmaBufNo::Refused => (ImportPath::Pointer, IMPORTS_FROM_FILES_NO_DMA_BUF, 2),
              };
@@ -276,7 +276,7 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
              crate::answer::count_kind(code);
              super::diag::import_path(kind, path, len);
              if !FROM_FILES_SAID[said].swap(true, Ordering::Relaxed) {
-@@ -2156,6 +2322,12 @@ fn unpinnable(
+@@ -2263,6 +2429,12 @@ fn unpinnable(
              Some((block, 0))
          }
          Err(error) => {
@@ -290,10 +290,10 @@ index 51a8da8d18e6662ef97fd0d2b05e74a8df85a618..858c625aecf5675ed429b325ccda6244
              if let DmaBufNo::Rt(refusal) = &no {
                  both_refused(sel, refusal, &error);
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591b6051037 100644
+index 94ffbe7ef766cc0603ae1e316c5e0e0ad651a8ba..fb4fcbebbb25cee04992b0e5481afa1974ee5878 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -107,7 +107,7 @@ use std::collections::VecDeque;
+@@ -118,7 +118,7 @@ use std::collections::VecDeque;
  use std::mem::MaybeUninit;
  use std::ops::Range;
  use std::sync::Arc;
@@ -302,7 +302,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
  use std::time::Duration;
  
  use reims_vgpu_graphics::clock::runtime;
-@@ -795,6 +795,9 @@ struct Walked<P: Platform> {
+@@ -880,6 +880,9 @@ struct Walked<P: Platform> {
      written: Vec<u64>,
      /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
      shapes: Vec<(u64, ShapeRef)>,
@@ -312,7 +312,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
      /// The `(block, shape_id)` pairs whose whole extent `reconcile_shapes` copied into the cache
      /// buffer during this chunk without a subsequent write.
      whole_out: Vec<(u64, u64)>,
-@@ -2581,6 +2584,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2721,6 +2724,9 @@ impl<P: Platform> GraphicsDecoder<P> {
              )?,
              None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
          };
@@ -322,7 +322,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
          // Its decodes that land by the host's own work, kept from now, before its commit raises
          // its queue's mark, for the buffers of other queues that come after it
          // ([`super::surface_order`], "A buffer named after a decode whose planes are not yet said
-@@ -3567,6 +3573,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3717,6 +3723,9 @@ impl<P: Platform> GraphicsDecoder<P> {
      fn walk_begins(&self, ops: &[u8]) {
          #[cfg(test)]
          (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
@@ -332,7 +332,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
          self.find_named(ops);
          self.laid_uses.borrow_mut().clear();
          self.laid_written.borrow_mut().clear();
-@@ -3791,6 +3800,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3941,6 +3950,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written: std::mem::take(&mut *self.laid_written.borrow_mut()),
                  shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
@@ -340,7 +340,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
                  whole_out: std::mem::take(&mut *self.shapes_whole_out.borrow_mut()),
                  named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
                  over: std::mem::take(&mut *self.over_caches.borrow_mut()),
-@@ -3847,6 +3857,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3997,6 +4007,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written: std::mem::take(&mut *self.laid_written.borrow_mut()),
                  shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
@@ -348,7 +348,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
                  whole_out: std::mem::take(&mut *self.shapes_whole_out.borrow_mut()),
                  named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
                  over: std::mem::take(&mut *self.over_caches.borrow_mut()),
-@@ -3936,6 +3947,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4086,6 +4097,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written,
                  shapes,
@@ -356,7 +356,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
                  whole_out,
                  named,
                  over,
-@@ -3972,6 +3984,15 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4122,6 +4134,15 @@ impl<P: Platform> GraphicsDecoder<P> {
              }
              drop(whole);
              self.shapes_written.borrow_mut().extend(shapes);
@@ -372,7 +372,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
              let mut seen = self.shapes_named.borrow_mut();
              for shape in named {
                  if !seen.contains(&shape) {
-@@ -4302,14 +4323,40 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4448,14 +4469,40 @@ impl<P: Platform> GraphicsDecoder<P> {
      /// reads the write through any texture over the plane, as the Macs' next encoders read it
      /// (docs/graphics-kext/dgpu-oracle.md, Q37).
      fn reconcile_shapes(&self, cb: &P::CommandBuffer, rest: &[u8]) -> RaiseResult<()> {
@@ -413,7 +413,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
          if !defer {
              let prior = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
              let mut combined: Vec<(u64, ShapeRef)> = prior
-@@ -4317,9 +4364,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4463,9 +4510,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                  .filter(|(b, s)| !written.iter().any(|(wb, ws)| wb == b && ws.id() == s.id()))
                  .collect();
              combined.extend(written);
@@ -426,7 +426,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
              self.fail(failure);
              self.record_whole_out(whole_out);
          } else if !written.is_empty() {
-@@ -4328,6 +4375,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4474,6 +4521,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                      .reconcile_shapes(cb, &written, &[], true)?;
              self.fail(failure);
              self.record_whole_out(whole_out);
@@ -434,7 +434,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
              if !deferred.is_empty() {
                  let mut held = self.deferred_whole_out.borrow_mut();
                  for entry in deferred {
-@@ -4358,9 +4406,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4504,9 +4552,11 @@ impl<P: Platform> GraphicsDecoder<P> {
          if deferred.is_empty() {
              return Ok(());
          }
@@ -449,7 +449,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
          self.fail(failure);
          self.record_whole_out(whole_out);
          Ok(())
-@@ -5240,27 +5290,28 @@ fn next_render_exempt_from_whole_out(
+@@ -5580,27 +5630,28 @@ fn next_render_exempt_from_whole_out(
      };
      let begin_body = loop {
          let Some((tag, body, len)) = next_op(rest) else {
@@ -483,7 +483,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
      };
      for i in 0..desc.color_count as usize {
          let at = color_start + i * stride;
-@@ -5268,26 +5319,26 @@ fn next_render_exempt_from_whole_out(
+@@ -5608,26 +5659,26 @@ fn next_render_exempt_from_whole_out(
              .get(at..at + stride)
              .and_then(|s| RgfxRenderPassColorAttachment::read_from_bytes(s).ok())
          else {
@@ -515,7 +515,7 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
          };
          let _ = p;
          off = end;
-@@ -5295,71 +5346,313 @@ fn next_render_exempt_from_whole_out(
+@@ -5635,71 +5686,313 @@ fn next_render_exempt_from_whole_out(
      if desc.flags & RGFX_PASS_FLAG_VISIBILITY_RESULT != 0 {
          let size = size_of::<RgfxRenderPassVisibility>();
          let Some(end) = off.checked_add(size) else {
@@ -854,10 +854,10 @@ index 3128367d28fdac4f23110f851600c511f4c4c8b9..47251c7af5e8d6ed74875b1867b76591
  
  /// The degradation a command buffer dealt to two threads counts where the platform keeps it
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 911502b0fc19f47d7c0d4a81b0e4a3565aea4f6c..5acd3474852d9fb3feec0fa0ecb99a356724bacd 100644
+index c6ef0e0c907fdfe13a804cb0edc2c475dda97413..4fceaf3e68f7496360a44ce3f1863c4001feec34 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -1713,6 +1713,10 @@ pub struct GraphicsDecoder<P: Platform> {
+@@ -1864,6 +1864,10 @@ pub struct GraphicsDecoder<P: Platform> {
      /// Shapes whose unshaped-buffer whole-out copy is deferred across consecutive exempt render
      /// encoders within the current command buffer.
      deferred_whole_out: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
@@ -868,7 +868,7 @@ index 911502b0fc19f47d7c0d4a81b0e4a3565aea4f6c..5acd3474852d9fb3feec0fa0ecb99a35
      /// The shapes, each by its block and id, whose views the command buffer being walked named so
      /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
      /// the walk did not see is not taken as one of these, whose access the walk judged
-@@ -2052,6 +2056,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2208,6 +2212,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              shapes_written: RefCell::new(Vec::new()),
              shapes_whole_out: RefCell::new(Vec::new()),
              deferred_whole_out: RefCell::new(Vec::new()),
@@ -877,10 +877,10 @@ index 911502b0fc19f47d7c0d4a81b0e4a3565aea4f6c..5acd3474852d9fb3feec0fa0ecb99a35
              over_caches: RefCell::new(Vec::new()),
              failed: Cell::new(Failure::None),
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index b9c5cde055c4ab709766d55ccc7a468344c41f70..02b3729cd3d41b8594c512a9052dbc4fadacf9b7 100644
+index 0977a4adcea5f3ab1ad884f2018371685b131f5a..03dbbd5e47938063f2c4f4b8cc3a7eac594a379a 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -685,6 +685,58 @@ use shapes::{Held, ShapeCounts, ShapeKey, ShapeTable};
+@@ -703,6 +703,58 @@ use shapes::{Held, ShapeCounts, ShapeKey, ShapeTable};
  /// (docs/conventions.md).
  static UNORDERED_LOGGED: AtomicBool = AtomicBool::new(false);
  
@@ -939,7 +939,7 @@ index b9c5cde055c4ab709766d55ccc7a468344c41f70..02b3729cd3d41b8594c512a9052dbc4f
  /// Whether a shape was made over a plane holding one of the other kind ([`shapes::ORDER_CASE`]):
  /// its line is logged the first time alone, the rest counted (docs/conventions.md).
  static ORDER_CASE_LOGGED: AtomicBool = AtomicBool::new(false);
-@@ -6167,7 +6219,24 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6453,7 +6505,24 @@ impl<P: Platform> SurfaceCaches<P> {
              // OutOfMemory (the module doc, "Deferred memory"); where it refuses a command of the
              // copy, with the internal error ("Refused copies").
              let through = !into.is_empty() || to_buffer;
@@ -964,7 +964,7 @@ index b9c5cde055c4ab709766d55ccc7a468344c41f70..02b3729cd3d41b8594c512a9052dbc4f
                  deferred.push((block, source));
              } else if through && !cache.copy_through(MemoryFor::Reconcile) {
                  *failed = Failure::OutOfMemory;
-@@ -6184,6 +6253,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6470,6 +6539,7 @@ impl<P: Platform> SurfaceCaches<P> {
                      &mut self.counts.shapes,
                  )?;
                  if to_buffer && copied.recorded() {
@@ -972,104 +972,3 @@ index b9c5cde055c4ab709766d55ccc7a468344c41f70..02b3729cd3d41b8594c512a9052dbc4f
                      self.counts.shapes.unshaped_out += 1;
                      whole_out.push((block, source));
                  }
-diff --git a/docs/degradation-codes.md b/docs/degradation-codes.md
-index 5561a3bbda7075e76d02c2aac3ebea77ca93f0e4..b730b6169f34d631c5895c092e410550b03edf91 100644
---- a/docs/degradation-codes.md
-+++ b/docs/degradation-codes.md
-@@ -47,6 +47,85 @@ and are not listed here.
- | `destroys-at-rt-address-in-flight-private` | `crates/reims-vgpu/src/graphics/decode/unkept.rs` | The kind's objects at the platform's own address whose `OBJECT_DESTROY` dropped them while a command buffer of their context was posted or running, `destroys-at-rt-address-in-flight-<kind>`: a diagnostic, no degradation. More in the module doc, "Destroys in flight". The kind: A Private buffer (`BUFFER_CREATE`) or a heap not Shared (`HEAP_CREATE`): in the context's Private blocks where the guest took `PRIVATE_BLOCKS`. Its `rt-made-private-live-most` is the most of these guest objects live at once, a count of objects, not bytes of rt's memory: rt's Private memory is the counts line's `rt-private-pool-bytes-most-at-take` and the Private peak of the gauges' log (`reims_vgpu::rt_gauges`). |
- | `destroys-at-rt-address-in-flight-region` | `crates/reims-vgpu/src/graphics/decode/unkept.rs` | The kind's objects at the platform's own address whose `OBJECT_DESTROY` dropped them while a command buffer of their context was posted or running, `destroys-at-rt-address-in-flight-<kind>`: a diagnostic, no degradation. More in the module doc, "Destroys in flight". The kind: A buffer or heap over a block of the device's region (`BUFFER_OVER_HOST_MEMORY`, `HEAP_OVER_HOST_MEMORY`). |
- | `destroys-at-rt-address-in-flight-scanout` | `crates/reims-vgpu/src/graphics/decode/unkept.rs` | The kind's objects at the platform's own address whose `OBJECT_DESTROY` dropped them while a command buffer of their context was posted or running, `destroys-at-rt-address-in-flight-<kind>`: a diagnostic, no degradation. More in the module doc, "Destroys in flight". The kind: The display's scanout, a no-copy buffer over its pages in the region. |
-+| `diag1498-by-pointer-fail` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of `by_pointer`'s exits, counted per import: the pointer import made, or refused (and gone on as a dma-buf or a copy). |
-+| `diag1498-by-pointer-ok` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of `by_pointer`'s exits, counted per import: the pointer import made, or refused (and gone on as a dma-buf or a copy). |
-+| `diag1498-cb-render-encoders-0` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the render encoders of a command buffer (its `ENCODER_BEGIN_RENDER` ops), counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-render-encoders-1` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the render encoders of a command buffer (its `ENCODER_BEGIN_RENDER` ops), counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-render-encoders-2` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the render encoders of a command buffer (its `ENCODER_BEGIN_RENDER` ops), counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-render-encoders-3plus` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the render encoders of a command buffer (its `ENCODER_BEGIN_RENDER` ops), counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shape-max-writes-0` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the most encoders of a command buffer that wrote one shape, counted per command buffer by that most: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shape-max-writes-1` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the most encoders of a command buffer that wrote one shape, counted per command buffer by that most: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shape-max-writes-2` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the most encoders of a command buffer that wrote one shape, counted per command buffer by that most: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shape-max-writes-3plus` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the most encoders of a command buffer that wrote one shape, counted per command buffer by that most: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shapes-written-0` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the distinct shapes a command buffer's encoders wrote, counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shapes-written-1` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the distinct shapes a command buffer's encoders wrote, counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shapes-written-2` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the distinct shapes a command buffer's encoders wrote, counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-cb-shapes-written-3plus` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the distinct shapes a command buffer's encoders wrote, counted per command buffer by how many: 0, 1, 2, 3 or more. |
-+| `diag1498-exempt-attach-color` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-depth` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-depth-resolve` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-rate-map` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-resolve` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-stencil` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-stencil-resolve` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-attach-visibility` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-desc-parse-fail` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-fence` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-icb` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-names-blocked` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-names-none` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-next-not-render` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-no-next-eof` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-non-render-op` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-true` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-exempt-use-heaps` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of `next_render_exempt_from_whole_out`'s answers, counted per call: exempt, then each reason it answers not exempt (no next encoder, the next encoder not a render encoder, a descriptor that does not parse, a blocked attachment by its place, a non-render op in the encoder, heaps, an indirect command buffer, a fence, and an op whose named objects `render::names` cannot name or names a blocked one). The op tag of the reasons that have one is in the `diag1498` snapshot lines. |
-+| `diag1498-import-attempt` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of an import attempt of the host's pages (`import_pages`) and of the route it took, counted per attempt, so the attempts the made/refused codes above do not name are visible too; the kind of the make is the existing `rt-imports-<kind>` made codes, and the selector/kind pairs are in the `diag1498` snapshot lines. |
-+| `diag1498-import-attempt-by-pointer` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of an import attempt of the host's pages (`import_pages`) and of the route it took, counted per attempt, so the attempts the made/refused codes above do not name are visible too; the kind of the make is the existing `rt-imports-<kind>` made codes, and the selector/kind pairs are in the `diag1498` snapshot lines. |
-+| `diag1498-import-attempt-read-only` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of an import attempt of the host's pages (`import_pages`) and of the route it took, counted per attempt, so the attempts the made/refused codes above do not name are visible too; the kind of the make is the existing `rt-imports-<kind>` made codes, and the selector/kind pairs are in the `diag1498` snapshot lines. |
-+| `diag1498-import-attempt-unpinnable` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of an import attempt of the host's pages (`import_pages`) and of the route it took, counted per attempt, so the attempts the made/refused codes above do not name are visible too; the kind of the make is the existing `rt-imports-<kind>` made codes, and the selector/kind pairs are in the `diag1498` snapshot lines. |
-+| `diag1498-quiesced-refused` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: a pointer import refused as rt quiesced (`warn_pointer_refused`), which the first-refusal warn line does not log, counted per refusal. |
-+| `diag1498-reconcile-calls` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-defer-false` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-defer-true` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-deferred-held` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-empty` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-flush-calls` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-flush-shapes` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-over-blocked` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-reconcile-written-shapes` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: the codes of an encoder end's reconcile (`GraphicsDecoder::reconcile_shapes`), counted per call or per shape: calls, calls with nothing to reconcile, calls whose unshaped writes kept the whole-out from deferring, deferring allowed or not, the written shapes, the shapes held deferred, and the flushes of held shapes with their shapes. |
-+| `diag1498-shape-write-1st` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: an encoder's write of a shape, counted by which write of that shape in its command buffer it is: the first, second, third, or a later one. |
-+| `diag1498-shape-write-2nd` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: an encoder's write of a shape, counted by which write of that shape in its command buffer it is: the first, second, third, or a later one. |
-+| `diag1498-shape-write-3rd` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: an encoder's write of a shape, counted by which write of that shape in its command buffer it is: the first, second, third, or a later one. |
-+| `diag1498-shape-write-4plus` | `crates/reims-vgpu/src/graphics/decode/cmdbuf.rs` | diag1498: an encoder's write of a shape, counted by which write of that shape in its command buffer it is: the first, second, third, or a later one. |
-+| `diag1498-unpinnable-dma-buf-no-refused` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: why `unpinnable`'s dma-buf was not imported where it went on past it, counted per import: too large for one dma-buf, none made by the host, or refused by rt. |
-+| `diag1498-unpinnable-dma-buf-no-rt` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: why `unpinnable`'s dma-buf was not imported where it went on past it, counted per import: too large for one dma-buf, none made by the host, or refused by rt. |
-+| `diag1498-unpinnable-dma-buf-no-too-large` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: why `unpinnable`'s dma-buf was not imported where it went on past it, counted per import: too large for one dma-buf, none made by the host, or refused by rt. |
-+| `diag1498-unpinnable-dma-buf-ok` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-dma-buf-ok-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-unpinnable-dma-buf-quiesced` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-dma-buf-quiesced-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-unpinnable-map-for-pointer-fail` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-map-for-pointer-fail-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-unpinnable-pointer-fail` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-pointer-fail-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-unpinnable-pointer-ok` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-pointer-ok-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-unpinnable-still-through-dma-bufs` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the codes of each exit of `unpinnable`, counted per import: its dma-buf made, its dma-buf refused as rt quiesced, the pages not mapped from their files (`map_for_pointer` false), the pages still through dma-bufs after that map, and the pointer import then made or refused. |
-+| `diag1498-unpinnable-still-through-dma-bufs-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs` | diag1498: the bytes of the imports counted under `DIAG1498_UNPINNABLE_EXIT`'s refusal exits, in that array's order (the made exits count 0 here). |
-+| `diag1498-whole-defer-ok` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-defer-ok-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-eligible` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-eligible-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-into-blocked` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-into-blocked-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-into-nonempty` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-into-nonempty-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-not-to-buffer` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-not-to-buffer-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-out-done` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-out-done-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
-+| `diag1498-whole-over-blocked` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498 (1498 diagnostics, no behaviour change): the codes of a written shape's whole-out at an encoder's end (`SurfaceCaches::reconcile_shapes`), counted per plane source shape: eligible (a texture over the cache's buffer lives, so the whole extent would go into it), blocked from deferring by a shape of its plane taking the write (`into`) where the next encoder was exempt, `into` non-empty at all, blocked by bytes written over the buffer (`over`), deferred across the next exempt render encoder, the whole-out copy recorded, and not eligible (no texture over the buffer lives). |
-+| `diag1498-whole-over-blocked-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | diag1498: the written shapes' bytes (their texels) counted under `DIAG1498_WHOLE_OUT`, in that array's order. |
- | `dispatch-prepass-dropped` | `crates/reims-vgpu/src/graphics/decode/prepass.rs` | Codes counted (`reims_vgpu_vulkan::answer::count_kind`). |
- | `dispatch-prepass-handed` | `crates/reims-vgpu/src/graphics/decode/prepass.rs` | Codes counted (`reims_vgpu_vulkan::answer::count_kind`). |
- | `dispatch-prepass-made-on-walk` | `crates/reims-vgpu/src/graphics/decode/prepass.rs` | Codes counted (`reims_vgpu_vulkan::answer::count_kind`). |
-@@ -586,8 +665,10 @@ and are not listed here.
- | `rt-shape-written-back-bytes` | `crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs` | The counts' codes of every GPU copy between a cache's buffer and its shapes, and the bytes each moved (its texels, without the rows' padding), in the process's counts line, so that one read of the line, at one moment, gives every such copy of a run: a shape's fill from the buffer, of a new shape or one owing it, or of shapes that take a write made through a texture over the buffer (`fill_after`); a dirty shape's write-back into the buffer (rule 3, `ShapeTable::written_back`, counted as its command buffer is committed); rule 1's copy of a written shape into the buffer, of its texels the plane's other shapes overlap, or of its whole extent while a texture over the buffer lives (`copy_overlaps`); and rule 1's copy from the buffer into each other shape (`copy_overlaps`), of which those between a plain and a storage shape are `ORDER_COPIES` as well. The copies between the buffer and the surface's pages are the caches' own codes (`rt-fills-cache-view`, `rt-downloads-cache-view`). |
- | `rt-shape-zero-taken` | `crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs` | The counts' codes of the zeros (the module doc, "Zeros"): a shape whose fill was taken as made, its cache's buffer holding no memory yet and its image the platform's cleared one (`ShapeCounts::zero_taken`); and a shape made with the platform's own image where it places them, as its cache would hold zeros (`ShapeCounts::unplaced_zeros`). |
- | `rt-shared-coherence-failures` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of those flushes and invalidates that did not return success (`Metrics::shared_coherence_failures`), an amount on the counts line (`fold_metrics`): the work goes on as after a success. |
-+| `rt-shared-flush-ns` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | Wall-clock nanoseconds inside rt's mapped-memory flush calls, including driver waits. |
- | `rt-shared-flushed-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the bytes those calls named, each range widened to whole multiples of the device's `nonCoherentAtomSize` (`Metrics::shared_flushed_bytes`). |
- | `rt-shared-flushes` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of rt's `vkFlushMappedMemoryRanges` calls over Shared memory (`Metrics::shared_flushes`), an amount on the counts line (`fold_metrics`): 0, as are the four codes after it, on a device whose Shared type is host-coherent (the module's docs, "Its Shared memory's flushes and invalidates"). |
-+| `rt-shared-invalidate-ns` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | Wall-clock nanoseconds inside rt's mapped-memory invalidate calls, including driver waits. |
- | `rt-shared-invalidated-bytes` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the bytes those calls named, widened as the flushes' are (`Metrics::shared_invalidated_bytes`). |
- | `rt-shared-invalidates` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory (`Metrics::shared_invalidates`), an amount on the counts line (`fold_metrics`). |
- | `rt-staging-piece-get-max-ns` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | The nanoseconds the staged copies took to get their pieces (`PIECES_TAKEN`), each a kept piece's take or a make (`Spares::pieces`, `SurfaceCaches::reserve_spares`), and the longest of them. |

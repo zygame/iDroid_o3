@@ -54,7 +54,9 @@ final class PanelLink {
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
-            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6,
+            /** The Apple Pencil's double-tap, at no contact. */
+            STYLUS_PENCIL_TAP = 7;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
             STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     static final int POINTER_ABSOLUTE = 1;
@@ -309,10 +311,24 @@ final class PanelLink {
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
+        send(keys(page, first, firstDown, second, secondDown));
+    }
+
+    private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
         pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
         pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
-        send(pair);
+        return pair;
+    }
+
+    /**
+     * Presses a consumer key where no panel is on the screen, on a connection of its own: one kept
+     * open would be sent every picture. The server reads what was sent before it sees the end.
+     */
+    static void tap(File path, int usage) throws IOException {
+        try (HostSocket s = HostSocket.connect(path)) {
+            s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
+        }
     }
 
     void tapReturn() {

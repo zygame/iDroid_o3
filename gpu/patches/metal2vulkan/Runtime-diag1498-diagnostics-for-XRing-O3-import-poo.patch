@@ -36,43 +36,32 @@ driver-identity lines of the earlier XRing patches.
 
 Signed-off-by: iDroid <idroid@localhost>
 ---
- crates/metal2vulkan-runtime/src/device.rs     |  70 ++++--
+ crates/metal2vulkan-runtime/src/device.rs     |  59 +++++
  crates/metal2vulkan-runtime/src/diag1498.rs   | 208 ++++++++++++++++++
  crates/metal2vulkan-runtime/src/floor.rs      |  32 +++
  crates/metal2vulkan-runtime/src/import.rs     |  82 +++++--
  crates/metal2vulkan-runtime/src/lib.rs        |   1 +
  crates/metal2vulkan-runtime/src/memory.rs     |  30 ++-
- crates/metal2vulkan-runtime/src/places.rs     | 102 ++++++++-
- .../src/tests/one_path.rs                     |   8 +-
- 8 files changed, 496 insertions(+), 37 deletions(-)
+ crates/metal2vulkan-runtime/src/places.rs     | 101 ++++++++-
+ .../src/tests/one_path.rs                     |  43 +++-
+ 8 files changed, 533 insertions(+), 23 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/diag1498.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 02d5dbb3dedbac0bb04ed93ce6aba49aac64a647..03a21c86ef1f4d25f11314e955d8b01085024a17 100644
+index cd19f0869a52d79c2e8d62db1175072b553212ce..062a6c7e68414c4c8afd20cf4a7c0a829e0e2445 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1309,20 +1309,48 @@ impl Device {
+@@ -1444,6 +1444,51 @@ impl Device {
          let rebinds_arrays = qualcomm;
          let adreno_drain_compute_bda = qualcomm;
          let driver_id = vulkan12.driver_id.as_raw();
--        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
--            eprintln!(
--                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
--                driver_id,
--                driver_version,
--                capabilities.feedback_loop,
--                capabilities.render_pass_inputs(),
--                capabilities.tile_image_color_read,
--                capabilities.raster_order,
--                adreno_two_subpasses,
--                capabilities.driver_bugs.len(),
--                capabilities.driver_bugs
--            );
--        }
 +        // diag1498: unconditional, so a device log always shows the floor decision. The
 +        // raster-order extension named here is the one device creation enabled (none where
 +        // `raster_order` is false) and the feature values are the enabled ones; the raw
 +        // reported values and the listed names print from `floor::decide_under`.
++        let adreno_two_subpasses = capabilities
++            .driver_bugs
++            .contains(&DriverBug::InputAttachmentReads);
 +        let raster_ext_enabled = capabilities
 +            .extensions
 +            .iter()
@@ -114,7 +103,7 @@ index 02d5dbb3dedbac0bb04ed93ce6aba49aac64a647..03a21c86ef1f4d25f11314e955d8b010
          // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
          // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
          // Point of Coherency covers all virtual aliases of the same physical page (including
-@@ -1341,6 +1369,20 @@ impl Device {
+@@ -1462,6 +1507,20 @@ impl Device {
              imports.non_coherent_host_import_alias =
                  unsafe { crate::import::probe_non_coherent_host_import_alias(&device, &imports) };
          }
@@ -350,10 +339,10 @@ index 0000000000000000000000000000000000000000..9ed5f9fa0a28bdc2ac93cab83928a2d3
 +    );
 +}
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 8334ba12669f89ead4c52e6acf9078dbf04b92ee..748b282d6bd1ab1a7a741523c2cc6e1ce55f838c 100644
+index c07d6e1940a9a33530c95649ea240712a7211db1..c2c8c5c5ec43c1ac0503d0359ea6aefbca9aebb5 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -2130,6 +2130,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2292,6 +2292,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -393,10 +382,10 @@ index 8334ba12669f89ead4c52e6acf9078dbf04b92ee..748b282d6bd1ab1a7a741523c2cc6e1c
          && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if border_swizzle {
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ceda5df5bd 100644
+index d29ad4d2e6022780da1944a8b5b054925bae3462..ee938e5887738fc5fa04c285bf2535e2a6dabf0f 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -725,15 +725,28 @@ pub(crate) fn host_type_for(
+@@ -796,15 +796,28 @@ pub(crate) fn host_type_for(
      if let Some(index) = host_type(offered, listed, coherent) {
          return Some((index, false));
      }
@@ -433,7 +422,7 @@ index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ce
  }
  
  /// Whether a `vkMapMemory` pointer `mapped` for a non-coherent `HOST_ALLOCATION_EXT` import is
-@@ -788,6 +801,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+@@ -859,6 +872,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
          return false;
      }
      let Some((host_ext, min_align)) = imports.host.as_ref() else {
@@ -441,7 +430,7 @@ index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ce
          return false;
      };
      // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
-@@ -840,20 +854,30 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+@@ -911,20 +925,30 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
      .result()
      .is_err()
      {
@@ -474,7 +463,7 @@ index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ce
          return false;
      };
      let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
-@@ -866,22 +890,48 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+@@ -937,22 +961,48 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
          .push_next(&mut import_info)
          .push_next(&mut flags);
      // SAFETY: `ptr` is live and meets `min_align`, `index` is valid for `handle` and `needs`.
@@ -530,22 +519,22 @@ index 0c5df98538e22bed443a176458b0192332ced0a4..4436e8cc6b5f6047ba7e9a89fe6421ce
  
  /// Non-Unix fallback: no `mmap`-based alias probe.
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 10b00ebb35bffdf15a7dd03686549a03904fed8b..146d24a2a4c04f8db253c0317b440087894a6100 100644
+index 091419ddb6ccf1ee465700f5f15fc4cbfc430c59..6c9fb6e3aa9f82d32d44710e592362f9b47fa01e 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
-@@ -27,6 +27,7 @@ mod d3d11;
+@@ -30,6 +30,7 @@ mod d3d11;
  mod depth_stencil;
  mod device;
  mod dgc;
 +mod diag1498;
  mod driver_bugs;
  mod driver_guard;
- mod encoder;
+ mod dynamic;
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d301778dd 100644
+index 35cb7c2d9a4e132b3094a669760ded28a58e0f78..da34d321320f5648cad99646f273b0c8b28bec3a 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -2644,6 +2644,9 @@ impl Pool {
+@@ -3255,6 +3255,9 @@ impl Pool {
      /// Nothing uses the memory or the buffer, and nothing will: no GPU work that used them is
      /// pending, and what was bound to the memory but the buffer is destroyed.
      pub(crate) unsafe fn give_back_loose(&self, loose: Loose) {
@@ -555,7 +544,7 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
          // Counted before the block-maker thread can take it, so the gauges never fall first.
          self.counters.rise(Gauge::ReleasesWaiting);
          self.counters.given_back(loose.bytes());
-@@ -3219,6 +3222,9 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3924,6 +3927,9 @@ pub(crate) fn run(core: Arc<Core>) {
                  break 'given true;
              }
              if let Some(loose) = state.loose.pop_front() {
@@ -565,7 +554,7 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
                  let free = Freeing::begin(pool, &mut state);
                  drop(state);
                  let bytes = loose.bytes();
-@@ -3472,6 +3478,11 @@ fn idle_step<'a>(
+@@ -4202,6 +4208,11 @@ fn idle_step<'a>(
      pass: Pass,
      held: &mut bool,
  ) -> (MutexGuard<'a, State>, Idle) {
@@ -575,9 +564,9 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
 +        Pass::Quiet => 2,
 +    });
      let pool = &core.pool;
-     let mut wake = Wake::default();
-     match (core.indirect.as_ref()).and_then(|indirect| indirect.due(pass)) {
-@@ -3556,7 +3567,9 @@ fn idle_step<'a>(
+     if pass == Pass::Quiet {
+         drop(state);
+@@ -4294,7 +4305,9 @@ fn idle_step<'a>(
          // before the region's look at the completed work, as `ripe` stores it.
          drop(state);
          if matches!(pass, Pass::Quiet | Pass::Short) {
@@ -588,7 +577,7 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
              if freed_images > 0 {
                  pool.frees_done
                      .fetch_add(freed_images as u64, Ordering::Relaxed);
-@@ -3648,7 +3661,9 @@ impl Drop for Freeing<'_> {
+@@ -4387,7 +4400,9 @@ impl Drop for Freeing<'_> {
  /// runs with the pool's lock dropped ([`idle_step`]).
  fn free_idle_inline(core: &Core) {
      let _paced = Paced::here(core);
@@ -599,7 +588,7 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
      if freed > 0 {
          core.pool.frees_done.fetch_add(freed as u64, Ordering::Relaxed);
      }
-@@ -4123,6 +4138,14 @@ pub(crate) unsafe fn import(
+@@ -4917,6 +4932,14 @@ pub(crate) unsafe fn import(
                  core.imports.non_coherent_host_import_alias,
              )
          }) {
@@ -614,8 +603,8 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
              // SAFETY: `memory` was just mapped above and nothing uses it yet.
              unsafe { device.unmap_memory(memory) };
              return Err(undo(Error::Limit(Limit::ImportType {
-@@ -4831,6 +4854,9 @@ pub(crate) fn free_all(core: &mut Core) {
-         core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
+@@ -5724,6 +5747,9 @@ pub(crate) fn free_all(core: &mut Core) {
+         core.counters.fall_by(Gauge::UnfreedBytes, len);
      }
      for loose in loose {
 +        if let Loose::ImageBlock { bytes, .. } = loose {
@@ -625,10 +614,10 @@ index 9f0b397e99eba910099f1ff1a7eea5ac4ba1b41f..a3005d61e1e4faedc8f7beeccbf5f32d
          // SAFETY: as given back.
          unsafe { free_loose(core, loose) };
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756ce1506100 100644
+index 57f90710baf2cbb24f6c57497a2e9fbb1a57290d..94c07ad40c8c5c07b90ba2481fd298d4f3908299 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
-@@ -226,6 +226,55 @@ impl Place {
+@@ -251,6 +251,55 @@ impl Place {
      }
  }
  
@@ -684,17 +673,16 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
  impl Places {
      pub(crate) fn new() -> Places {
          Places {
-@@ -297,6 +346,9 @@ impl Places {
-                 live: 0,
-                 placed: 0,
-             });
-+            drop(blocks);
-+            crate::diag1498::maybe_pool_snapshot(self, "new-block");
-+            blocks = lock(&self.blocks);
-         }
-     }
- 
-@@ -394,6 +446,8 @@ impl Places {
+@@ -307,6 +356,8 @@ impl Places {
+                 if let Some(first) = block.take(core, len, align) {
+                     (core.counters).rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+                     blocks.push(block);
++                    drop(blocks);
++                    crate::diag1498::maybe_pool_snapshot(self, "new-block");
+                     return Ok(first);
+                 }
+             }
+@@ -409,6 +460,8 @@ impl Places {
          };
          block.count(core, len, true);
          state.blocks.push(block);
@@ -703,7 +691,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
          let place = Place {
              kind: PlaceKind::Image(id),
              offset,
-@@ -412,6 +466,7 @@ impl Places {
+@@ -427,6 +480,7 @@ impl Places {
                  let mut blocks = lock(&self.blocks);
                  let Some(index) = (blocks.iter()).position(|block| block.memory.id == block_id)
                  else {
@@ -711,7 +699,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
                      core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
                      count_unit(core, place.len, false);
                      return;
-@@ -429,6 +484,7 @@ impl Places {
+@@ -444,6 +498,7 @@ impl Places {
              PlaceKind::Image(id) => {
                  let mut state = lock(&self.image_blocks);
                  let Some(index) = (state.blocks.iter()).position(|block| block.id == id) else {
@@ -719,7 +707,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
                      core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
                      return;
                  };
-@@ -458,6 +514,7 @@ impl Places {
+@@ -473,6 +528,7 @@ impl Places {
                              bytes: emptied.len,
                          });
                      }
@@ -727,7 +715,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
                  }
              }
          }
-@@ -465,7 +522,11 @@ impl Places {
+@@ -480,7 +536,11 @@ impl Places {
  
      /// Frees every idle image-only reserve block under memory pressure, without holding
      /// `core.pool`'s lock, returning how many blocks were freed.
@@ -740,7 +728,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
          let idle: Vec<ImagePlaceBlock> = {
              let mut state = lock(&self.image_blocks);
              let mut kept = Vec::with_capacity(state.blocks.len());
-@@ -481,6 +542,7 @@ impl Places {
+@@ -496,6 +556,7 @@ impl Places {
              freed
          };
          let count = idle.len();
@@ -748,7 +736,7 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
          for block in idle {
              // SAFETY: no image is bound to `block.memory`, and prior users retired before their
              // places were released.
-@@ -489,9 +551,47 @@ impl Places {
+@@ -504,9 +565,47 @@ impl Places {
              core.counters
                  .fall_by(Gauge::TextureBlockHeldBytes, block.len);
          }
@@ -797,10 +785,10 @@ index cfe95520463a35b58e72739ee530e59a8e46ac9b..0228709b90b20f5196cef332a3b1756c
      pub(crate) fn destroy_image_blocks(&self, core: &Core) {
          let blocks: Vec<ImagePlaceBlock> = lock(&self.image_blocks).blocks.drain(..).collect();
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..f49165510473e0b94cfdc91966853074d9bc06c4 100644
+index 19f3de36c7e98a5a9926e50357e86a3e6e440621..af47c05eea8aac37d3dd923bd8659ae5d14a02c9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-@@ -101,19 +101,19 @@ const ALLOWED: &[(&str, &str)] = &[
+@@ -101,22 +101,57 @@ const ALLOWED: &[(&str, &str)] = &[
      ),
      (
          "metal2vulkan-runtime/src/device.rs",
@@ -824,3 +812,41 @@ index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..f49165510473e0b94cfdc91966853074
      ),
      ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
      ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
++    // The driver-bug rows' identity, read once where the rows are matched (device.rs), and the
++    // ARM proprietary raster-order and host-import gates that name their driver.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let driver = vulkan12.driver_id;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "&& (arm_proprietary || driver == vk::DriverId::MESA_PANVK);",
++    ),
++    // Diagnostics only: M2V_DUMP_SPIRV keeps and dumps shader modules, choosing no path.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})\",",
++    ),
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "let kept = std::env::var_os(\"M2V_DUMP_SPIRV\").is_some();",
++    ),
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "if let Some(dir) = std::env::var_os(\"M2V_DUMP_SPIRV\") {",
++    ),
+     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
+     // made it, as a Vulkan pipeline cache's header keeps its data to them.
+     (

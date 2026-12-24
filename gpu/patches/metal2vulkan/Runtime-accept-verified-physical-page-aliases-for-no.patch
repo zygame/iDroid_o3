@@ -18,10 +18,10 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  6 files changed, 244 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..9af09bbd8cf97a739418d4f6167092af992b1eeb 100644
+index 2e6fce41bf63ee08e81cc2cfec9575f993703085..03316ab1e10d8287f7f7537c99452ca2a0dda251 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -907,7 +907,8 @@ consumer's.
+@@ -1087,7 +1087,8 @@ consumer's.
    host-visible and host-coherent and that the buffer's requirements list. If none qualifies,
    the proprietary ARM driver on aarch64 Android with Shared coherence tracking can use a
    host-visible type, preferring host-cached memory. The runtime accepts that fallback only
@@ -32,10 +32,10 @@ index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..9af09bbd8cf97a739418d4f6167092af
    Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
    instead. On NVIDIA's Linux driver (620.70.06, an RTX 3090), a pointer into a mapping of a
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 0eaefaefabe863cff261e6bbbd44523787e7608b..02d5dbb3dedbac0bb04ed93ce6aba49aac64a647 100644
+index 5353bf4e5d8f89a3831e6f320a537d7b93088b69..cd19f0869a52d79c2e8d62db1175072b553212ce 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1335,6 +1335,12 @@ impl Device {
+@@ -1456,6 +1456,12 @@ impl Device {
              cfg!(all(target_os = "android", target_arch = "aarch64"))
                  && coherence.is_some()
                  && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
@@ -49,10 +49,10 @@ index 0eaefaefabe863cff261e6bbbd44523787e7608b..02d5dbb3dedbac0bb04ed93ce6aba49a
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 089abbd6960ef1cd56573f7efdf600f20fad9746..0c5df98538e22bed443a176458b0192332ced0a4 100644
+index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..d29ad4d2e6022780da1944a8b5b054925bae3462 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -99,6 +99,9 @@ pub(crate) struct Imports {
+@@ -101,6 +101,9 @@ pub(crate) struct Imports {
      /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
      /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
      pub(crate) non_coherent_host_import: bool,
@@ -62,7 +62,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..0c5df98538e22bed443a176458b01923
      /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
      #[cfg(unix)]
      pub(crate) dma_buf_types: DmaBufTypes,
-@@ -223,6 +226,7 @@ impl Imports {
+@@ -225,6 +228,7 @@ impl Imports {
              host_visible,
              host_cached,
              non_coherent_host_import,
@@ -70,7 +70,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..0c5df98538e22bed443a176458b01923
              #[cfg(unix)]
              dma_buf_types,
          }
-@@ -732,6 +736,163 @@ pub(crate) fn host_type_for(
+@@ -803,6 +807,163 @@ pub(crate) fn host_type_for(
      (visible != 0).then(|| (visible.trailing_zeros(), true))
  }
  
@@ -233,12 +233,12 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..0c5df98538e22bed443a176458b01923
 +
  impl Device {
      /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
-     /// block over the first `len` bytes of the dma-buf `fd`, for the consumer to place buffers in
+     /// block over the dma-buf of `chunk`, its fd with the bytes imported of it, for the consumer to
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index dfb6b32c3465b1673c9ada2221b06a75fbb8f553..4f4eff0719098c270d1cf48e24fe9431743e06a4 100644
+index 9c475134651a8fd84e6592cdfaa87b871fb30c77..34428faeb701e3f7c40ee79c1ed7eab58d8b599a 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -4104,11 +4104,16 @@ pub(crate) unsafe fn import(
+@@ -4898,11 +4898,16 @@ pub(crate) unsafe fn import(
                  }));
              }
          };
@@ -317,7 +317,7 @@ index 727d3c5550db76d6a04cd77f4ea29820c63a997d..02cca8ef0c92871aff384f18d631a576
 +}
 +
 diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
-index 5f65fb6ca58acce11c4b9c9f88c4d379b108f8e6..d347f7a6c36e820d0066f497aabf501c0e6c96d5 100644
+index 78bd2b56ab7035a8e9327aaafdabafc5398dd705..c9f093935cd567aac5b35beba4ea0ac7b3422c00 100644
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -347,6 +347,23 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {

@@ -29,3 +29,9 @@ else
     echo "build-camera.sh: this SDK has no arm64e_x1: provider is arm64e only"
 fi
 codesign -fs - "$out"
+
+zoom=build/camera/idroid-camera-zoom.dylib
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
+    -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation \
+    -install_name /usr/libexec/idroid-camera-zoom.dylib guest/camera/CameraZoom.m -o "$zoom"
+codesign -fs - "$zoom"

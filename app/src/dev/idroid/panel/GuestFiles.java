@@ -46,17 +46,18 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+            boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             daemons(c, root, "assets/daemons-mac/");
-            daemonJobs(c, root, false, null);
+            daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
             return;
         }
-        if (device.importOnly()) {
+        if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
             timeZone(root, device);
@@ -64,14 +65,14 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false, null);
+            daemonJobs(c, root, false, null, null);
             registry(c, root);
             return;
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         daemons(c, root, "assets/daemons/");
-        // The HEVC (screen mirroring) and opt-in CarPlay ftvc encoders in H264H7.videoencoder.
+        // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE
                 ? copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) : 0;
@@ -79,12 +80,14 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
+        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
-                device == Device.PHONE ? (islandFill ? "yes" : "no") : null);
+                device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
+                device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
         if (!jobsReady && CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
@@ -565,7 +568,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill) {
+    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill, String lockScreen) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
@@ -581,6 +584,10 @@ final class GuestFiles {
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);
+            }
+            if (lockScreen != null) {
+                command.add("-lockscreen");
+                command.add(lockScreen);
             }
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
@@ -639,6 +646,18 @@ final class GuestFiles {
      */
     static int copy(Context c, String prefix, File to) {
         return copy(c, prefix, to, false);
+    }
+
+    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
+    private static void cellular(Context c, File root) {
+        boolean on = CellularLink.optedIn(c);
+        File daemon = new File(root, "usr/libexec/idroid-cellular");
+        // SpringBoard keeps what the daemon published, and would show it again before there is
+        // anything newer, or for good once the daemon is gone.
+        if (on || daemon.exists())
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
+        else daemon.delete();
     }
 
     /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */

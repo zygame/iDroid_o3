@@ -224,7 +224,9 @@ fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
+              build/camera/idroid-camera-zoom.dylib \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
+              build/guest-installer/idroid-status-bar.dylib \
               build/guest-dns/idroid-dns build/guest-location/idroid-location; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
@@ -233,6 +235,13 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/guest-cellular/idroid-cellular ]; then
+  mkdir -p "$O/assets/cellular"
+  cp build/guest-cellular/idroid-cellular "$O/assets/cellular/"
+  (cd "$O" && zip -q -r base.apk assets/cellular)
+else
+  echo "build-apk.sh: no build/guest-cellular/idroid-cellular"
+fi
 mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"

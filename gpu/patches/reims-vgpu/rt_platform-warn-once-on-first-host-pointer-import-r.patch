@@ -12,10 +12,10 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  1 file changed, 22 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 7c7573c3473e5d9af0347e650b73950ab528257e..51a8da8d18e6662ef97fd0d2b05e74a8df85a618 100644
+index ce6efdb82bda03e10128da18fc9e7184b0738a86..149364f5c0956a5f50f1bc62e48f04a6c69b482c 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -2026,6 +2026,23 @@ fn holding(release: NoCopyDeallocator, held: Held) -> NoCopyDeallocator {
+@@ -2133,6 +2133,23 @@ fn holding(release: NoCopyDeallocator, held: Held) -> NoCopyDeallocator {
      })
  }
  
@@ -39,7 +39,7 @@ index 7c7573c3473e5d9af0347e650b73950ab528257e..51a8da8d18e6662ef97fd0d2b05e74a8
  /// [`import_pages`]'s import of pages that lie in no dma-buf's mapping, the `len` bytes of whole
  /// pages at their address, by their pointer, `held` until rt frees it; where rt refuses that, as a
  /// dma-buf of the files behind them, and else as a copy ([`by_dma_buf`]).
-@@ -2057,7 +2074,10 @@ fn by_pointer(
+@@ -2164,7 +2181,10 @@ fn by_pointer(
              super::diag::import_path(codes.made, ImportPath::Pointer, len);
              Some((block, 0))
          }
@@ -51,7 +51,7 @@ index 7c7573c3473e5d9af0347e650b73950ab528257e..51a8da8d18e6662ef97fd0d2b05e74a8
      }
  }
  
-@@ -2136,6 +2156,7 @@ fn unpinnable(
+@@ -2243,6 +2263,7 @@ fn unpinnable(
              Some((block, 0))
          }
          Err(error) => {

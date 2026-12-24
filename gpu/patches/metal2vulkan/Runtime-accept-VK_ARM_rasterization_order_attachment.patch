@@ -14,7 +14,7 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  2 files changed, 88 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078dbf04b92ee 100644
+index ff82738533038a3b3bcb2c6dd9d768790635ba57..c07d6e1940a9a33530c95649ea240712a7211db1 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -266,6 +266,23 @@ const _: () = {
@@ -41,7 +41,7 @@ index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078db
  /// The device extension of a sampler's border colour through a view's component mapping
  /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
  /// which no feature is enabled: device creation enables both, with the border swizzle's two
-@@ -375,7 +392,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+@@ -415,7 +432,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
          Some(VkExtension::KhrMaintenance8)
      } else if name == ash::ext::line_rasterization::NAME {
          Some(VkExtension::ExtLineRasterization)
@@ -52,7 +52,7 @@ index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078db
          Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
      } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
          Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
-@@ -1800,7 +1819,7 @@ unsafe fn query(
+@@ -1958,7 +1977,7 @@ unsafe fn query(
          let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
          let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
              || listed(ash::ext::vertex_attribute_divisor::NAME);
@@ -61,7 +61,7 @@ index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078db
          let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
          let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
          let fault_listed = listed(ash::ext::device_fault::NAME);
-@@ -2102,8 +2121,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2264,8 +2283,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
      // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
      // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
      // cannot take input usage.
@@ -72,7 +72,7 @@ index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078db
          && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if raster_order {
          for feature in RASTER_ORDER {
-@@ -2196,7 +2216,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2360,7 +2380,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
                      .filter(|&&extension| listed(extension)),
              )
              .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
@@ -82,10 +82,10 @@ index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..8334ba12669f89ead4c52e6acf9078db
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 47c20c3041701ebdeaa297377306759fddd5455a..1b12323ab8dca8956519d9fa833390940ef6a782 100644
+index 5066d6497c784dfef9f28c8140fc368e518c2baf..301bd6719c99f725c4085e6abcf86b3b1134cbef 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -3503,3 +3503,67 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3600,3 +3600,67 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          .extensions
          .contains(&ash::ext::shader_tile_image::NAME));
  }

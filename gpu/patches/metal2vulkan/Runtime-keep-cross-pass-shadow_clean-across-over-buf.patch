@@ -10,15 +10,15 @@ Upstream-Status: Pending
 Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/command.rs    |  6 +++---
- .../src/render_encoder.rs                     | 18 ++++++++++-------
+ .../src/render_encoder.rs                     | 16 +++++++++------
  .../metal2vulkan-runtime/src/tests/shadow.rs  | 20 +++++++++++++++++++
- 3 files changed, 34 insertions(+), 10 deletions(-)
+ 3 files changed, 33 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 445e94df0bed2c4c4feb32955c0e000b2e590f45..91bab584113c2d99d1077b72de6ee86d2f69e308 100644
+index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..73a9826cc1b5122c670002ac5d6998db356ae2c7 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -3045,9 +3045,9 @@ impl Building {
+@@ -3730,9 +3730,9 @@ impl Building {
          if copies.is_empty() {
              return Ok(());
          }
@@ -32,10 +32,10 @@ index 445e94df0bed2c4c4feb32955c0e000b2e590f45..91bab584113c2d99d1077b72de6ee86d
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index fe2d9bd6d67d3d38378dc5aa0921f47ae5e78310..48e90c575e8d706a089817f2bf7e28191683d27b 100644
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..cfd6ef3226deab6c386cc3a4724c7afd2b6473d0 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3140,7 +3140,7 @@ impl RenderCommandEncoder {
+@@ -3984,7 +3984,7 @@ impl RenderCommandEncoder {
          if copies.is_empty() && backs.is_empty() {
              return Ok(());
          }
@@ -43,8 +43,8 @@ index fe2d9bd6d67d3d38378dc5aa0921f47ae5e78310..48e90c575e8d706a089817f2bf7e2819
 +        self.shadows_written(false);
          let took = !copies.back.is_empty() || !backs.is_empty();
          let loaded = self.copies_load(&copies, &backs);
-         self.interrupt(loaded, |building, _| {
-@@ -3555,13 +3555,17 @@ impl RenderCommandEncoder {
+         self.interrupt(loaded, |building, _, pass| {
+@@ -4452,13 +4452,17 @@ impl RenderCommandEncoder {
      /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
      /// Managed buffer (`crate::over`) or a move of a heap texture an alias left stale
      /// (`crate::alias`), which may reach an image a draw reads through its shadow: every shadow
@@ -66,29 +66,20 @@ index fe2d9bd6d67d3d38378dc5aa0921f47ae5e78310..48e90c575e8d706a089817f2bf7e2819
          }
      }
  
-@@ -6539,7 +6543,7 @@ impl RenderCommandEncoder {
-             }
-         }
-         if !copies.is_empty() || !backs.is_empty() {
--            self.shadows_written();
-+            self.shadows_written(false);
-             let took = !copies.back.is_empty() || !backs.is_empty();
-             let loaded = self.copies_load(&copies, &backs);
-             self.interrupt(loaded, |building, _| {
-@@ -6593,7 +6597,7 @@ impl RenderCommandEncoder {
-         if moves.is_empty() {
+@@ -8202,7 +8206,7 @@ impl RenderCommandEncoder {
+         if moves.is_empty() && !over {
              return Ok(());
          }
 -        self.shadows_written();
 +        self.shadows_written(true);
-         self.interrupt(false, |building, core| {
+         self.interrupt(false, |building, core, _| {
              let command = building.current_command()?;
              // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
 diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
-index 47fbbde2eb74fbbfefbbbc0624c81d3ec4318b09..e29a225eab91ce1fdd31d191c269157201b4ef44 100644
+index b096a0c4ce02d33019501da9cc7943edbb297290..8b681930ebc7722440da2ff201451ea4af378ea9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
-@@ -709,3 +709,23 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+@@ -707,3 +707,23 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
          144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
      );
  }

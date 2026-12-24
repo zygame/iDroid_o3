@@ -22,10 +22,10 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  4 files changed, 155 insertions(+), 8 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580bb802aaf5 100644
+index e173438a12aaa105fb027098bdc2b75de933e14f..69f1cb2eba853e6c6135f45b1ad80484cb75ab64 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -794,6 +794,9 @@ struct Walked<P: Platform> {
+@@ -878,6 +878,9 @@ struct Walked<P: Platform> {
      written: Vec<u64>,
      /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
      shapes: Vec<(u64, ShapeRef)>,
@@ -35,15 +35,15 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
      /// The shapes, by block and id, whose views the walk named ([`GraphicsDecoder::note_named`]).
      named: Vec<(u64, u64)>,
      /// The blocks whose caches' buffers the walk named an object over
-@@ -2715,6 +2718,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2859,6 +2862,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              Some(mut uses) => {
                  uses.saw_written(self.laid_written.borrow_mut().drain(..));
                  uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
 +                uses.saw_shapes_whole_out(self.shapes_whole_out.borrow_mut().drain(..));
                  uses.saw_named(self.shapes_named.borrow_mut().drain(..));
                  uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
-                 self.surface_caches.finish(
-@@ -3565,6 +3569,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 self.surface_caches
+@@ -3714,6 +3718,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          self.laid_uses.borrow_mut().clear();
          self.laid_written.borrow_mut().clear();
          self.shapes_written.borrow_mut().clear();
@@ -51,7 +51,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
          self.shapes_named.borrow_mut().clear();
          self.over_caches.borrow_mut().clear();
          self.failed.set(Failure::None);
-@@ -3783,6 +3788,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3932,6 +3937,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written: std::mem::take(&mut *self.laid_written.borrow_mut()),
                  shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
@@ -59,7 +59,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
                  named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
                  over: std::mem::take(&mut *self.over_caches.borrow_mut()),
                  failure: self.failed.take(),
-@@ -3838,6 +3844,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3987,6 +3993,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written: std::mem::take(&mut *self.laid_written.borrow_mut()),
                  shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
@@ -67,7 +67,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
                  named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
                  over: std::mem::take(&mut *self.over_caches.borrow_mut()),
                  failure: self.failed.take(),
-@@ -3926,6 +3933,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4075,6 +4082,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                  outcome,
                  written,
                  shapes,
@@ -75,7 +75,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
                  named,
                  over,
                  failure,
-@@ -3947,6 +3955,19 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4096,6 +4104,19 @@ impl<P: Platform> GraphicsDecoder<P> {
                  names.note_firsts(compute, render);
              }
              self.laid_written.borrow_mut().extend(written);
@@ -95,7 +95,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
              self.shapes_written.borrow_mut().extend(shapes);
              let mut seen = self.shapes_named.borrow_mut();
              for shape in named {
-@@ -4284,7 +4305,16 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4429,7 +4450,16 @@ impl<P: Platform> GraphicsDecoder<P> {
          if written.is_empty() && over.is_empty() {
              return Ok(());
          }
@@ -114,10 +114,10 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..13bb8d68b529f694db4597f6504d580b
      }
  
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 7440d5c484031baa0250aa1a969c1d5a899628a6..15a2132417df49d181a7f0ad1a6e1177fe870175 100644
+index 8aad94ac3794b47085768d4b15ca057cb24a1da6..dda6e2a582ddae19ebb9f04f66d868fd2d64b99f 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -1707,6 +1707,9 @@ pub struct GraphicsDecoder<P: Platform> {
+@@ -1858,6 +1858,9 @@ pub struct GraphicsDecoder<P: Platform> {
      /// its block and once, each held until the buffer's finish marks it dirty
      /// ([`Self::note_shape`]).
      shapes_written: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
@@ -127,7 +127,7 @@ index 7440d5c484031baa0250aa1a969c1d5a899628a6..15a2132417df49d181a7f0ad1a6e1177
      /// The shapes, each by its block and id, whose views the command buffer being walked named so
      /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
      /// the walk did not see is not taken as one of these, whose access the walk judged
-@@ -2044,6 +2047,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2200,6 +2203,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              laid_uses: RefCell::new(Vec::new()),
              laid_written: RefCell::new(Vec::new()),
              shapes_written: RefCell::new(Vec::new()),
@@ -135,7 +135,7 @@ index 7440d5c484031baa0250aa1a969c1d5a899628a6..15a2132417df49d181a7f0ad1a6e1177
              shapes_named: RefCell::new(Vec::new()),
              over_caches: RefCell::new(Vec::new()),
              failed: Cell::new(Failure::None),
-@@ -9072,6 +9076,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -9417,6 +9421,9 @@ impl<P: Platform> GraphicsDecoder<P> {
              reims_vgpu_vulkan::rt_platform::diag::shape_written(token);
          }
          let id = used.reference.id();
@@ -146,10 +146,10 @@ index 7440d5c484031baa0250aa1a969c1d5a899628a6..15a2132417df49d181a7f0ad1a6e1177
          if !noted
              .iter()
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36 100644
+index a70b5a1ddefad5a08777044e241e4f545e393a81..a0419bb3494702cffa633d9387daf591c3213522 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -5977,14 +5977,32 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6258,7 +6258,12 @@ impl<P: Platform> SurfaceCaches<P> {
      /// counted after a deferred copy of the cache was asked, once that copy is made ([`Since`]),
      /// as the buffer's write follows it. A shape of a block it named no use of is dirty from now.
      /// The cache is written as a shape is, whatever its use named, so a download copies it out.
@@ -161,9 +161,10 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
 +        whole_out: &[(u64, u64)],
 +    ) {
          for (block, shape) in written {
-             let number = counts.iter().find(|c| c.block == *block).map(|c| c.number);
-             if let Some(since) = number.and_then(|number| self.since_mut(*block, number)) {
-                 since.dirty.push(shape.id());
+             if !counts.iter().any(|c| c.block == *block && c.writes)
+                 && let Some(cache) = self.by_block.get_mut(block)
+@@ -6270,7 +6275,20 @@ impl<P: Platform> SurfaceCaches<P> {
+                 since.dirty.push(shape.clone_ref());
                  since.written = true;
              } else if let Some(cache) = self.by_block.get_mut(block) {
 -                cache.written |= cache.shape_written(shape.id(), &mut self.counts.shapes);
@@ -184,7 +185,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
              }
          }
      }
-@@ -6097,6 +6115,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6383,6 +6401,7 @@ impl<P: Platform> SurfaceCaches<P> {
          block: u64,
          (written, over): (&[u64], &[std::ops::Range<u64>]),
          failed: &mut Failure,
@@ -192,7 +193,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
      ) -> RaiseResult<Vec<P::Texture>> {
          let since = self.dirty_since(block);
          let Some(cache) = self.by_block.get_mut(&block) else {
-@@ -6162,6 +6181,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6448,6 +6467,7 @@ impl<P: Platform> SurfaceCaches<P> {
                  )?;
                  if to_buffer && copied.recorded() {
                      self.counts.shapes.unshaped_out += 1;
@@ -200,7 +201,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
                  }
                  if !copied.recorded() {
                      *failed = (*failed).max(Failure::Internal);
-@@ -10395,6 +10415,9 @@ pub(crate) struct Uses<P: Platform> {
+@@ -10939,6 +10959,9 @@ pub(crate) struct Uses<P: Platform> {
      /// The shapes its walk saw written, each by its block, held until its finish marks them
      /// dirty ([`SurfaceCaches::shapes_written`]): a shape held so stays past the bound.
      shapes: Vec<(u64, shapes::ShapeRef)>,
@@ -210,7 +211,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
      /// The shapes, by block and id, whose views its walk named ([`Self::saw_named`]).
      named: Vec<(u64, u64)>,
      /// The blocks whose caches' buffers its walk named an object over ([`Self::saw_over_cache`]).
-@@ -10444,6 +10467,12 @@ impl<P: Platform> Uses<P> {
+@@ -10988,6 +11011,12 @@ impl<P: Platform> Uses<P> {
          }
      }
  
@@ -223,7 +224,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
      /// The command buffer's walk named objects over the caches' buffers of `blocks` themselves,
      /// not through a shape's image: where it may write such a block, its work may have written
      /// any byte of the cache's buffer ([`SurfaceCaches::over_written`]).
-@@ -11788,7 +11817,7 @@ impl<P: Platform> Caches<P> {
+@@ -12423,7 +12452,7 @@ impl<P: Platform> Caches<P> {
          cb: &P::CommandBuffer,
          written: &[(u64, shapes::ShapeRef)],
          over: &[(u64, std::ops::Range<u64>)],
@@ -232,7 +233,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
          let mut blocks: Vec<u64> = (written.iter().map(|(block, _)| *block))
              .chain(over.iter().map(|(block, _)| *block))
              .collect();
-@@ -11809,6 +11838,7 @@ impl<P: Platform> Caches<P> {
+@@ -12444,6 +12473,7 @@ impl<P: Platform> Caches<P> {
              })
              .collect();
          let mut gone = Vec::new();
@@ -240,7 +241,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
          let mut failure = Failure::None;
          {
              let mut state = self.lock();
-@@ -11827,7 +11857,13 @@ impl<P: Platform> Caches<P> {
+@@ -12462,7 +12492,13 @@ impl<P: Platform> Caches<P> {
                  state = self.lock();
              }
              for (block, ids, spans) in &by_block {
@@ -255,7 +256,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
              }
          }
          if !gone.is_empty()
-@@ -11839,7 +11875,7 @@ impl<P: Platform> Caches<P> {
+@@ -12474,7 +12510,7 @@ impl<P: Platform> Caches<P> {
                   release was refused: {refusal}"
              );
          }
@@ -264,7 +265,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
      }
  
      /// The device's reset is under way, on the thread that resets it, before it waits for the
-@@ -12278,6 +12314,7 @@ impl<P: Platform> Caches<P> {
+@@ -12924,6 +12960,7 @@ impl<P: Platform> Caches<P> {
              follows: Vec::new(),
              seen: Vec::new(),
              shapes: Vec::new(),
@@ -272,7 +273,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
              named: Vec::new(),
              over: Vec::new(),
              video,
-@@ -12432,7 +12469,7 @@ impl<P: Platform> Caches<P> {
+@@ -13078,7 +13115,7 @@ impl<P: Platform> Caches<P> {
                  .map(|c| c.block)
                  .collect();
              state.unseen_writes(&uses.blocks, &unseen, uses.video, &uses.named);
@@ -281,7 +282,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
              state.over_written(&uses.blocks, &uses.over);
              // An early copy goes through the cache's buffer: one whose CPU reads its writes back,
              // its pages in a buffer or by their runs, as copied pages take none
-@@ -24679,7 +24716,7 @@ pub(super) mod tests {
+@@ -25816,7 +25853,7 @@ pub(super) mod tests {
          let r = staged_for_shape(true);
          let (shape, _) = whole_shape(&r).unwrap();
          complete_staged(&r);
@@ -291,10 +292,10 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..39662d48a4c1ae0cf7e27c5e45ce2f28
          let queue = r.device.new_command_queue().unwrap();
          let cb = queue.command_buffer(ON).unwrap().unwrap();
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index a3094577a0e02b937ee154c9b7681eaf1fcf6b10..5ed048bfcf44aa2d8451025a24239f7f1a49cfc7 100644
+index 7a9565aff331767c9e440cd4f955e1024b6a7468..4683c31a4743f614e3684bf108da195e24f72792 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -3482,6 +3482,79 @@ mod tests {
+@@ -3787,6 +3787,79 @@ mod tests {
          assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
      }
  

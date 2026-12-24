@@ -47,15 +47,16 @@ Signed-off-by: iDroid <idroid@localhost>
 ---
  crates/metal2vulkan-runtime/src/device.rs   |  18 +++
  crates/metal2vulkan-runtime/src/diag1498.rs | 144 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/import.rs   |   2 +-
  crates/metal2vulkan-runtime/src/memory.rs   |  94 ++++++++++++-
  crates/metal2vulkan-runtime/src/places.rs   |  90 +++++++++++-
- 4 files changed, 333 insertions(+), 13 deletions(-)
+ 5 files changed, 334 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 03a21c86ef1f4d25f11314e955d8b01085024a17..fdc6ea31243fd1fbcf90dc0bfda10df249cf7692 100644
+index 062a6c7e68414c4c8afd20cf4a7c0a829e0e2445..dc08c429c8920ea31c24e5e8dffdd7110428925a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1383,6 +1383,24 @@ impl Device {
+@@ -1521,6 +1521,24 @@ impl Device {
              imports.host_visible,
              imports.host_cached,
          );
@@ -267,11 +268,24 @@ index 9ed5f9fa0a28bdc2ac93cab83928a2d3b44548f9..76a15848775e2fc8869c83f0758f44ed
 +        }
 +    }
 +}
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ee938e5887738fc5fa04c285bf2535e2a6dabf0f..d2394a01df65202dda9730856278289d8808202a 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -928,7 +928,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+         eprintln!("diag1498 import-probe result=false reason=host-pointer-properties-error");
+         return false;
+     }
+-    let needs = requirements(device, probe_len, handle, false);
++    let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
+     if needs.size > probe_len {
+         eprintln!(
+             "diag1498 import-probe result=false reason=requirements-size needs_size={} probe_len={probe_len}",
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index a3005d61e1e4faedc8f7beeccbf5f32d301778dd..c5c580e83faa46416c771115dce776c6f90b0853 100644
+index da34d321320f5648cad99646f273b0c8b28bec3a..ffd4cec2144b918d4fd8041d6e6d145525370592 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1280,6 +1280,54 @@ pub(crate) enum Loose {
+@@ -1460,6 +1460,54 @@ pub(crate) enum Loose {
      },
  }
  
@@ -326,7 +340,7 @@ index a3005d61e1e4faedc8f7beeccbf5f32d301778dd..c5c580e83faa46416c771115dce776c6
  impl Loose {
      /// Its memory's bytes, which count in
      /// [`Gauges::unfreed_bytes`](crate::Gauges::unfreed_bytes) from its give-back to its free.
-@@ -3221,7 +3269,15 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3926,7 +3974,15 @@ pub(crate) fn run(core: Arc<Core>) {
                  state = pool.lock();
                  break 'given true;
              }
@@ -343,7 +357,7 @@ index a3005d61e1e4faedc8f7beeccbf5f32d301778dd..c5c580e83faa46416c771115dce776c6
                  if let Loose::ImageBlock { bytes, .. } = loose {
                      crate::diag1498::loose_taken(bytes);
                  }
-@@ -3238,6 +3294,13 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3943,6 +3999,13 @@ pub(crate) fn run(core: Arc<Core>) {
              }
              false
          };
@@ -354,10 +368,10 @@ index a3005d61e1e4faedc8f7beeccbf5f32d301778dd..c5c580e83faa46416c771115dce776c6
 +        if gave && loose_image_bytes(&state.loose) >= LOOSE_IMAGE_PRESSURE_BYTES {
 +            continue;
 +        }
-         // Quiet, the device keeps nothing ahead of need until its next event. A class whose last
-         // make the consumer's host-memory limit refused waits for the charge to fall below what
-         // that make met.
-@@ -4907,3 +4970,32 @@ pub(crate) fn free_all(core: &mut Core) {
+         // Quiet, the device keeps nothing ahead of need until its next event; and while its
+         // consumer replays it makes nothing, which could land at the addresses a replay asks for. A
+         // class whose last make the consumer's host-memory limit refused waits for the charge to
+@@ -5800,3 +5863,32 @@ pub(crate) fn free_all(core: &mut Core) {
  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
  #[path = "tests/retirement.rs"]
  mod retirement_tests;
@@ -391,10 +405,10 @@ index a3005d61e1e4faedc8f7beeccbf5f32d301778dd..c5c580e83faa46416c771115dce776c6
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index 0228709b90b20f5196cef332a3b1756ce1506100..0109136ef1ec27a264ec6a8da56d54daf8a058e9 100644
+index 94c07ad40c8c5c07b90ba2481fd298d4f3908299..4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
-@@ -42,6 +42,27 @@ pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
+@@ -43,6 +43,27 @@ pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
  pub(crate) const IMAGE_MEDIUM_MAX: u64 = 4 * 1024 * 1024;
  pub(crate) const IMAGE_MEDIUM_BLOCK_LEN: u64 = 8 * 1024 * 1024;
  
@@ -422,17 +436,17 @@ index 0228709b90b20f5196cef332a3b1756ce1506100..0109136ef1ec27a264ec6a8da56d54da
  /// Picks the size tier and block length for an image-only allocation of `len` bytes.
  /// Large allocations get single-tenant exact-fit blocks so small persistent textures cannot pin
  /// them, and large freed surfaces return memory immediately.
-@@ -320,6 +341,9 @@ impl Places {
-                 }
-             }
-             drop(blocks);
-+            // No places lock is held here, so the reclaim's `image_blocks` lock cannot cycle
-+            // with this set's.
-+            self.reclaim_idle_under_pressure(core);
-             let taken =
-                 core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
-             let memory = match taken {
-@@ -398,6 +422,9 @@ impl Places {
+@@ -330,6 +351,9 @@ impl Places {
+         if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
+             return Ok(placed);
+         }
++        // No places lock is held here, so the reclaim's `image_blocks` lock cannot cycle
++        // with this set's.
++        self.reclaim_idle_under_pressure(core);
+         let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+         let memory = match taken {
+             Ok(memory) => memory,
+@@ -412,6 +436,9 @@ impl Places {
                  return Ok(found);
              }
          }
@@ -442,7 +456,7 @@ index 0228709b90b20f5196cef332a3b1756ce1506100..0109136ef1ec27a264ec6a8da56d54da
          let allocate = vk::MemoryAllocateInfo::default()
              .allocation_size(block_len)
              .memory_type_index(memory_type);
-@@ -494,13 +521,14 @@ impl Places {
+@@ -508,13 +535,14 @@ impl Places {
                  if block.live == 0 {
                      let mem_type = block.memory_type;
                      let tier = block.tier;
@@ -464,7 +478,7 @@ index 0228709b90b20f5196cef332a3b1756ce1506100..0109136ef1ec27a264ec6a8da56d54da
                      if keep_warm {
                          return;
                      }
-@@ -520,6 +548,35 @@ impl Places {
+@@ -534,6 +562,35 @@ impl Places {
          }
      }
  
@@ -500,7 +514,7 @@ index 0228709b90b20f5196cef332a3b1756ce1506100..0109136ef1ec27a264ec6a8da56d54da
      /// Frees every idle image-only reserve block under memory pressure, without holding
      /// `core.pool`'s lock, returning how many blocks were freed.
      pub(crate) fn free_idle_image_blocks(
-@@ -751,4 +808,23 @@ mod image_tier_tests {
+@@ -793,4 +850,23 @@ mod image_tier_tests {
              Vec::<usize>::new()
          );
      }

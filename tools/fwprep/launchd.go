@@ -21,7 +21,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v37\n"
+const launchdPruneVersion = "p1-2-v40\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -170,7 +170,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.sirittsd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -182,7 +181,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.voicemail.vmd",
 	"com.apple.safetyalertsd",
 	"com.apple.sosd",
-	"com.apple.imagent",
 	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
@@ -241,7 +239,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.symptomsd.distributed",
 	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
-	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.AccessibilityUIServer",
@@ -270,6 +267,7 @@ var accountServiceLabels = []string{
 	"com.apple.adid",
 	"com.apple.ctkd",
 	"com.apple.identityservicesd",
+	"com.apple.imagent",
 	"com.apple.syncdefaultsd",
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
@@ -314,6 +312,10 @@ var accountServiceLabels = []string{
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
 //	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
+//	com.apple.sirittsd: keep SiriTTSService available to Speak Selection, Maps guidance,
+//	and Siri speech synthesis clients (#3461).
+//	com.apple.mediaanalysisd: VisionKit asks MediaAnalysis for the subject mask when
+//	long-pressing a photo (#3703). Keep its Mach services without background analysis jobs.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -376,6 +378,10 @@ var accountServiceLabels = []string{
 //	com.apple.passd: Wallet's library of passes. Safari asks it before it opens a .pkpass and
 //	refuses the download without it. Tickets and other passes without payment need none of
 //	the Secure Element's services, which stay disabled.
+//	com.apple.imagent: it serves com.apple.hsa-authentication-server, which Settings looks up
+//	as it signs in to an Apple Account, for the two-factor step. With imagent disabled the
+//	lookup fails (#1627). iOS itself asks for one of its services soon after a boot, so it
+//	runs from then on (about 30 MB of its own).
 var launchdReenabledLabels = append([]string{
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
@@ -400,6 +406,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.corespeechd",
+	"com.apple.sirittsd",
+	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
@@ -849,6 +857,7 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 // The Mach service idroid-dns takes over from mDNSResponder while it is installed:
@@ -909,24 +918,38 @@ func dnsBinaryInstalled(root string) (bool, error) {
 	return true, nil
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
+// Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
 // own-v2: a root whose stamp was written while ownJobs still skipped the DNS job
 // for want of an mDNSResponder MachServices dictionary must be checked again.
 // own-v3: own-v2 was also written by a build that stamped without reading the
 // cache back, so an own-v2 stamp matching the cache cannot vouch for sole
 // ownership of com.apple.dnssd.service; such a root is verified once more
 // before its stamp is trusted again.
-const ownJobsStampVersion = "own-v3"
+// own-v4: own-v3's re-verification, with the cellular job added to the set (a root
+// stamped own-v3 has no cellular job and must be checked again for it).
+const ownJobsStampVersion = "own-v4"
+
+func cellularJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.cellular",
+		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
+	}
+}
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	dns, _ := dnsBinaryInstalled(root)
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dns, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dns, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -1213,6 +1236,16 @@ func ownJobs(root string, lds map[string]any) (bool, error) {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	if err == nil {
+		job := cellularJob()
+		changed = changed || !reflect.DeepEqual(lds[cellularJobKey], job)
+		lds[cellularJobKey] = job
+	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
+		delete(lds, cellularJobKey)
+		changed = true
+	}
 	if err := verifyDNSOwnership(lds, installed); err != nil {
 		return false, err
 	}
@@ -1245,11 +1278,15 @@ func jobCmd(args []string) (result error) {
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
+	lockscreen := fl.String("lockscreen", "", "yes or no: keep the phone's lock screen; empty: leave it")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
 	if *islandFill != "" && *islandFill != "yes" && *islandFill != "no" {
+		usage()
+	}
+	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
 	}
 	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
@@ -1286,6 +1323,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
+		}
+		if err := ensureMacPictures(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
@@ -1327,9 +1367,23 @@ func jobCmd(args []string) (result error) {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
-	if !isWatch(*root) && *islandFill != "" {
-		if err := syncSpringBoardIslandFill(*root, *islandFill == "yes"); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot set Dynamic Island fill: %v\n", err)
+	if !isWatch(*root) && (*islandFill != "" || *lockscreen != "") {
+		// One write for both keys, so neither sync undoes the other. An empty
+		// -lockscreen keeps the recovery behaviour (SBDontLockEver restored where an
+		// earlier build left the plist without it); an empty -island-fill leaves the
+		// Dynamic Island key as it is.
+		var err error
+		if *lockscreen != "" {
+			var fill *bool
+			if *islandFill != "" {
+				fill = boolPtr(*islandFill == "yes")
+			}
+			err = syncSpringBoardManagedPrefs(*root, true, *lockscreen == "yes", fill)
+		} else {
+			err = syncSpringBoardIslandFill(*root, *islandFill == "yes")
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set SpringBoard preferences: %v\n", err)
 		}
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has

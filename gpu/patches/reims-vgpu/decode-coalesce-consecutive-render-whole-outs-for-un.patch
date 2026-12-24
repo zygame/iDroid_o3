@@ -15,27 +15,28 @@ walk end, deduplicating repeated writes to the same shape.
 Upstream-Status: Pending
 Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
 ---
- .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 225 ++++++++++++++++-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 226 ++++++++++++++++-
  crates/reims-vgpu/src/graphics/decode/mod.rs  |   4 +
  .../src/graphics/decode/surface_cache.rs      |  20 +-
  .../src/graphics/decode/surface_shapes.rs     | 233 ++++++++++++++++++
- 4 files changed, 468 insertions(+), 14 deletions(-)
+ 4 files changed, 469 insertions(+), 14 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511f4c4c8b9 100644
+index 69f1cb2eba853e6c6135f45b1ad80484cb75ab64..94ffbe7ef766cc0603ae1e316c5e0e0ad651a8ba 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -125,7 +125,8 @@ use reims_vgpu_graphics::ops::compute::{
- use reims_vgpu_graphics::ops::render::{
-     RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
-     RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_SET_VERTEX_BUFFER,
--    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
-+    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_HEAPS, RGFX_OP_RENDER_USE_HEAPS_STAGES,
-+    RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
-     RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpDrawPrimitives, RgfxOpSetVertexBuffer,
+@@ -147,7 +147,9 @@ use reims_vgpu_graphics::ops::render::{
+     RgfxOpDrawPrimitivesInstances, RgfxOpSetFragmentBuffer, RgfxOpSetFragmentBufferOffset,
+     RgfxOpSetFragmentSamplerStates, RgfxOpSetFragmentTexture, RgfxOpSetRenderPipelineState,
+     RgfxOpSetScissorRect, RgfxOpSetVertexBuffer, RgfxOpSetVertexBufferOffset, RgfxOpSetViewport,
+-    RgfxSamplerBinding,
++    RgfxSamplerBinding, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
++    RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_USE_HEAPS,
++    RGFX_OP_RENDER_USE_HEAPS_STAGES,
  };
  use reims_vgpu_graphics::ops::{
-@@ -3416,6 +3417,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+     RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE, RGFX_OP_BODY_OFFSET,
+@@ -3565,6 +3567,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          let cut = (walked, clock.now_mono());
          cb.add_completion_seen_handler(ON, parts.part_handler(place, Some(cut)))?;
          let joins = !behind && joins_next::<P>(cb, s);
@@ -43,7 +44,7 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
          self.name_firsts();
          match cb.split(ON)? {
              Some(next) => {
-@@ -3570,6 +3572,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3719,6 +3722,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          self.laid_written.borrow_mut().clear();
          self.shapes_written.borrow_mut().clear();
          self.shapes_whole_out.borrow_mut().clear();
@@ -51,7 +52,7 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
          self.shapes_named.borrow_mut().clear();
          self.over_caches.borrow_mut().clear();
          self.failed.set(Failure::None);
-@@ -4298,26 +4301,82 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4443,26 +4447,82 @@ impl<P: Platform> GraphicsDecoder<P> {
      /// buffer a texture lies over takes the shapes' writes and gives the shapes its own, so it
      /// reads the write through any texture over the plane, as the Macs' next encoders read it
      /// (docs/graphics-kext/dgpu-oracle.md, Q37).
@@ -143,7 +144,7 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
      /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
      /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
      fn walk(
-@@ -4350,7 +4409,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4495,7 +4555,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                      self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
                      if tag == RGFX_OP_ENCODER_END {
                          self.reconcile_laid(cb)?;
@@ -152,7 +153,7 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
                      }
                      if tag == RGFX_OP_ENCODER_END && len < ops.len() {
                          self.split_here(cb, split, &ops[len..])?;
-@@ -4431,6 +4490,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4576,6 +4636,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          if encoder.is_some() {
              return Err(op_fault("the op stream ended with an encoder still open"));
          }
@@ -160,7 +161,7 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
          Ok(Ok(()))
      }
  
-@@ -5159,6 +5219,149 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+@@ -5498,6 +5559,149 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
      false
  }
  
@@ -311,10 +312,10 @@ index 13bb8d68b529f694db4597f6504d580bb802aaf5..3128367d28fdac4f23110f851600c511
  /// whole at a chunk's end for a reason of [`KeptWhole`] ([`kept_whole`]).
  pub(super) const KEPT_WHOLE: &str = "two-ranges-kept-whole";
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 15a2132417df49d181a7f0ad1a6e1177fe870175..911502b0fc19f47d7c0d4a81b0e4a3565aea4f6c 100644
+index dda6e2a582ddae19ebb9f04f66d868fd2d64b99f..c6ef0e0c907fdfe13a804cb0edc2c475dda97413 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -1710,6 +1710,9 @@ pub struct GraphicsDecoder<P: Platform> {
+@@ -1861,6 +1861,9 @@ pub struct GraphicsDecoder<P: Platform> {
      /// The `(block, shape_id)` pairs whose whole extent `reconcile_shapes` already copied into
      /// their cache's buffer during this command buffer's walk (removed if written again later).
      shapes_whole_out: RefCell<Vec<(u64, u64)>>,
@@ -324,7 +325,7 @@ index 15a2132417df49d181a7f0ad1a6e1177fe870175..911502b0fc19f47d7c0d4a81b0e4a356
      /// The shapes, each by its block and id, whose views the command buffer being walked named so
      /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
      /// the walk did not see is not taken as one of these, whose access the walk judged
-@@ -2048,6 +2051,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2204,6 +2207,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              laid_written: RefCell::new(Vec::new()),
              shapes_written: RefCell::new(Vec::new()),
              shapes_whole_out: RefCell::new(Vec::new()),
@@ -333,10 +334,10 @@ index 15a2132417df49d181a7f0ad1a6e1177fe870175..911502b0fc19f47d7c0d4a81b0e4a356
              over_caches: RefCell::new(Vec::new()),
              failed: Cell::new(Failure::None),
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a468344c41f70 100644
+index a0419bb3494702cffa633d9387daf591c3213522..0977a4adcea5f3ab1ad884f2018371685b131f5a 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -6116,6 +6116,8 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6402,6 +6402,8 @@ impl<P: Platform> SurfaceCaches<P> {
          (written, over): (&[u64], &[std::ops::Range<u64>]),
          failed: &mut Failure,
          whole_out: &mut Vec<(u64, u64)>,
@@ -345,7 +346,7 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
      ) -> RaiseResult<Vec<P::Texture>> {
          let since = self.dirty_since(block);
          let Some(cache) = self.by_block.get_mut(&block) else {
-@@ -6165,7 +6167,9 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -6451,7 +6453,9 @@ impl<P: Platform> SurfaceCaches<P> {
              // OutOfMemory (the module doc, "Deferred memory"); where it refuses a command of the
              // copy, with the internal error ("Refused copies").
              let through = !into.is_empty() || to_buffer;
@@ -356,7 +357,7 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
                  *failed = Failure::OutOfMemory;
              } else {
                  if through {
-@@ -11817,7 +11821,8 @@ impl<P: Platform> Caches<P> {
+@@ -12452,7 +12456,8 @@ impl<P: Platform> Caches<P> {
          cb: &P::CommandBuffer,
          written: &[(u64, shapes::ShapeRef)],
          over: &[(u64, std::ops::Range<u64>)],
@@ -366,7 +367,7 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
          let mut blocks: Vec<u64> = (written.iter().map(|(block, _)| *block))
              .chain(over.iter().map(|(block, _)| *block))
              .collect();
-@@ -11839,6 +11844,7 @@ impl<P: Platform> Caches<P> {
+@@ -12474,6 +12479,7 @@ impl<P: Platform> Caches<P> {
              .collect();
          let mut gone = Vec::new();
          let mut whole_out = Vec::new();
@@ -374,7 +375,7 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
          let mut failure = Failure::None;
          {
              let mut state = self.lock();
-@@ -11863,6 +11869,8 @@ impl<P: Platform> Caches<P> {
+@@ -12498,6 +12504,8 @@ impl<P: Platform> Caches<P> {
                      (ids, spans),
                      &mut failure,
                      &mut whole_out,
@@ -383,7 +384,7 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
                  )?);
              }
          }
-@@ -11875,7 +11883,13 @@ impl<P: Platform> Caches<P> {
+@@ -12510,7 +12518,13 @@ impl<P: Platform> Caches<P> {
                   release was refused: {refusal}"
              );
          }
@@ -399,10 +400,10 @@ index 39662d48a4c1ae0cf7e27c5e45ce2f28293b8b36..b9c5cde055c4ab709766d55ccc7a4683
  
      /// The device's reset is under way, on the thread that resets it, before it waits for the
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index 5ed048bfcf44aa2d8451025a24239f7f1a49cfc7..486c5a5768e070be0f513cda4a82fa4224faf8e9 100644
+index 4683c31a4743f614e3684bf108da195e24f72792..e7ab3f165bf6bc904fdae541b73b6670d61f9c81 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -3555,6 +3555,239 @@ mod tests {
+@@ -3860,6 +3860,239 @@ mod tests {
          assert_eq!(r.dec.caches().counts().shapes.written_back, 1);
      }
  

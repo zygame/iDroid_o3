@@ -138,10 +138,10 @@ index 76a15848775e2fc8869c83f0758f44edd7b4663d..ccca39a67295a97d7a04b957ff8cf549
      );
  }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1ef21deff 100644
+index ffd4cec2144b918d4fd8041d6e6d145525370592..44f0ae82b13bb50c8273e833747ffa41077a1438 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1273,10 +1273,15 @@ pub(crate) enum Loose {
+@@ -1453,10 +1453,15 @@ pub(crate) enum Loose {
          memory: vk::DeviceMemory,
          bytes: u64,
      },
@@ -158,7 +158,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
      },
  }
  
-@@ -1328,6 +1333,29 @@ fn loose_image_bytes(loose: &VecDeque<Loose>) -> u64 {
+@@ -1508,6 +1513,29 @@ fn loose_image_bytes(loose: &VecDeque<Loose>) -> u64 {
          .sum()
  }
  
@@ -188,7 +188,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
  impl Loose {
      /// Its memory's bytes, which count in
      /// [`Gauges::unfreed_bytes`](crate::Gauges::unfreed_bytes) from its give-back to its free.
-@@ -2691,9 +2719,13 @@ impl Pool {
+@@ -3302,9 +3330,13 @@ impl Pool {
      ///
      /// Nothing uses the memory or the buffer, and nothing will: no GPU work that used them is
      /// pending, and what was bound to the memory but the buffer is destroyed.
@@ -205,7 +205,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
          }
          // Counted before the block-maker thread can take it, so the gauges never fall first.
          self.counters.rise(Gauge::ReleasesWaiting);
-@@ -2703,6 +2735,51 @@ impl Pool {
+@@ -3314,6 +3346,51 @@ impl Pool {
          self.wake(&mut state);
      }
  
@@ -257,7 +257,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
      /// Wakes the block-maker thread to weigh what another part of the device made idle: a
      /// preprocess region ([`crate::indirect`]), or a parameter ring block ([`crate::ring`]).
      pub(crate) fn nudge(&self) {
-@@ -3278,8 +3355,12 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3983,8 +4060,12 @@ pub(crate) fn run(core: Arc<Core>) {
                  (!entries.is_empty()).then(|| loose_pick(&entries))
              };
              if let Some(loose) = loose_at.and_then(|at| state.loose.remove(at)) {
@@ -271,7 +271,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
                  }
                  let free = Freeing::begin(pool, &mut state);
                  drop(state);
-@@ -4821,7 +4902,7 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
+@@ -5681,7 +5762,7 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
              }
              counters.fall(Gauge::Blocks);
          }
@@ -280,8 +280,8 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
              // SAFETY: the caller's; no image remains bound to `memory`.
              unsafe { free(&core.device, memory) };
              counters.fall(Gauge::Blocks);
-@@ -4917,8 +4998,12 @@ pub(crate) fn free_all(core: &mut Core) {
-         core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
+@@ -5810,8 +5891,12 @@ pub(crate) fn free_all(core: &mut Core) {
+         core.counters.fall_by(Gauge::UnfreedBytes, len);
      }
      for loose in loose {
 -        if let Loose::ImageBlock { bytes, .. } = loose {
@@ -294,7 +294,7 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
          }
          let bytes = loose.bytes();
          // SAFETY: as given back.
-@@ -4983,6 +5068,32 @@ mod loose_pick_tests {
+@@ -5876,6 +5961,32 @@ mod loose_pick_tests {
          assert_eq!(loose_pick(&[(true, 63 * mib)]), 0);
      }
  
@@ -328,10 +328,10 @@ index c5c580e83faa46416c771115dce776c6f90b0853..11f239360a35a5612b76ce051ee623b1
      fn loose_pick_takes_the_largest_image_block_under_pressure() {
          let mib = 1024 * 1024;
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index 0109136ef1ec27a264ec6a8da56d54daf8a058e9..56524a7793fd48fa361e336f22f248d3a29c199c 100644
+index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..286359456cc302ff650897fb869abe5b4dbc1da0 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
-@@ -76,6 +76,18 @@ pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
+@@ -77,6 +77,18 @@ pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
      }
  }
  
@@ -350,7 +350,7 @@ index 0109136ef1ec27a264ec6a8da56d54daf8a058e9..56524a7793fd48fa361e336f22f248d3
  /// Returns candidate block indices for `(memory_type, tier)`, ordering active blocks (`live > 0`)
  /// fullest-first before idle reserve blocks (`live == 0`). `Large` blocks are single-tenant and
  /// never share placements.
-@@ -425,6 +437,57 @@ impl Places {
+@@ -439,6 +451,57 @@ impl Places {
          // `image_alloc` is held and `image_blocks` is not: the reclaim takes `image_blocks`
          // alone, in the `image_alloc` -> `image_blocks` order, and frees with no lock held.
          self.reclaim_idle_under_pressure(core);
@@ -408,7 +408,7 @@ index 0109136ef1ec27a264ec6a8da56d54daf8a058e9..56524a7793fd48fa361e336f22f248d3
          let allocate = vk::MemoryAllocateInfo::default()
              .allocation_size(block_len)
              .memory_type_index(memory_type);
-@@ -540,6 +603,8 @@ impl Places {
+@@ -554,6 +617,8 @@ impl Places {
                          core.pool.give_back_loose(Loose::ImageBlock {
                              memory: emptied.memory,
                              bytes: emptied.len,
@@ -417,7 +417,7 @@ index 0109136ef1ec27a264ec6a8da56d54daf8a058e9..56524a7793fd48fa361e336f22f248d3
                          });
                      }
                      crate::diag1498::maybe_pool_snapshot(self, "release-loose");
-@@ -809,6 +874,14 @@ mod image_tier_tests {
+@@ -851,6 +916,14 @@ mod image_tier_tests {
          );
      }
  

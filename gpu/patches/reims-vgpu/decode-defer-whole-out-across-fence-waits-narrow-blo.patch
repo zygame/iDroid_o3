@@ -45,10 +45,10 @@ Signed-off-by: iDroid <idroid@localhost>
  2 files changed, 176 insertions(+), 17 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744 100644
+index fb4fcbebbb25cee04992b0e5481afa1974ee5878..3484bc82e752bc6634cc97225ddbb39736a49b39 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -4355,7 +4355,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4501,7 +4501,21 @@ impl<P: Platform> GraphicsDecoder<P> {
          if !over.is_empty() {
              diag1498_reconcile_count(2, 1);
          }
@@ -71,7 +71,7 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
          diag1498_reconcile_count(if defer { 3 } else { 4 }, 1);
          if !defer {
              let prior = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
-@@ -4369,15 +4383,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4515,15 +4529,21 @@ impl<P: Platform> GraphicsDecoder<P> {
                  .reconcile_shapes(cb, &combined, &over, false)?;
              self.fail(failure);
              self.record_whole_out(whole_out);
@@ -99,7 +99,7 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
                  for entry in deferred {
                      let key = (entry.0, entry.1.id());
                      if !held.iter().any(|(b, s)| (*b, s.id()) == key) {
-@@ -4385,6 +4405,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4531,6 +4551,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                      }
                  }
              }
@@ -107,7 +107,7 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
          }
          Ok(())
      }
-@@ -4416,14 +4437,40 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4562,14 +4583,40 @@ impl<P: Platform> GraphicsDecoder<P> {
          Ok(())
      }
  
@@ -152,7 +152,7 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
          })
      }
  
-@@ -5270,8 +5317,17 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+@@ -5610,8 +5657,17 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
  }
  
  /// Conservatively checks whether the next encoder in `rest` is a render encoder that cannot
@@ -172,7 +172,7 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
  fn next_render_exempt_from_whole_out(
      mut rest: &[u8],
      mut is_blocked_obj: impl FnMut(u64) -> bool,
-@@ -5407,10 +5463,12 @@ fn next_render_exempt_from_whole_out(
+@@ -5747,10 +5803,12 @@ fn next_render_exempt_from_whole_out(
          ) {
              return diag1498_exempt(14, Some(tag));
          }
@@ -190,10 +190,10 @@ index 47251c7af5e8d6ed74875b1867b76591b6051037..8c6b6e6b53de625fd6d8f590fc0aa6a8
          }
          match render::names(tag, body, &mut |id| !is_blocked_obj(id)) {
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index 486c5a5768e070be0f513cda4a82fa4224faf8e9..941945c4b07278b6721149018c06846645f68ec0 100644
+index e7ab3f165bf6bc904fdae541b73b6670d61f9c81..5d1aa0545a459e087bc12a352b324d86e0cfa6b2 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -3653,6 +3653,107 @@ mod tests {
+@@ -3958,6 +3958,107 @@ mod tests {
          assert_eq!(r.dec.caches().counts().shapes.written_back, 0);
      }
  

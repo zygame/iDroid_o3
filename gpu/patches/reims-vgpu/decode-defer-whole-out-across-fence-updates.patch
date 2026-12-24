@@ -40,10 +40,10 @@ Signed-off-by: iDroid <idroid@localhost>
  2 files changed, 79 insertions(+), 27 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37b1ba6fbb 100644
+index 3484bc82e752bc6634cc97225ddbb39736a49b39..723b03983f3956f02aaea0b3bc74c014f8e93e19 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -5322,12 +5322,20 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+@@ -5662,12 +5662,20 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
  /// whole-out copy to be deferred across it. The copy stays in this command buffer's stream,
  /// flushed at the first non-exempt encoder's end reconcile, before a split commits, or at the
  /// walk's end, so it lands before any later encoder, event signal, or completion can publish
@@ -70,7 +70,7 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
  fn next_render_exempt_from_whole_out(
      mut rest: &[u8],
      mut is_blocked_obj: impl FnMut(u64) -> bool,
-@@ -5440,9 +5448,13 @@ fn next_render_exempt_from_whole_out(
+@@ -5780,9 +5788,13 @@ fn next_render_exempt_from_whole_out(
              return diag1498_exempt(at, None);
          }
      }
@@ -84,7 +84,7 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
              return diag1498_exempt(0, None);
          }
          if is_metadata(tag) || tag == RGFX_OP_QUEUE_BARRIER {
-@@ -5463,14 +5475,13 @@ fn next_render_exempt_from_whole_out(
+@@ -5803,14 +5815,13 @@ fn next_render_exempt_from_whole_out(
          ) {
              return diag1498_exempt(14, Some(tag));
          }
@@ -104,7 +104,7 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
          match render::names(tag, body, &mut |id| !is_blocked_obj(id)) {
              Some(true) => {}
              Some(false) => return diag1498_exempt(17, Some(tag)),
-@@ -5563,6 +5574,11 @@ pub(super) const DIAG1498_SHAPE_WRITE_ORDINAL: [&str; 4] = [
+@@ -5903,6 +5914,11 @@ pub(super) const DIAG1498_SHAPE_WRITE_ORDINAL: [&str; 4] = [
  
  /// diag1498's counts beside their codes, for its snapshot lines.
  static DIAG1498_EXEMPT_COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
@@ -116,7 +116,7 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
  static DIAG1498_RECONCILE_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
  static DIAG1498_HIST_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
  
-@@ -5600,6 +5616,12 @@ fn diag1498_exempt(at: usize, tag: Option<u16>) -> bool {
+@@ -5940,6 +5956,12 @@ fn diag1498_exempt(at: usize, tag: Option<u16>) -> bool {
      at == 0
  }
  
@@ -129,7 +129,7 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
  /// Counts `n` of the reconcile event numbered `at` of [`DIAG1498_RECONCILE`] (diag1498).
  fn diag1498_reconcile_count(at: usize, n: u64) {
      if n == 0 {
-@@ -5658,11 +5680,15 @@ fn diag1498_shape_write_ordinal(n: u64) {
+@@ -5998,11 +6020,15 @@ fn diag1498_shape_write_ordinal(n: u64) {
  
  /// diag1498's snapshot of the whole-out counts so far, on stderr.
  fn diag1498_snapshot() {
@@ -147,10 +147,10 @@ index 8c6b6e6b53de625fd6d8f590fc0aa6a8cb991744..daaf61d3affd7ec455231ce89b86ff37
          .lock()
          .map(|rows| {
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index 941945c4b07278b6721149018c06846645f68ec0..7554005657a1ce9b5c720e8d43742c1a965cd269 100644
+index 5d1aa0545a459e087bc12a352b324d86e0cfa6b2..b5bb3abf78a34a97daacf969df729334a5f49244 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -3653,16 +3653,20 @@ mod tests {
+@@ -3958,16 +3958,20 @@ mod tests {
          assert_eq!(r.dec.caches().counts().shapes.written_back, 0);
      }
  
@@ -179,7 +179,7 @@ index 941945c4b07278b6721149018c06846645f68ec0..7554005657a1ce9b5c720e8d43742c1a
              RgfxOpWaitForFence,
          };
          use reims_vgpu_graphics::wire::{RGFX_CMD_FENCE_CREATE, RgfxMsgHeader, RgfxObjectCreate};
-@@ -3707,6 +3711,7 @@ mod tests {
+@@ -4012,6 +4016,7 @@ mod tests {
          for _ in 0..2 {
              ops.extend_from_slice(&render_begin_color(21));
              ops.extend_from_slice(&wait);
@@ -187,7 +187,7 @@ index 941945c4b07278b6721149018c06846645f68ec0..7554005657a1ce9b5c720e8d43742c1a
              ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
          }
          let mark = r.p.call_log().mark();
-@@ -3720,36 +3725,57 @@ mod tests {
+@@ -4025,36 +4030,57 @@ mod tests {
              2,
              "both guest fence waits were encoded"
          );
