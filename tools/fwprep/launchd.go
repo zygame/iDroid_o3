@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -19,7 +21,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v37\n"
+const launchdPruneVersion = "p1-2-v40\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -168,7 +170,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.sirittsd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -180,7 +181,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.voicemail.vmd",
 	"com.apple.safetyalertsd",
 	"com.apple.sosd",
-	"com.apple.imagent",
 	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
@@ -239,7 +239,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.symptomsd.distributed",
 	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
-	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.AccessibilityUIServer",
@@ -268,6 +267,7 @@ var accountServiceLabels = []string{
 	"com.apple.adid",
 	"com.apple.ctkd",
 	"com.apple.identityservicesd",
+	"com.apple.imagent",
 	"com.apple.syncdefaultsd",
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
@@ -312,6 +312,10 @@ var accountServiceLabels = []string{
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
 //	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
+//	com.apple.sirittsd: keep SiriTTSService available to Speak Selection, Maps guidance,
+//	and Siri speech synthesis clients (#3461).
+//	com.apple.mediaanalysisd: VisionKit asks MediaAnalysis for the subject mask when
+//	long-pressing a photo (#3703). Keep its Mach services without background analysis jobs.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -374,6 +378,10 @@ var accountServiceLabels = []string{
 //	com.apple.passd: Wallet's library of passes. Safari asks it before it opens a .pkpass and
 //	refuses the download without it. Tickets and other passes without payment need none of
 //	the Secure Element's services, which stay disabled.
+//	com.apple.imagent: it serves com.apple.hsa-authentication-server, which Settings looks up
+//	as it signs in to an Apple Account, for the two-factor step. With imagent disabled the
+//	lookup fails (#1627). iOS itself asks for one of its services soon after a boot, so it
+//	runs from then on (about 30 MB of its own).
 var launchdReenabledLabels = append([]string{
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
@@ -398,6 +406,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
 	"com.apple.corespeechd",
+	"com.apple.sirittsd",
+	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
@@ -509,8 +519,12 @@ func launchdChecksum(raw []byte) string {
 	return hex.EncodeToString(sum[:]) + "\n"
 }
 
+// writeLaunchdCacheFile is writeFileAtomic, replaced in tests to inject the write
+// failure a read-only directory cannot force when they run as root.
+var writeLaunchdCacheFile = writeFileAtomic
+
 func writeLaunchdCache(cachePath string, out []byte) error {
-	if err := writeFileAtomic(cachePath, out); err != nil {
+	if err := writeLaunchdCacheFile(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
 	_ = writeFileAtomic(filepath.Join(filepath.Dir(cachePath), launchdCacheSumFile), []byte(launchdChecksum(out)))
@@ -683,8 +697,14 @@ func pruneLaunchdCache(root string) error {
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch && !tv {
-		ownJobs(root, lds)
+	if !watch && !tv {
+		lds, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
+			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
+		}
+		if _, err := ownJobs(root, lds); err != nil {
+			return err
+		}
 	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -695,8 +715,19 @@ func pruneLaunchdCache(root string) error {
 		return err
 	}
 	if !watch && !tv {
-		if st, err := os.Stat(cachePath); err == nil {
-			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
+		// The own stamp is written only for a cache read back from disk with the DNS
+		// job and its service ownership as ownJobs left them; a cache that cannot be
+		// verified, or a stamp that cannot be written, leaves the next run to retry
+		// (the pruned stamp below is not written either).
+		if err := verifyOwnJobsCache(root, cachePath); err != nil {
+			return err
+		}
+		st, err := os.Stat(cachePath)
+		if err != nil {
+			return fmt.Errorf("stat launchd.plist: %w", err)
+		}
+		if err := writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st))); err != nil {
+			return fmt.Errorf("write .launchd.own: %w", err)
 		}
 	}
 	return writeFileAtomic(stampPath, []byte(wantStamp))
@@ -826,7 +857,12 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+
+// The Mach service idroid-dns takes over from mDNSResponder while it is installed:
+// exactly one job in the cache may declare it, and which one is the whole migration.
+const dnsService = "com.apple.dnssd.service"
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -850,18 +886,70 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+func dnsJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.dns",
+		"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+		"UserName":         "mobile",
+		"MachServices":     map[string]any{dnsService: true},
+		// Started with the system, not by its first DNS-SD request: libc's lookups reach
+		// mDNSResponder through its own socket, and resolve only once idroid-dns has
+		// published en0's service with its server (guest/dns/idroid-dns.c).
+		"RunAtLoad": true,
+		"KeepAlive": true,
+	}
+}
+
+// dnsBinaryInstalled says whether the DNS daemon is there to be registered: a regular
+// executable file. Missing is a plain no; anything else in its place, or a stat that
+// fails for another reason, is an error rather than a silent uninstall, because the
+// cache would then hand the service back while the daemon is merely unreadable.
+func dnsBinaryInstalled(root string) (bool, error) {
+	st, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat idroid-dns: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+		return false, fmt.Errorf("idroid-dns is present but not an executable file (mode %v)", st.Mode())
+	}
+	return true, nil
+}
+
+// Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
+// own-v2: a root whose stamp was written while ownJobs still skipped the DNS job
+// for want of an mDNSResponder MachServices dictionary must be checked again.
+// own-v3: own-v2 was also written by a build that stamped without reading the
+// cache back, so an own-v2 stamp matching the cache cannot vouch for sole
+// ownership of com.apple.dnssd.service; such a root is verified once more
+// before its stamp is trusted again.
+// own-v4: own-v3's re-verification, with the cellular job added to the set (a root
+// stamped own-v3 has no cellular job and must be checked again for it).
+const ownJobsStampVersion = "own-v4"
+
+func cellularJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.cellular",
+		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
+	}
+}
 
 func ownJobsStamp(root string, st os.FileInfo) string {
-	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	dns, _ := dnsBinaryInstalled(root)
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dns, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -882,8 +970,16 @@ func ensureOwnJobs(root string) error {
 	}
 	ownStampPath := filepath.Join(xpcDir, ".launchd.own")
 	wantStamp := ownJobsStamp(root, st)
-	if b, err := os.ReadFile(ownStampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
-		return nil
+	// A stamp hit is trusted only while the DNS binary is in a state ownJobs would
+	// accept: one that turned unreadable or unexecutable must surface, not ride the
+	// stamp written when it was fine (or when it was absent).
+	if dns, dnsErr := dnsBinaryInstalled(root); dnsErr == nil {
+		if b, err := os.ReadFile(ownStampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
+			// One line a boot in fwprep-job.log: whether the DNS daemon is there to be
+			// registered at all, which the stamp alone does not say to a log reader.
+			fmt.Fprintf(os.Stderr, "fwprep: dns job current (own stamp), idroid-dns present=%t\n", dns)
+			return nil
+		}
 	}
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -897,7 +993,13 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	if ownJobs(root, lds) {
+	changed, err := ownJobs(root, lds)
+	if err != nil {
+		// No cache write and no stamp: the next boot retries the migration instead
+		// of stranding this root behind a success mark it never earned.
+		return err
+	}
+	if changed {
 		out, err := plist.Marshal(doc, plist.BinaryFormat)
 		if err != nil {
 			return fmt.Errorf("marshal launchd.plist: %w", err)
@@ -905,58 +1007,249 @@ func ensureOwnJobs(root string) error {
 		if err := writeLaunchdCache(cachePath, out); err != nil {
 			return err
 		}
-		if st, err = os.Stat(cachePath); err == nil {
-			wantStamp = ownJobsStamp(root, st)
+		if st, err = os.Stat(cachePath); err != nil {
+			return fmt.Errorf("stat launchd.plist: %w", err)
 		}
+		wantStamp = ownJobsStamp(root, st)
 	}
-	_ = writeFileAtomic(ownStampPath, []byte(wantStamp))
+	// Read back and verify before stamping, changed or not: an already-correct cache
+	// (an own-v1 root whose DNS job is in place) migrates its stamp on this proof, and
+	// a write that landed differently from what ownJobs made is caught here.
+	if err := verifyOwnJobsCache(root, cachePath); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(ownStampPath, []byte(wantStamp)); err != nil {
+		return fmt.Errorf("write .launchd.own: %w", err)
+	}
 	return nil
 }
 
-// ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
-func ownJobs(root string, lds map[string]any) bool {
+// verifyOwnJobsCache re-reads a written cache and checks the jobs the own stamp
+// vouches for: the installer as defined, and the DNS job present exactly as defined
+// with sole ownership of its service while its binary is installed, absent (with no
+// duplicate ownership left behind) while it is not.
+func verifyOwnJobsCache(root, cachePath string) error {
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return fmt.Errorf("read back launchd.plist: %w", err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal launchd.plist read back: %w", err)
+	}
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("launchd.plist read back has no LaunchDaemons")
+	}
+	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
+		return fmt.Errorf("launchd.plist read back has no installer job as defined")
+	}
+	installed, err := dnsBinaryInstalled(root)
+	if err != nil {
+		return err
+	}
+	if err := verifyDNSOwnership(lds, installed); err != nil {
+		return err
+	}
+	claimants, _ := dnsServiceClaimants(lds)
+	fmt.Fprintf(os.Stderr, "fwprep: dns job verified in launchd.plist (idroid-dns present=%t, %s declared by %v)\n",
+		installed, dnsService, claimants)
+	return nil
+}
+
+// mdnsServices reads mDNSResponder's MachServices dictionary, distinguishing the job
+// or the dictionary being absent (the DNS job then stands alone) from either being
+// present in a shape that cannot be parsed (an error: ownership cannot be proven).
+func mdnsServices(lds map[string]any) (services map[string]any, jobPresent, dictPresent bool, err error) {
+	raw, ok := lds[mdnsJobKey]
+	if !ok {
+		return nil, false, false, nil
+	}
+	mdns, ok := raw.(map[string]any)
+	if !ok {
+		return nil, true, false, fmt.Errorf("mDNSResponder job is a %T, not a dictionary", raw)
+	}
+	raw, ok = mdns["MachServices"]
+	if !ok {
+		return nil, true, false, nil
+	}
+	services, ok = raw.(map[string]any)
+	if !ok {
+		return nil, true, true, fmt.Errorf("mDNSResponder MachServices is a %T, not a dictionary", raw)
+	}
+	return services, true, true, nil
+}
+
+// dnsServiceClaimants lists every job declaring dnsService, in key order. A job or
+// MachServices value that is not a dictionary is an error, not a job that provably
+// does not claim the service.
+func dnsServiceClaimants(lds map[string]any) ([]string, error) {
+	keys := make([]string, 0, len(lds))
+	for key := range lds {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var claimants []string
+	for _, key := range keys {
+		job, ok := lds[key].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("LaunchDaemons job %s is a %T, not a dictionary", key, lds[key])
+		}
+		raw, ok := job["MachServices"]
+		if !ok {
+			continue
+		}
+		services, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("LaunchDaemons job %s MachServices is a %T, not a dictionary", key, raw)
+		}
+		if _, ok := services[dnsService]; ok {
+			claimants = append(claimants, key)
+		}
+	}
+	return claimants, nil
+}
+
+// verifyDNSOwnership checks the final ownership state ownJobs is about to stamp:
+// installed, the DNS job exactly as defined and the service's only provider; removed,
+// no DNS job and no two providers left claiming the service between them.
+func verifyDNSOwnership(lds map[string]any, installed bool) error {
+	claimants, err := dnsServiceClaimants(lds)
+	if err != nil {
+		return err
+	}
+	if installed {
+		if !reflect.DeepEqual(lds[dnsJobKey], dnsJob()) {
+			return fmt.Errorf("dns job in launchd.plist is not as defined: %#v", lds[dnsJobKey])
+		}
+		if len(claimants) != 1 || claimants[0] != dnsJobKey {
+			return fmt.Errorf("%s declared by %v, want only %s", dnsService, claimants, dnsJobKey)
+		}
+		return nil
+	}
+	if _, ok := lds[dnsJobKey]; ok {
+		return fmt.Errorf("dns job still in launchd.plist without idroid-dns")
+	}
+	if len(claimants) > 1 {
+		return fmt.Errorf("%s declared by %v, want at most one provider", dnsService, claimants)
+	}
+	return nil
+}
+
+// ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the
+// DNS stand-in where its binary is installed (mDNSResponder then gives up its service),
+// the location daemon where its binary is. It says whether anything changed. Installing
+// the DNS job and removing mDNSResponder's declaration are separate steps: the job is
+// registered whether or not this firmware's mDNSResponder job, or its MachServices
+// dictionary, is there to take the service from, because without the job the daemon
+// never runs and nothing says so, which is indistinguishable in a log from a daemon
+// that runs and fails. What cannot be parsed, a binary that cannot be stat'ed or used,
+// or a third job declaring the service is an error and leaves lds untouched, so the
+// caller writes neither the cache nor the success stamp and the next boot retries.
+func ownJobs(root string, lds map[string]any) (bool, error) {
+	installed, err := dnsBinaryInstalled(root)
+	if err != nil {
+		return false, err
+	}
+	services, mdnsPresent, dictPresent, err := mdnsServices(lds)
+	if err != nil {
+		return false, err
+	}
+	claimants, err := dnsServiceClaimants(lds)
+	if err != nil {
+		return false, err
+	}
+	_, dnsPresent := lds[dnsJobKey]
+	// Restoring mDNSResponder's declaration on uninstall needs an original basis: our
+	// job held the service, and the dictionary it was taken from is still there to
+	// receive it back. Without either, nothing is fabricated.
+	restore := !installed && dnsPresent && dictPresent
+	if installed {
+		for _, claimant := range claimants {
+			if claimant != dnsJobKey && claimant != mdnsJobKey {
+				fmt.Fprintf(os.Stderr, "fwprep: dns service conflict: %s also declared by %s; not stamping own jobs\n",
+					dnsService, claimant)
+				return false, fmt.Errorf("%s also declared by %s", dnsService, claimant)
+			}
+		}
+	} else {
+		final := make([]string, 0, len(claimants)+1)
+		for _, claimant := range claimants {
+			if claimant != dnsJobKey {
+				final = append(final, claimant)
+			}
+		}
+		if restore && !slices.Contains(final, mdnsJobKey) {
+			final = append(final, mdnsJobKey)
+		}
+		if len(final) > 1 {
+			fmt.Fprintf(os.Stderr, "fwprep: dns service conflict: %s declared by %v; not stamping own jobs\n",
+				dnsService, final)
+			return false, fmt.Errorf("%s declared by %v", dnsService, final)
+		}
+	}
+	// The location daemon (guest/location), where the app has put it there: it runs from
+	// the start and is started again unless it ended by itself (an iOS without the
+	// interface it uses). Checked before anything is changed, like the DNS binary.
+	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	if locErr != nil && !os.IsNotExist(locErr) {
+		return false, fmt.Errorf("stat idroid-location: %w", locErr)
+	}
+
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
 	lds[installerJobKey] = want
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	const service = "com.apple.dnssd.service"
-	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
-	if err == nil && services != nil {
-		// Started with the system, not by its first DNS-SD request: libc's lookups reach
-		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
-		// en0's service with its server (guest/dns/idroid-dns.c).
-		job := map[string]any{
-			"Label":            "dev.idroid.dns",
-			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
-			"UserName":         "mobile",
-			"MachServices":     map[string]any{service: true},
-			"RunAtLoad":        true,
-			"KeepAlive":        true,
+	if installed {
+		job := dnsJob()
+		_, declared := services[dnsService]
+		changed = changed || (dictPresent && declared) || !reflect.DeepEqual(lds[dnsJobKey], job)
+		if dictPresent {
+			// Only the one service moves; the rest of mDNSResponder's dictionary is
+			// the firmware's and stays.
+			delete(services, dnsService)
 		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
-		delete(services, service)
 		lds[dnsJobKey] = job
-	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: dns job registered (idroid-dns present, mDNSResponder services present=%t)\n",
+			dictPresent)
+		switch {
+		case !mdnsPresent:
+			fmt.Fprintf(os.Stderr, "fwprep: dns job registered without an mDNSResponder job; compatibility risk: no original %s declaration to take over\n", dnsService)
+		case !dictPresent:
+			fmt.Fprintf(os.Stderr, "fwprep: dns job registered without an mDNSResponder MachServices dictionary; compatibility risk: no original %s declaration to take over\n", dnsService)
+		}
+	} else if dnsPresent {
+		// Even with no mDNSResponder dictionary left to restore into, our old job goes.
 		delete(lds, dnsJobKey)
-		services[service] = true
 		changed = true
+		if restore {
+			services[dnsService] = true
+			fmt.Fprintf(os.Stderr, "fwprep: dns job removed (no idroid-dns), %s restored to mDNSResponder\n", dnsService)
+		} else {
+			fmt.Fprintf(os.Stderr, "fwprep: dns job removed (no idroid-dns), no mDNSResponder MachServices dictionary to restore %s to\n", dnsService)
+		}
 	}
-	// The location daemon (guest/location), where the app has put it there: it runs from the
-	// start and is started again unless it ended by itself (an iOS without the interface it
-	// uses).
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
-	if err == nil {
+	if locErr == nil {
 		job := locationJob()
 		changed = changed || !reflect.DeepEqual(lds[locationJobKey], job)
 		lds[locationJobKey] = job
-	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+	} else if _, ok := lds[locationJobKey]; ok {
 		delete(lds, locationJobKey)
 		changed = true
 	}
-	return changed
+	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	if err == nil {
+		job := cellularJob()
+		changed = changed || !reflect.DeepEqual(lds[cellularJobKey], job)
+		lds[cellularJobKey] = job
+	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
+		delete(lds, cellularJobKey)
+		changed = true
+	}
+	if err := verifyDNSOwnership(lds, installed); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
 // Match kernel/identity.cpp: a phone root normally has no identity file.
@@ -985,11 +1278,15 @@ func jobCmd(args []string) (result error) {
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
+	lockscreen := fl.String("lockscreen", "", "yes or no: keep the phone's lock screen; empty: leave it")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
 	if *islandFill != "" && *islandFill != "yes" && *islandFill != "no" {
+		usage()
+	}
+	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
 	}
 	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
@@ -1026,6 +1323,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
+		}
+		if err := ensureMacPictures(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
@@ -1067,9 +1367,23 @@ func jobCmd(args []string) (result error) {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
-	if !isWatch(*root) && *islandFill != "" {
-		if err := syncSpringBoardIslandFill(*root, *islandFill == "yes"); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot set Dynamic Island fill: %v\n", err)
+	if !isWatch(*root) && (*islandFill != "" || *lockscreen != "") {
+		// One write for both keys, so neither sync undoes the other. An empty
+		// -lockscreen keeps the recovery behaviour (SBDontLockEver restored where an
+		// earlier build left the plist without it); an empty -island-fill leaves the
+		// Dynamic Island key as it is.
+		var err error
+		if *lockscreen != "" {
+			var fill *bool
+			if *islandFill != "" {
+				fill = boolPtr(*islandFill == "yes")
+			}
+			err = syncSpringBoardManagedPrefs(*root, true, *lockscreen == "yes", fill)
+		} else {
+			err = syncSpringBoardIslandFill(*root, *islandFill == "yes")
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set SpringBoard preferences: %v\n", err)
 		}
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has

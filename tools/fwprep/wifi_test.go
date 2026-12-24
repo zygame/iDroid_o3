@@ -394,3 +394,27 @@ func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
 		t.Fatalf("ServiceOrder = %#v, want %#v", order, want)
 	}
 }
+
+// The proxy note in fwprep-job.log names kinds only: a log that cannot say
+// whether a proxy was on cannot rule that layer out.
+func TestProxySummary(t *testing.T) {
+	for _, tc := range []struct {
+		proxies map[string]any
+		found   bool
+		want    string
+	}{
+		{nil, false, "proxy none"},
+		{map[string]any{}, true, "proxy off"},
+		{map[string]any{"HTTPEnable": false, "HTTPSEnable": int64(0)}, true, "proxy off"},
+		{map[string]any{"HTTPEnable": true, "HTTPProxy": "192.0.2.1", "HTTPPort": int64(8080)},
+			true, "proxy http"},
+		{map[string]any{"HTTPSEnable": uint64(1), "SOCKSEnable": true,
+			"ProxyAutoConfigEnable": true, "ProxyAutoDiscoveryEnable": false},
+			true, "proxy https+socks+pac"},
+		{map[string]any{"ProxyAutoDiscoveryEnable": float64(1)}, true, "proxy wpad"},
+	} {
+		if got := proxySummary(tc.proxies, tc.found); got != tc.want {
+			t.Errorf("proxySummary(%v, %t) = %q, want %q", tc.proxies, tc.found, got, tc.want)
+		}
+	}
+}
