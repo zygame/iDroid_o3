@@ -60,6 +60,25 @@ public final class NetworkSummaryTest {
             Files.delete(file.toPath());
         }
         check(file, "unavailable");
+        // Published DNS servers are counted, never named, in a shared log.
+        File dns = Files.createTempFile("network-dns", ".txt").toFile();
+        try {
+            java.util.function.Consumer<String> writeDns = text -> {
+                try { Files.write(dns.toPath(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+                catch (Exception e) { throw new AssertionError(e); }
+            };
+            writeDns.accept("");
+            if (!"0".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("empty dns");
+            writeDns.accept("192.0.2.1\n");
+            if (!"1".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("one dns");
+            writeDns.accept("192.0.2.1\n2001:db8::1\n\n  \n");
+            if (!"2".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("two dns");
+            writeDns.accept("192.0.2.1");
+            if (!"1".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("unterminated dns");
+        } finally {
+            Files.delete(dns.toPath());
+        }
+        if (!"unavailable".equals(NetworkSummary.dnsServers(dns))) throw new AssertionError("missing dns");
         System.out.println("NetworkSummaryTest passed");
     }
 }

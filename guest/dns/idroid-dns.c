@@ -17,6 +17,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <notify.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,11 @@ static void start_udp(void* unused) {
 }
 
 int main(void) {
+  // stderr is closed for a launchd daemon, and ikernel keeps such writes in its
+  // log: these lines are how a shared log says the daemon ran at all, where its
+  // failures alone could not tell a daemon that never started from one whose
+  // configd publication worked.
+  fprintf(stderr, "idroid-dns: starting\n");
   start_udp(NULL);
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
@@ -89,6 +95,11 @@ struct LookupQuery {
   int want_svcb;
 };
 
+// Query counts, said in the log when they change (publish_service's tick): a
+// daemon that publishes but is never asked, and one asked but answering
+// nothing, are different failures and were indistinguishable in a log.
+static _Atomic long g_xpc_lookups, g_xpc_answered, g_udp_queries, g_udp_answered;
+
 static void answer(xpc_connection_t peer, xpc_object_t request) {
   const char* command = xpc_dictionary_get_string(request, "command");
   xpc_object_t params = xpc_dictionary_get_value(request, "params");
@@ -103,6 +114,7 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     xpc_release(reply);
   }
   if (!lookup) return;
+  atomic_fetch_add(&g_xpc_lookups, 1);
   // Run the blocking Android resolver query concurrently so one slow lookup does not
   // head-of-line block other DNS requests on the same XPC connection.
   struct LookupQuery q;
@@ -117,6 +129,7 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     size_t len = sizeof addresses;
     if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
       len = 0;
+    if (len) atomic_fetch_add(&g_xpc_answered, 1);
     xpc_object_t results = xpc_array_create(NULL, 0);
     if (q.want_svcb) add_record(results, q.name, 65, NULL);
     add_record(results, q.name, 28, NULL);
@@ -184,6 +197,7 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
+  if (!rcode) atomic_fetch_add(&g_udp_queries, 1);
   if (!rcode && type == 1 && qclass == 1 && name_len) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;
@@ -198,6 +212,7 @@ static void reply(struct Query* q) {
     }
   }
   out[7] = (uint8_t)count;
+  if (count) atomic_fetch_add(&g_udp_answered, 1);
   sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
 }
 
@@ -241,6 +256,7 @@ static int serve_queries(void) {
     }
   });
   dispatch_resume(source);
+  fprintf(stderr, "idroid-dns: serving DNS queries at 127.0.0.1:53\n");
   return 1;
 }
 
@@ -639,7 +655,15 @@ static void publish_service(void) {
   memset(&last, 0, sizeof last);
   memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
+  __block long said_xpc = -1, said_udp = -1;
   void (^sync_now)(void) = ^{
+    long xpc = atomic_load(&g_xpc_lookups), udp = atomic_load(&g_udp_queries);
+    if (xpc != said_xpc || udp != said_udp) {
+      said_xpc = xpc;
+      said_udp = udp;
+      fprintf(stderr, "idroid-dns: queries xpc=%ld answered=%ld udp=%ld answered=%ld published=%d\n",
+              xpc, atomic_load(&g_xpc_answered), udp, atomic_load(&g_udp_answered), have);
+    }
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
       return;
@@ -670,6 +694,9 @@ static void publish_service(void) {
     last = now;
     last_dns = dns;
     have = up;
+    // Counts and presence only, no addresses: the log is shared for reports.
+    fprintf(stderr, "idroid-dns: published en0 service up=%d router=%d dns_servers=%zu\n",
+            up, up && now.router.s_addr ? 1 : 0, up ? dns.count + 1 : (size_t)0);
   };
 
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);

@@ -72,3 +72,37 @@ func TestDNSOwnershipAfterCacheFailure(t *testing.T) {
 		}
 	}
 }
+
+// A firmware whose mDNSResponder job is absent, or carries no MachServices
+// dictionary to take com.apple.dnssd.service from, still gets the DNS job:
+// without it the daemon never runs and no log line says why.
+func TestDNSJobWithoutMDNSResponderServices(t *testing.T) {
+	for _, jobs := range []map[string]any{
+		{},
+		{mdnsJobKey: map[string]any{"Label": "com.apple.mDNSResponder"}},
+		{mdnsJobKey: map[string]any{"Label": "com.apple.mDNSResponder", "MachServices": "none"}},
+	} {
+		root := t.TempDir()
+		dns := filepath.Join(root, "usr/libexec/idroid-dns")
+		if err := os.MkdirAll(filepath.Dir(dns), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dns, []byte("fixture"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !ownJobs(root, jobs) {
+			t.Fatal("ownJobs reported no change")
+		}
+		bridge, ok := jobs[dnsJobKey].(map[string]any)
+		if !ok || bridge["Label"] != "dev.idroid.dns" {
+			t.Fatalf("dns job not registered: %v", jobs[dnsJobKey])
+		}
+		// And removing the binary removes the job again, services or none.
+		if err := os.Remove(dns); err != nil {
+			t.Fatal(err)
+		}
+		if !ownJobs(root, jobs) || jobs[dnsJobKey] != nil {
+			t.Fatal("dns job not removed with its binary")
+		}
+	}
+}

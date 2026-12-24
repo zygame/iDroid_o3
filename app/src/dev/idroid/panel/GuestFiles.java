@@ -50,7 +50,7 @@ final class GuestFiles {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            daemons(c, root, "assets/daemons-mac/");
             daemonJobs(c, root, false, null);
             timeZone(root, device);
             registry(c, root);
@@ -70,7 +70,7 @@ final class GuestFiles {
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        daemons(c, root, "assets/daemons/");
         // The HEVC (screen mirroring) and opt-in CarPlay ftvc encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE
@@ -104,6 +104,20 @@ final class GuestFiles {
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+    }
+
+    /**
+     * The bundled daemons into /usr/libexec, said in logcat: fwprep registers the DNS
+     * daemon's job only where its binary is, so a package without it (built without the
+     * iOS SDK) or a copy that failed is otherwise a guest with no DNS and no line saying
+     * why. The count is the package's; the presence is the root's after the copy.
+     */
+    private static void daemons(Context c, File root, String prefix) {
+        int files = copyCached(c, prefix, new File(root, "usr/libexec"));
+        boolean dns = new File(root, "usr/libexec/idroid-dns").isFile();
+        if (files == 0 || !dns) Log.w(TAG, "guest daemons: " + files + " files from " + prefix
+                + ", idroid-dns in root=" + dns);
+        else Log.i(TAG, "guest daemons: " + files + " files, idroid-dns in root");
     }
 
     /**
