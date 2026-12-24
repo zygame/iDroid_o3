@@ -851,7 +851,9 @@ func locationJob() map[string]any {
 }
 
 // Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+// own-v2: a root whose stamp was written while ownJobs still skipped the DNS job
+// for want of an mDNSResponder MachServices dictionary must be checked again.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
@@ -883,6 +885,10 @@ func ensureOwnJobs(root string) error {
 	ownStampPath := filepath.Join(xpcDir, ".launchd.own")
 	wantStamp := ownJobsStamp(root, st)
 	if b, err := os.ReadFile(ownStampPath); err == nil && string(b) == wantStamp && validBinaryPlist(cachePath) {
+		// One line a boot in fwprep-job.log: whether the DNS daemon is there to be
+		// registered at all, which the stamp alone does not say to a log reader.
+		_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+		fmt.Fprintf(os.Stderr, "fwprep: dns job current (own stamp), idroid-dns present=%t\n", dnsErr == nil)
 		return nil
 	}
 	raw, err := os.ReadFile(cachePath)
@@ -924,10 +930,13 @@ func ownJobs(root string, lds map[string]any) bool {
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
-	if err == nil && services != nil {
+	if err == nil {
 		// Started with the system, not by its first DNS-SD request: libc's lookups reach
 		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
-		// en0's service with its server (guest/dns/idroid-dns.c).
+		// en0's service with its server (guest/dns/idroid-dns.c). Registered whether or not
+		// this firmware's mDNSResponder job carries a MachServices dictionary to take the
+		// service from: without the job the daemon never runs and nothing says so, which
+		// is indistinguishable in a log from a daemon that runs and fails.
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
@@ -936,13 +945,22 @@ func ownJobs(root string, lds map[string]any) bool {
 			"RunAtLoad":        true,
 			"KeepAlive":        true,
 		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
-		delete(services, service)
+		changed = changed || (services != nil && services[service] != nil) || !reflect.DeepEqual(lds[dnsJobKey], job)
+		if services != nil {
+			delete(services, service)
+		}
 		lds[dnsJobKey] = job
-	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: dns job registered (idroid-dns present, mDNSResponder services present=%t)\n",
+			services != nil)
+	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil {
 		delete(lds, dnsJobKey)
-		services[service] = true
+		if services != nil {
+			services[service] = true
+		}
 		changed = true
+		fmt.Fprintf(os.Stderr, "fwprep: dns job removed (no idroid-dns)\n")
+	} else if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot stat idroid-dns: %v\n", err)
 	}
 	// The location daemon (guest/location), where the app has put it there: it runs from the
 	// start and is started again unless it ended by itself (an iOS without the interface it

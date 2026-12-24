@@ -40,6 +40,10 @@ func syncWifiService(root string, enable bool) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// Said in fwprep-job.log: without preferences.plist there is no
+			// dev.idroid.en0 service for configd to elect, and a silent no-op
+			// here looks exactly like a registration that worked.
+			fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: no %s yet\n", scPrefsRelPath)
 			return nil
 		}
 		return err
@@ -63,15 +67,18 @@ func syncWifiService(root string, enable bool) error {
 	}
 	curSet, _ := doc["CurrentSet"].(string)
 	if !strings.HasPrefix(curSet, "/Sets/") {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: CurrentSet %q\n", curSet)
 		return nil
 	}
 	setID := strings.TrimPrefix(curSet, "/Sets/")
 	if setID == "" {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: empty CurrentSet\n")
 		return nil
 	}
 	sets, _ := doc["Sets"].(map[string]any)
 	set, _ := sets[setID].(map[string]any)
 	if set == nil {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: no set %q\n", setID)
 		return nil
 	}
 
@@ -202,6 +209,9 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	if !changed {
+		if enable {
+			fmt.Fprintf(os.Stderr, "fwprep: wifi service %s current\n", wifiServiceID)
+		}
 		return nil
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -212,7 +222,12 @@ func syncWifiService(root string, enable bool) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	if err := writeFileAtomicMode(path, out, st.Mode().Perm()); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "fwprep: wifi service %s %s\n", wifiServiceID,
+		map[bool]string{true: "registered", false: "removed"}[enable])
+	return nil
 }
 
 // primaryServiceProxies returns the Proxies dictionary of the first real en0

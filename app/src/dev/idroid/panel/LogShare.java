@@ -48,6 +48,7 @@ final class LogShare {
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
