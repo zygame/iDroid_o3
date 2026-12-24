@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Private class layouts, stream properties and callback signatures were
 // observed at the provider boundary on the iPhone14,7 guest.
+//
+// The camera-provider log lines below (module load, ISPCaptureDeviceCreate
+// entry, per-lens skips, the valid-stream count and return value, and the
+// guest device open) are source only until this file is rebuilt with an iOS
+// SDK (scripts/build-camera.sh) and the new ISP.mediacapture is packaged: a
+// build machine without that SDK ships the previous provider binary, which
+// has none of these lines. Their absence in a guest log therefore says
+// nothing about whether cameracaptured called the provider.
 #include <Accelerate/Accelerate.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CMFormatDescription.h>
@@ -13,6 +21,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -679,6 +688,10 @@ static int start_stream(CFTypeRef stream) {
   }
   bool hasStillOutput;
   if (!stream_outputs(state->properties, &hasStillOutput, true).count) {
+    fprintf(stderr,
+            "camera-provider start %s: no enabled output with a handler and "
+            "pool, returning -12780 without opening the guest device\n",
+            state->device ? state->device : "(none)");
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
@@ -689,11 +702,17 @@ static int start_stream(CFTypeRef stream) {
 
   int fd = open(device, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
-    perror("camera-provider open");
+    int openErrno = errno;
+    fprintf(stderr, "camera-provider open %s failed: errno %d (%s), returning -12780\n",
+            device, openErrno, strerror(openErrno));
     return -12780;
   }
+  fprintf(stderr, "camera-provider open %s ok (fd %d)\n", device, fd);
   int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (control < 0) {
+    int dupErrno = errno;
+    fprintf(stderr, "camera-provider dup of %s failed: errno %d (%s), returning -12780\n",
+            device, dupErrno, strerror(dupErrno));
     close(fd);
     return -12780;
   }
@@ -792,13 +811,26 @@ static const struct Table dev_table = {NULL, &dev_base, device_methods};
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
   (void)deviceID;
+  // Every lens this skips is a stream the guest never opens, so the Android
+  // side sees no connection at all: say which lens and why, and end with the
+  // valid-stream count and the return value. No entry line at all means this
+  // provider was not loaded or not called (or is the previous binary: see the
+  // note at the top of this file).
+  fprintf(stderr, "camera-provider ISPCaptureDeviceCreate entered\n");
   NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
       @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
   NSMutableArray *streams = [NSMutableArray array];
   NSArray *devices = profile[@"AVCaptureDevices"];
+  fprintf(stderr,
+          "camera-provider profile D27/AVCaptureSession.plist %s, %lu devices\n",
+          profile ? "read" : "unreadable or missing",
+          (unsigned long)devices.count);
   for (NSDictionary *device in devices) {
     NSString *name = device[@"uniqueName"];
-    if (![name isKindOfClass:[NSString class]]) continue;
+    if (![name isKindOfClass:[NSString class]]) {
+      fprintf(stderr, "camera-provider skip device: uniqueName is not a string\n");
+      continue;
+    }
     // fwprep names each prepared device's stream; a profile prepared before it did, by name.
     int kind = [device[@"iDroidStream"] intValue];
     if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
@@ -806,7 +838,12 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
                      : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
-    if (!path) continue;
+    if (!path) {
+      fprintf(stderr,
+              "camera-provider skip \"%s\": iDroidStream %d names no guest device\n",
+              name.UTF8String, kind);
+      continue;
+    }
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
@@ -814,10 +851,20 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
-    if (!format) continue;
+    if (!format) {
+      fprintf(stderr,
+              "camera-provider skip \"%s\": %lu FigCaptureStreamFormats, want exactly 1\n",
+              name.UTF8String, (unsigned long)formats.count);
+      continue;
+    }
     CFTypeRef stream = NULL;
     int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);
-    if (err) return err;
+    if (err) {
+      fprintf(stderr,
+              "camera-provider create stream for \"%s\" failed: %d, %lu valid streams so far\n",
+              name.UTF8String, err, (unsigned long)streams.count);
+      return err;
+    }
     struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
     pthread_mutex_init(&state->lock, NULL);
     pthread_cond_init(&state->done, NULL);
@@ -831,15 +878,30 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     [streams addObject:(id)stream];
     CFRelease(stream);
+    fprintf(stderr,
+            "camera-provider stream \"%s\": kind %d, %s, port %s, %dx%d, "
+            "1 FigCaptureStreamFormat\n",
+            name.UTF8String, kind, path, port.UTF8String, state->width,
+            state->height);
   }
-  if (!streams.count) return -12780;
+  if (!streams.count) {
+    fprintf(stderr,
+            "camera-provider ISPCaptureDeviceCreate: 0 valid streams of %lu "
+            "devices, returning -12780\n",
+            (unsigned long)devices.count);
+    return -12780;
+  }
   int err = CMDerivedObjectCreate(alloc, &dev_table, FigCaptureDeviceGetClassID(), out);
   if (!err)
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
-  fprintf(stderr, "camera-provider create %d\n", err);
+  fprintf(stderr,
+          "camera-provider ISPCaptureDeviceCreate: %lu valid streams, "
+          "returning %d\n",
+          (unsigned long)streams.count, err);
   return err;
 }
 
 __attribute__((constructor)) static void registerCameraEncoder(void) {
+  fprintf(stderr, "camera-provider module loaded\n");
   registerVideoEncoder(kCMVideoCodecType_H264, nil);
 }

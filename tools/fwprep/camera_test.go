@@ -598,9 +598,10 @@ func TestCameraBoardProfile(t *testing.T) {
 }
 
 // Where CMCapture.framework carries several boards' profiles, the root's own
-// board (the identity's target_type) is the one configured, not the first
-// directory in name order.
-func TestCameraProfilePathBoardIdentity(t *testing.T) {
+// board (the identity's target_type, else its board V68AP, else the machine's
+// known board) is the one configured, never the first directory in name
+// order; without an identity naming a board, several candidates are an error.
+func TestCameraProfileSelectionBoardIdentity(t *testing.T) {
 	root := t.TempDir()
 	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
 	for _, board := range []string{"A00", "V68"} {
@@ -611,18 +612,176 @@ func TestCameraProfilePathBoardIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := cameraProfilePath(root); !strings.Contains(got, "/A00/") {
-		t.Fatalf("without an identity, profile = %s, want the first board's", got)
+	if _, err := selectCameraProfile(root); err == nil ||
+		!strings.Contains(err.Error(), "A00") || !strings.Contains(err.Error(), "V68") {
+		t.Fatalf("without an identity, selection error = %v, want the candidates named", err)
 	}
 	dir := filepath.Join(root, registryDir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
+	for _, identity := range []string{
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n",
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=\n",
+		"machine=iPhone19,4\nboard=\ntarget_type=\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(identity), 0644); err != nil {
+			t.Fatal(err)
+		}
+		choice, err := selectCameraProfile(root)
+		if err != nil || choice.board != "V68" || !strings.Contains(choice.path, "/V68/") {
+			t.Fatalf("identity %q: choice = %+v, error %v, want V68's profile", identity, choice, err)
+		}
+	}
+	// An identity naming a board the framework does not carry is an error
+	// naming the candidates, not a fall back to another board.
 	if err := os.WriteFile(filepath.Join(dir, identityFile),
 		[]byte("machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if got := cameraProfilePath(root); !strings.Contains(got, "/V68/") {
-		t.Fatalf("with a V68 identity, profile = %s, want V68's", got)
+	if err := os.RemoveAll(filepath.Join(framework, "V68")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selectCameraProfile(root); err == nil || !strings.Contains(err.Error(), "A00") {
+		t.Fatalf("with the V68 profile missing, selection error = %v, want the candidates named", err)
+	}
+}
+
+// A Duo root whose framework also carries an iPad's J310 profile and the D27
+// copy an earlier boot made: both boots configure the V68 profile from its
+// .idroid-original, refresh the D27 copy from it, and leave J310 alone. The
+// D27 copy is poisoned between boots: a boot that read it as its source, or
+// settled on J310, would fail or leave it poisoned.
+func TestCameraDuoProfileAmongCandidates(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	profile := func(board string, names ...string) string {
+		path := filepath.Join(framework, board, "AVCaptureSession.plist")
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		var devices []any
+		for _, name := range names {
+			devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}})
+		}
+		if err := writePlist(path, map[string]any{"AVCaptureDevices": devices}); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	v68 := profile("V68", "Back Camera", "Front Camera")
+	j310 := profile("J310", "Back Camera", "Front Ultra Wide Camera")
+	d27 := filepath.Join(root, cameraProfile)
+	if err := os.MkdirAll(filepath.Dir(d27), 0755); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) []byte {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	v68Original, j310Original := read(v68), read(j310)
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, registryDir, identityFile),
+		[]byte("machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps,
+		[]byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := os.WriteFile(d27, []byte("old D27 copy, not a plist"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatalf("boot %d: %v", boot, err)
+		}
+		if !bytes.Equal(read(v68+".idroid-original"), v68Original) {
+			t.Fatalf("boot %d: the V68 original was not kept", boot)
+		}
+		if !bytes.Equal(read(d27), read(v68)) {
+			t.Fatalf("boot %d: the D27 copy is not the configured V68 profile", boot)
+		}
+		if !bytes.Equal(read(j310), j310Original) {
+			t.Fatalf("boot %d: the J310 profile was overwritten", boot)
+		}
+		if _, err := os.Stat(j310 + ".idroid-original"); !os.IsNotExist(err) {
+			t.Fatalf("boot %d: a J310 original was made, so J310 was the source", boot)
+		}
+	}
+}
+
+// Several board profiles and no identity naming one (or an identity naming a
+// board that is not there): the command fails naming the candidates and
+// overwrites nothing, so the previous boot's camera files stay usable.
+func TestCameraAmbiguousProfileOverwritesNothing(t *testing.T) {
+	for _, identity := range []string{"", "machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"} {
+		root := t.TempDir()
+		framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+		var paths []string
+		for _, board := range []string{"J310", "V68"} {
+			path := filepath.Join(framework, board, "AVCaptureSession.plist")
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(board+" profile"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, path)
+		}
+		if identity != "" {
+			// The identity names V68; take its profile away so only J310 (and
+			// no D27 copy) remains for it to wrongly fall back to.
+			if err := os.RemoveAll(filepath.Join(framework, "V68")); err != nil {
+				t.Fatal(err)
+			}
+			paths = paths[:1]
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(identity), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		module := filepath.Join(t.TempDir(), "provider")
+		caps := filepath.Join(t.TempDir(), "caps.json")
+		if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072}}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		err := cameraCmd([]string{root, module, caps})
+		if err == nil || !strings.Contains(err.Error(), "J310") {
+			t.Fatalf("identity %q: error = %v, want the candidates named", identity, err)
+		}
+		for _, path := range paths {
+			b, err := os.ReadFile(path)
+			if err != nil || !strings.HasSuffix(string(b), " profile") {
+				t.Fatalf("identity %q: %s = %q, error %v: overwritten", identity, path, b, err)
+			}
+			if _, err := os.Stat(path + ".idroid-original"); !os.IsNotExist(err) {
+				t.Fatalf("identity %q: an original was made beside %s", identity, path)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")); !os.IsNotExist(err) {
+			t.Fatalf("identity %q: the provider was installed despite the ambiguity", identity)
+		}
 	}
 }
