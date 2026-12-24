@@ -55,11 +55,14 @@ final class LogShare {
                     + ", publisher lock " + NetworkSummary.publisherLock(new File(home, "network-dns.lock")) + ")"
                     + "\n- idroid-dns in root: "
                     + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    + "\n- DNS daemon evidence: "
+                    + NetworkSummary.daemonEvidence(new File(home, "ikernel.log"))
                     // Only a check the user ran and consented to (Settings): collecting
                     // logs must not itself send the guest to example.com.
                     + "\n- Last guest network check (en0/libc DNS/HTTPS): "
                     + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
+                    + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
@@ -68,6 +71,29 @@ final class LogShare {
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
+    }
+
+    // How often the capture daemon started and how it ended, counted from the
+    // same ikernel.log tail the archive carries: a black camera with no start
+    // is a launch problem, starts with a brk each is a crash loop, and one
+    // start with no exit means it is up and the session never connected.
+    static String cameraDaemonCounts(File log) {
+        if (!log.isFile()) return "no ikernel.log";
+        int starts = 0, crashes = 0, ended = 0;
+        try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
+            long from = Math.max(0, in.length() - LOG_TAIL);
+            in.seek(from);
+            byte[] buf = new byte[(int) (in.length() - from)];
+            in.readFully(buf);
+            for (String line : new String(buf, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                if (line.contains("cameracaptured start pid")) starts++;
+                else if (line.contains("guest breakpoint (brk) (/usr/libexec/cameracaptured")) crashes++;
+                else if (line.contains("(/usr/libexec/cameracaptured") && line.contains("ended")) ended++;
+            }
+        } catch (IOException ignored) {
+            return "unreadable ikernel.log";
+        }
+        return starts + " starts, " + crashes + " brk crashes, " + ended + " other exits";
     }
 
     private static int thermalStatus(Context c) {

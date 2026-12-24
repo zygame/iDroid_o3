@@ -45,6 +45,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private final File lockFile;
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
+    private boolean lockWarned;
     private Network defaultNetwork;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
     private final HashMap<Network, NetworkCapabilities> capabilities = new HashMap<>();
@@ -97,12 +98,25 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             publisherLock = ch.tryLock();
             if (publisherLock == null) {
                 releaseLock();
-                Log.w("iDroid", "Cannot lock network-dns.lock: already held");
+                if (!lockWarned) Log.w("iDroid", "Cannot lock network-dns.lock: already held");
+                lockWarned = true;
+            } else {
+                lockWarned = false;
             }
         } catch (IOException | RuntimeException e) {
             releaseLock();
-            Log.w("iDroid", "Cannot lock network-dns.lock", e);
+            if (!lockWarned) Log.w("iDroid", "Cannot lock network-dns.lock", e);
+            lockWarned = true;
         }
+    }
+
+    // The kernel trusts the published DNS list only while this lock is held
+    // (dns_publisher_alive), so a publisher that failed to take it once must
+    // not stay untrusted for the life of the process: every refresh and every
+    // boot retries. The lock file itself is never stale -- the OS drops the
+    // lock when its holder exits, however old the file looks.
+    private void ensureLock() {
+        if (publisherLock == null) acquireLock();
     }
 
     private void releaseLock() {
@@ -118,7 +132,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     static synchronized void start(Context context, File home) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
-        if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
+        if (cm == null) return;
+        if (current != null && current.file.getParentFile().equals(home)) {
+            // A later boot beside the same publisher: re-take a lock that
+            // failed the first time and re-confirm the publication, so the
+            // guest is not left with a list the kernel will not trust.
+            current.ensureLock();
+            current.refreshAll();
+            return;
+        }
         try {
             if (current != null) {
                 try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
@@ -127,6 +149,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             current = new NetworkLink(cm, home);
             current.defaultNetwork = cm.getActiveNetwork();
+            // Lock before publishing: a list written before the lock is held
+            // is one the kernel reads as a dead publisher's stale snapshot.
+            current.acquireLock();
             cm.registerDefaultNetworkCallback(current);
             NetworkRequest vpnReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -134,7 +159,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     .build();
             cm.registerNetworkCallback(vpnReq, current.vpnCallback);
             current.refreshAll();
-            current.acquireLock();
         } catch (RuntimeException e) {
             if (current != null) {
                 try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
@@ -320,6 +344,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
+        ensureLock();
         List<LinkSnapshot> snapshots = collectOrderedLinkProperties();
         List<LinkProperties> allProps = new ArrayList<>();
         for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
@@ -406,7 +431,14 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             // staging write. Compare the file itself: absence is not an empty policy.
             try {
                 if (Files.isRegularFile(dns.toPath(), LinkOption.NOFOLLOW_LINKS) && dns.length() == next.length
-                        && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) return;
+                        && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) {
+                    // Unchanged list, same inode (no rename for watchers to
+                    // churn on), but say when it was last confirmed: an
+                    // untouched mtime read as a publisher dead since the
+                    // list last changed, days before the boot beside it.
+                    dns.setLastModified(System.currentTimeMillis());
+                    return;
+                }
             } catch (IOException ignored) {
                 // An unreadable publication still needs replacing.
             }
