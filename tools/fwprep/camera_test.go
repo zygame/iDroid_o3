@@ -976,3 +976,25 @@ func TestProviderSlices(t *testing.T) {
 		t.Fatalf("not Mach-O = %v", got)
 	}
 }
+
+func TestProviderLogLines(t *testing.T) {
+	// The shipped pre-1502 binary's strings: create/open/stopped only, so a
+	// guest log without module-loaded says nothing about the load.
+	old := []byte("camera-provider create %d\x00camera-provider open\x00" +
+		"camera-provider stopped after %d frames\x00")
+	if got := providerLogLines(old); !reflect.DeepEqual(got,
+		[]string{"create", "open", "stopped"}) {
+		t.Fatalf("old provider = %v", got)
+	}
+	rebuilt := []byte("camera-provider module loaded\x00" +
+		"camera-provider ISPCaptureDeviceCreate entered\x00" +
+		"camera-provider open %s ok (fd %d)\x00" +
+		"camera-provider stopped after %d frames\x00")
+	if got := providerLogLines(rebuilt); !reflect.DeepEqual(got,
+		[]string{"open", "stopped", "module-loaded", "create-entered"}) {
+		t.Fatalf("rebuilt provider = %v", got)
+	}
+	if got := providerLogLines([]byte("new provider")); len(got) != 0 {
+		t.Fatalf("unknown provider = %v", got)
+	}
+}
