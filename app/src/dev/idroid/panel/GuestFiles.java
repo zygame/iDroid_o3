@@ -46,17 +46,18 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+            boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root, false, null);
+            daemons(c, root, "assets/daemons-mac/");
+            daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
             return;
         }
-        if (device.importOnly()) {
+        if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
             timeZone(root, device);
@@ -64,14 +65,14 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false, null);
+            daemonJobs(c, root, false, null, null);
             registry(c, root);
             return;
         }
-        if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
+        if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        // The HEVC (screen mirroring) and opt-in CarPlay ftvc encoders in H264H7.videoencoder.
+        daemons(c, root, "assets/daemons/");
+        // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE
                 ? copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) : 0;
@@ -79,12 +80,14 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
+        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
-                device == Device.PHONE ? (islandFill ? "yes" : "no") : null);
+                device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
+                device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
         if (!jobsReady && CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
@@ -104,6 +107,20 @@ final class GuestFiles {
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+    }
+
+    /**
+     * The bundled daemons into /usr/libexec, said in logcat: fwprep registers the DNS
+     * daemon's job only where its binary is, so a package without it (built without the
+     * iOS SDK) or a copy that failed is otherwise a guest with no DNS and no line saying
+     * why. The count is the package's; the presence is the root's after the copy.
+     */
+    private static void daemons(Context c, File root, String prefix) {
+        int files = copyCached(c, prefix, new File(root, "usr/libexec"));
+        boolean dns = new File(root, "usr/libexec/idroid-dns").isFile();
+        if (files == 0 || !dns) Log.w(TAG, "guest daemons: " + files + " files from " + prefix
+                + ", idroid-dns in root=" + dns);
+        else Log.i(TAG, "guest daemons: " + files + " files, idroid-dns in root");
     }
 
     /**
@@ -313,10 +330,18 @@ final class GuestFiles {
         }
     }
 
+    /** The fwprep camera command, or why there is none; and whether its lens inventory is this boot's. */
+    static final class CameraCommand {
+        ProcessBuilder builder; // null where preparation is skipped
+        boolean staleInventory; // the last boot's inventory, Camera2 having none this boot
+        String skip;            // why builder is null
+    }
+
     // A transient Camera2 failure leaves the installed ISP usable. Rebuild its profile
     // with the last lens inventory so a microphone setting change still takes effect.
-    static ProcessBuilder cameraCommand(File fwprep, File root, File provider, File inventory,
-                                        org.json.JSONObject lenses, boolean microphone) throws IOException {
+    static CameraCommand cameraCommand(File fwprep, File root, File provider, File inventory,
+                                       org.json.JSONObject lenses, boolean microphone) throws IOException {
+        CameraCommand command = new CameraCommand();
         android.util.AtomicFile file = new android.util.AtomicFile(inventory);
         if (lenses != null && lenses.length() != 0) {
             FileOutputStream out = file.startWrite();
@@ -327,44 +352,120 @@ final class GuestFiles {
                 file.failWrite(out);
                 throw e;
             }
-        } else if (!new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile()
-                || !inventory.isFile()) {
-            return null;
+        } else {
+            boolean installed = new File(root, "System/Library/MediaCapture/ISP.mediacapture").isFile();
+            if (!installed || !inventory.isFile()) {
+                command.skip = "no lens inventory this boot and "
+                        + (!installed && !inventory.isFile() ? "no provider installed yet and no saved inventory"
+                           : !installed ? "no provider installed yet" : "no saved inventory");
+                return command;
+            }
+            command.staleInventory = true;
         }
-        ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+        command.builder = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                 provider.getPath(), inventory.getPath());
-        if (microphone) camera.command().add("-microphone");
-        return camera;
+        if (microphone) command.builder.command().add("-microphone");
+        return command;
     }
 
+    /**
+     * The camera preparation, said whole in one summary line (logcat, and the head and
+     * tail of fwprep-camera.log): this boot's run id, what the package carried, what
+     * Camera2 reported, whether the inventory fwprep got was this boot's or a stale
+     * one, why preparation stopped early where it did, and the fwprep exit code. A
+     * black guest camera with only "paused, no stream" left every one of those
+     * indistinguishable, and an old fwprep-camera.log read as this boot's.
+     */
     private static void camera(Context c, File root) {
-        File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copyCached(c, "assets/camera/", staging) == 0) return;
-        org.json.JSONObject lenses = null;
-        try {
-            lenses = CameraLink.capabilities(c);
-            if (lenses.length() != 0) {
-                c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                        .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
-            }
-        } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
-            Log.w(TAG, "Cannot refresh camera inventory", e);
+        String run = System.currentTimeMillis() + "-"
+                + Integer.toHexString((int) (System.nanoTime() & 0xffff));
+        // Beside the root (files/duo/ on an iPhone Duo), where LogShare collects
+        // the other fwprep logs from: in files/ itself it never reached a log
+        // archive, so a failed preparation was indistinguishable from success.
+        File logFile = new File(root.getParentFile() != null ? root.getParentFile() : c.getFilesDir(),
+                "fwprep-camera.log");
+        int assets = -1;
+        long staged = -1;
+        String lenses = "unavailable", inventory = "none", fwprep = "not run", result = "failed";
+        try (FileOutputStream out = new FileOutputStream(logFile)) {
+            out.write(("camera preparation run=" + run + " started\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "Camera preparation run=" + run + ": cannot write " + logFile, e);
         }
         try {
-            ProcessBuilder camera = cameraCommand(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"),
-                    root, new File(staging, "ISP.mediacapture"), new File(c.getFilesDir(), "camera-capabilities.json"),
-                    lenses, MicLink.available(c));
-            if (camera == null) return;
-            Process p = camera.redirectErrorStream(true)
-                    .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
+            File staging = new File(c.getFilesDir(), "camera-provider");
+            assets = copyCached(c, "assets/camera/", staging);
+            File provider = new File(staging, "ISP.mediacapture");
+            staged = provider.isFile() ? provider.length() : -1;
+            Log.i(TAG, "Camera preparation run=" + run + ": assets/camera copied " + assets
+                    + " files, staged provider " + (staged < 0 ? "missing" : staged + " bytes"));
+            if (assets == 0) {
+                result = "skipped: no camera provider in this build";
+                return;
+            }
+            org.json.JSONObject found = null;
+            try {
+                found = CameraLink.capabilities(c);
+                if (found.length() != 0) {
+                    c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                            .putBoolean(CameraLink.HAS_WIDE, found.has(CameraLink.ULTRA_WIDE)).apply();
+                }
+            } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException
+                    | SecurityException e) {
+                Log.w(TAG, "Camera preparation run=" + run + ": cannot refresh camera inventory", e);
+            }
+            if (found != null) {
+                StringBuilder names = new StringBuilder();
+                for (java.util.Iterator<String> keys = found.keys(); keys.hasNext(); ) {
+                    if (names.length() != 0) names.append(", ");
+                    names.append(keys.next());
+                }
+                lenses = found.length() + " [" + names + "]";
+            }
+            Log.i(TAG, "Camera inventory run=" + run + ": " + lenses
+                    + (found == null ? "" : " " + found));
+            boolean microphone = MicLink.available(c);
+            CameraCommand command = cameraCommand(
+                    new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"),
+                    root, provider, new File(c.getFilesDir(), "camera-capabilities.json"),
+                    found, microphone);
+            if (command.builder == null) {
+                result = "skipped: " + command.skip;
+                return;
+            }
+            inventory = command.staleInventory ? "stale (saved from an earlier boot)" : "fresh";
+            Log.i(TAG, "Camera preparation run=" + run + ": running fwprep camera with "
+                    + inventory + " inventory, microphone=" + microphone);
+            Process p = command.builder.redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile)).start();
             if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
-                Log.w(TAG, "Camera preparation timed out");
-            } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
+                fwprep = "timed out after 30s, killed";
+                result = "failed: fwprep camera timed out";
+            } else {
+                fwprep = "exit " + p.exitValue();
+                result = p.exitValue() == 0 ? "done" : "failed: fwprep camera exit " + p.exitValue();
+            }
         } catch (IOException | SecurityException e) {
-            Log.w(TAG, "Cannot prepare camera", e);
+            fwprep = fwprep.equals("not run") ? "failed to start" : fwprep;
+            result = "failed: " + e;
+            Log.w(TAG, "Camera preparation run=" + run + ": cannot prepare camera", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            result = "failed: interrupted waiting for fwprep camera";
+        } finally {
+            String summary = "Camera preparation run=" + run + " summary: assets=" + assets
+                    + " stagedProviderBytes=" + staged + " camera2Lenses=" + lenses
+                    + " inventory=" + inventory + " fwprep=" + fwprep + " result=" + result
+                    + " (fwprep-camera.log)";
+            if (result.equals("done")) Log.i(TAG, summary);
+            else Log.w(TAG, summary);
+            try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+                out.write((summary + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                Log.w(TAG, "Camera preparation run=" + run + ": cannot append to " + logFile, e);
+            }
         }
     }
 
@@ -467,7 +568,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill) {
+    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill, String lockScreen) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
@@ -483,6 +584,10 @@ final class GuestFiles {
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);
+            }
+            if (lockScreen != null) {
+                command.add("-lockscreen");
+                command.add(lockScreen);
             }
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
@@ -541,6 +646,18 @@ final class GuestFiles {
      */
     static int copy(Context c, String prefix, File to) {
         return copy(c, prefix, to, false);
+    }
+
+    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
+    private static void cellular(Context c, File root) {
+        boolean on = CellularLink.optedIn(c);
+        File daemon = new File(root, "usr/libexec/idroid-cellular");
+        // SpringBoard keeps what the daemon published, and would show it again before there is
+        // anything newer, or for good once the daemon is gone.
+        if (on || daemon.exists())
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
+        else daemon.delete();
     }
 
     /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */

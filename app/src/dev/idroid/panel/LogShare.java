@@ -32,7 +32,7 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log", "fwprep-camera.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
@@ -45,9 +45,20 @@ final class LogShare {
         return archive(LogProvider.dir(c), out -> {
             Device guest = Device.current(c);
             File home = guest.home(c);
+            long now = System.currentTimeMillis();
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + " (network-v4 written " + NetworkSummary.writtenAgo(new File(home, "network-v4"), now) + ")"
+                    + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
+                    + " (network-dns written " + NetworkSummary.writtenAgo(new File(home, "network-dns"), now)
+                    + ", publisher lock " + NetworkSummary.publisherLock(new File(home, "network-dns.lock")) + ")"
+                    + "\n- idroid-dns in root: "
+                    + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    // Only a check the user ran and consented to (Settings): collecting
+                    // logs must not itself send the guest to example.com.
+                    + "\n- Last guest network check (en0/libc DNS/HTTPS): "
+                    + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));

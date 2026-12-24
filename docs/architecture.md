@@ -55,7 +55,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    downloads the IPSW members it needs (the device tree, the System volume, the OS cryptex
    and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
-   phone).
+   phone). For the Apple TV, which has no IPSW, it downloads the whole OTA update
+   ([tvOS](tvos.md)).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
    cryptex into the root directory, and the App cryptex (Safari's settings pane and its
@@ -91,7 +92,10 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
    directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
-   with `-lockscreen` / `IDROID_LOCKSCREEN=1`), and the sparse APFS disk image formatted by
+   with `-lockscreen` / `IDROID_LOCKSCREEN=1`, or at boot prep from the app's Lock Screen
+   setting via `fwprep job -lockscreen`, which also presses the guest side button on
+   leaving/returning; there is no guest passcode, so it is not protection), and the
+   sparse APFS disk image formatted by
    the firmware's own `newfs_apfs` (what `/dev/disk0s1` reads as for boot-time `fsck`; the
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
@@ -214,7 +218,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   every phone, which it does not do with a swipe up from the bottom. Before Android 14 the
   edge is the one the panel saw the touch come down at before Android took it. The whole
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
-  forward) does not reach it.
+  forward) does not reach it, unless **Right-edge back gesture goes Home** is turned off
+  (iPhone only).
   macOS uses native touchscreen input by default, including app-supported multi-finger
   gestures. Choose a mode under **Settings → Navigation and input → macOS touch input**
   or hold the pointer button on the key bar. **Touch as mouse** positions the cursor
@@ -279,6 +284,22 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   standard Android button positions, extra positions as observed, and wheel axes
   reported by the device. The panel never turns mouse input
   into touches; iOS handles the pointer and clicks.
+- **Stylus.** What an Android stylus means is decided in one place, `PenState` (plain Java,
+  `tests/android/PenStateTest.java`); `PanelView` feeds it the pen's samples and carries out
+  what it says. Nothing in it is particular to one brand of pen: it reads Android's stylus
+  tool types, buttons and axes. On the iPad the pen is an Apple Pencil: `PanelLink.stylus`
+  samples (pressure, tilt, azimuth, hovering, eraser) become the panel's stylus digitizer
+  events, and a click of the pen's button is the Pencil's double-tap: stylus phase 7, which
+  ikernel sends from the Pencil's service as a generic gesture tap (`pencil_tap_from_host`,
+  began and ended in one event, as backboardd drops one with no phase), for UIKit's
+  `UIPencilInteraction`. The iPhone and the Mac take no Pencil, so the pen is a mouse there:
+  hovering puts the pointer where the pen is (an absolute pointer report), the tip is a touch
+  on the iPhone and the left button on the Mac, and a click of the pen's button, or a stroke
+  begun with it held, is a right click. iOS on an iPhone draws a pointer only for a connected
+  mouse, so the pen joins `MouseState` as a mouse of its own when first used
+  (`MouseState.Device.pen`, which takes no pointer capture), and ikernel moves the pointer of
+  the first connected mouse (`pointer_service`), holding its reports until backboardd has
+  opened that mouse, as a mouse's own reports are held, so the pen's first click is not lost.
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.
@@ -335,6 +356,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
   the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
   which answers as the user allowed each of them.
+- **Mobile signal (`CellularLink.java`).** iOS has no baseband here. Where the user turns this on,
+  the phone's SIM cards (signal bars, carrier, network type) go over the battery link while
+  iDroid is in front, and `idroid-cellular` (`guest/cellular`) waits for each report in
+  `net.idroid.cellular` and publishes it as an override of iOS's status bar data
+  (SystemStatus's `STStatusBarOverridesStatusDomainPublisher`). Only the status bar and Control
+  Center's header change: CoreTelephony still reports no SIM card. SpringBoard keeps the
+  overrides in `StatusBarOverrides.archive` over a restart, so `GuestFiles` deletes that before
+  each boot, and installs the daemon only while the setting is on.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -582,10 +611,11 @@ The normal default network remains under Android's control. The mDNS
 responder chooses its source per datagram.
 
 The option also restores the phone's CarPlay launch jobs through
-`fwprep job -carplay` and exposes `/dev/idroid-carplay-encoder` to
-`airplayd` so the `H264H7.videoencoder` plug-in registers `ftvc` on
-this boot. The phone's separate HEVC mirroring and camera paths
-continue to use their existing devices.
+`fwprep job -carplay`. The display's encoder does not depend on it: on any
+iPhone boot the kernel exposes `/dev/idroid-carplay-encoder` to `airplayd`
+and the `H264H7.videoencoder` plug-in registers `ftvc` there, which screen
+mirroring uses too when `airplayd` encodes H.264 itself. The phone's separate
+HEVC mirroring and camera paths continue to use their existing devices.
 
 #### Low energy discovery
 
@@ -711,14 +741,26 @@ the app's network access:
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's
-`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc and
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc,
+connect by TCP to the address libc gave, and
 send a single HTTPS HEAD to `https://example.com/` even if libc returns no address.
 URLSession can resolve independently. A lookup taking ten seconds or more still
 ends the check before HTTPS. The session uses no cookies,
 credentials or cache and declines redirects. The site can see the public source IP.
 The guest writes one status byte per stage to a fresh private file beside the
-root through `/dev/idroid-network-report`. The report contains no addresses.
-An absent helper or a missing report leaves the guest status unknown.
+root through `/dev/idroid-network-report`, and one detailed line to its stderr
+(`idroid-network-check:` in `ikernel.log`): the `getaddrinfo` error, the TCP
+errno, and the HTTPS stage's `NSURLError` code and HTTP status, which separate
+Network.framework's name lookup from connecting and from TLS. The report
+contains no addresses. The stage codes and their time are kept beside the root
+(`network-check.last`) and named in a shared log archive's `device.txt`, with
+the published route and DNS files' ages, whether the DNS publisher lock the
+kernel trusts is held, and the size of the `idroid-dns` binary in the root;
+collecting logs never runs the check itself. `idroid-dns` likewise says in
+`ikernel.log` when its proxy state changes (kinds only) and what configd made
+of its published service (the global DNS server count and whether it is the
+primary IPv4 service). An absent helper or a missing report leaves the guest
+status unknown.
 
 To check DNS on a booted test system, build `tests/guest/dnslookup.c` with
 `scripts/build-guest.sh`. Stage `build/guest/dnslookup` under `/usr/local/bin` and use
@@ -768,7 +810,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
-| `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and opt-in CarPlay `ftvc` ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
+| `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and `ftvc` (H.264, AirPlay and CarPlay) ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
@@ -776,6 +818,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
+| `guest/cellular/` | the phone's signal in iOS's status bar, as overrides of its data (`scripts/build-cellular.sh`) |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
 | `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
 | `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`, `scripts/build-installer.sh`) |
