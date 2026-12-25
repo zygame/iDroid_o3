@@ -418,6 +418,7 @@ func TestProxySummary(t *testing.T) {
 		}
 	}
 }
+
 func TestWifiRemoveAcrossSets(t *testing.T) {
 	networkSet := func(withWifi bool) map[string]any {
 		links := map[string]any{
