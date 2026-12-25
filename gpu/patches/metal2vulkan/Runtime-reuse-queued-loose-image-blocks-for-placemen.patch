@@ -48,12 +48,13 @@ Clippy on the runtime for aarch64 shows only the two pre-existing
 warnings. fmt --check shows only pre-existing diffs outside this
 change's hunks.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  crates/metal2vulkan-runtime/src/diag1498.rs |  50 +++++++-
  crates/metal2vulkan-runtime/src/memory.rs   | 125 ++++++++++++++++++--
- crates/metal2vulkan-runtime/src/places.rs   |  73 ++++++++++++
- 3 files changed, 240 insertions(+), 8 deletions(-)
+ crates/metal2vulkan-runtime/src/places.rs   |  72 +++++++++++
+ 3 files changed, 239 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/diag1498.rs b/crates/metal2vulkan-runtime/src/diag1498.rs
 index 76a15848775e2fc8869c83f0758f44edd7b4663d..ccca39a67295a97d7a04b957ff8cf549669aa079 100644
@@ -328,7 +329,7 @@ index ffd4cec2144b918d4fd8041d6e6d145525370592..44f0ae82b13bb50c8273e833747ffa41
      fn loose_pick_takes_the_largest_image_block_under_pressure() {
          let mib = 1024 * 1024;
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..286359456cc302ff650897fb869abe5b4dbc1da0 100644
+index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..520558bcb9f5d16851040d2d7f2fb153ddc7a0b3 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
 @@ -77,6 +77,18 @@ pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
@@ -350,7 +351,7 @@ index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..286359456cc302ff650897fb869abe5b
  /// Returns candidate block indices for `(memory_type, tier)`, ordering active blocks (`live > 0`)
  /// fullest-first before idle reserve blocks (`live == 0`). `Large` blocks are single-tenant and
  /// never share placements.
-@@ -439,6 +451,57 @@ impl Places {
+@@ -439,6 +451,56 @@ impl Places {
          // `image_alloc` is held and `image_blocks` is not: the reclaim takes `image_blocks`
          // alone, in the `image_alloc` -> `image_blocks` order, and frees with no lock held.
          self.reclaim_idle_under_pressure(core);
@@ -366,49 +367,48 @@ index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..286359456cc302ff650897fb869abe5b
 +        }
 +        if let Some((memory, bytes)) = reused {
 +            let mut free = Ranges::new(bytes);
-+            let Some(offset) = free.take_from(len, align, 0) else {
-+                // Unreachable: `bytes >= block_len >= len` and offset 0 meets any alignment.
-+                // The block goes back to the queue rather than leak if it ever happens.
-+                // SAFETY: nothing was bound to `memory` since its give-back.
-+                unsafe {
-+                    core.pool.give_back_loose(Loose::ImageBlock {
-+                        memory,
-+                        bytes,
-+                        memory_type,
-+                        queued_at: 0,
-+                    });
-+                }
-+                return Err(Error::out_of_device_memory());
-+            };
-+            let mut state = lock(&self.image_blocks);
-+            let id = state.next_id;
-+            state.next_id += 1;
-+            // No held-bytes rise: the allocation was never freed, so its gauge never fell.
-+            let mut block = ImagePlaceBlock {
-+                id,
-+                memory_type,
-+                tier,
-+                memory,
-+                len: bytes,
-+                free,
-+                live: 0,
-+                placed: 0,
-+            };
-+            block.count(core, len, true);
-+            state.blocks.push(block);
-+            drop(state);
-+            crate::diag1498::maybe_pool_snapshot(self, "reuse-block");
-+            let place = Place {
-+                kind: PlaceKind::Image(id),
-+                offset,
-+                len,
-+            };
-+            return Ok((place, memory));
++            if let Some(offset) = free.take_from(len, align, 0) {
++                let mut state = lock(&self.image_blocks);
++                let id = state.next_id;
++                state.next_id += 1;
++                // No held-bytes rise: the allocation was never freed, so its gauge never fell.
++                let mut block = ImagePlaceBlock {
++                    id,
++                    memory_type,
++                    tier,
++                    memory,
++                    len: bytes,
++                    free,
++                    live: 0,
++                    placed: 0,
++                };
++                block.count(core, len, true);
++                state.blocks.push(block);
++                drop(state);
++                crate::diag1498::maybe_pool_snapshot(self, "reuse-block");
++                let place = Place {
++                    kind: PlaceKind::Image(id),
++                    offset,
++                    len,
++                };
++                return Ok((place, memory));
++            }
++            // Unreachable: `bytes >= block_len >= len` and offset 0 meets any alignment.
++            // Return the block to the queue and fall through to a fresh allocation.
++            // SAFETY: nothing was bound to `memory` since its give-back.
++            unsafe {
++                core.pool.give_back_loose(Loose::ImageBlock {
++                    memory,
++                    bytes,
++                    memory_type,
++                    queued_at: 0,
++                });
++            }
 +        }
          let allocate = vk::MemoryAllocateInfo::default()
              .allocation_size(block_len)
              .memory_type_index(memory_type);
-@@ -554,6 +617,8 @@ impl Places {
+@@ -554,6 +616,8 @@ impl Places {
                          core.pool.give_back_loose(Loose::ImageBlock {
                              memory: emptied.memory,
                              bytes: emptied.len,
@@ -417,7 +417,7 @@ index 4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e..286359456cc302ff650897fb869abe5b
                          });
                      }
                      crate::diag1498::maybe_pool_snapshot(self, "release-loose");
-@@ -851,6 +916,14 @@ mod image_tier_tests {
+@@ -851,6 +915,14 @@ mod image_tier_tests {
          );
      }
  

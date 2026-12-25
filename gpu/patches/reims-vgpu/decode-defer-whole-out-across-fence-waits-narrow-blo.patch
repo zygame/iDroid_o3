@@ -38,6 +38,7 @@ The diag1498 counts are kept, at the same points, so the next run
 compares against 1498: fence now counts updateFence alone, and
 over-blocked still counts every encoder with an unshaped write.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  92 +++++++++++++---

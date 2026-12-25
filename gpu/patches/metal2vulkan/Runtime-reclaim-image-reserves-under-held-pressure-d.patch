@@ -43,6 +43,7 @@ pre-existing driver-identity lines noted in the diag1498 commit;
 none of its findings is a line this change adds. Clippy on the
 runtime for aarch64 shows only the two pre-existing warnings.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  crates/metal2vulkan-runtime/src/device.rs   |  18 +++

@@ -45,6 +45,7 @@ Tests: whole_out 7/7 and surface_shapes 139/139 serially
 (signal then clear, signal then alias bind, lone encoder at EOF);
 cargo check for aarch64-linux-android (reims-vgpu-c, vulkan).
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 663 +++++++++++++++++-

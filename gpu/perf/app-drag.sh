@@ -72,7 +72,7 @@ h=${size#*x}
 [ "$w" -gt 0 ] && [ "$h" -gt "$w" ] || { echo "Expected portrait dimensions" >&2; exit 1; }
 log() { run-as dev.idroid.o3 "$@" files/gpu-host.log; }
 drag() {
-    dumpsys window | grep mCurrentFocus | grep -qE 'dev[.]idroid[.]panel/(dev[.]idroid[.]panel)?[.]MainActivity' ||
+    dumpsys window | grep mCurrentFocus | grep -qE 'dev[.]idroid[.]o3/(dev[.]idroid[.]panel)?[.]MainActivity' ||
         { echo "iDroid lost focus" >&2; exit 1; }
     input swipe "$1" "$y" "$2" "$y" 850
 }

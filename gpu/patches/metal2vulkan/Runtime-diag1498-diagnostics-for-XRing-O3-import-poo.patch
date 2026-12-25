@@ -34,6 +34,7 @@ Verified: cargo check --target aarch64-linux-android
 diag1498 lines (ALLOWED updated); it still flags the pre-existing
 driver-identity lines of the earlier XRing patches.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |  59 +++++

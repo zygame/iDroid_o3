@@ -138,8 +138,9 @@ final class NetworkSummary {
                 in.readFully(bytes);
             }
             String dns4 = null, resolve4 = null, daemon = null;
-            for (String line : new String(bytes, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
-                String text = line.trim();
+            String[] lines = new String(bytes, java.nio.charset.StandardCharsets.UTF_8).split("\n");
+            for (int idx = length > tail ? 1 : 0; idx < lines.length; idx++) {
+                String text = lines[idx].trim();
                 if (text.length() > 200) continue;
                 boolean printable = true;
                 for (int i = 0; i < text.length(); i++) {
@@ -149,7 +150,7 @@ final class NetworkSummary {
                 if (!printable) continue;
                 if (text.startsWith("ikernel: dns4:")) dns4 = text;
                 else if (text.startsWith("ikernel: resolve4:")) resolve4 = text;
-                else if (text.contains("] idroid-dns:")) daemon = text.substring(text.indexOf("] ") + 2);
+                else if (text.contains("] idroid-dns:")) daemon = text.substring(text.indexOf("] idroid-dns:") + 2);
                 else if (text.startsWith("idroid-dns:")) daemon = text;
             }
             if (dns4 == null && resolve4 == null && daemon == null)

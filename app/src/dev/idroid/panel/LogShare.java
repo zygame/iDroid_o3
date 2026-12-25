@@ -78,11 +78,18 @@ final class LogShare {
     static String cameraDaemonCounts(File log) {
         if (!log.isFile()) return "no ikernel.log";
         try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
-            int length = (int) Math.min(LOG_TAIL, in.length());
-            in.seek(in.length() - length);
+            long total = in.length();
+            int length = (int) Math.min(LOG_TAIL, total);
+            long from = total - length;
+            in.seek(from);
             byte[] buf = new byte[length];
             in.readFully(buf);
-            return CameraEvidence.summarize(new String(buf, java.nio.charset.StandardCharsets.UTF_8));
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            if (from > 0) {
+                int nl = text.indexOf('\n');
+                text = nl >= 0 ? text.substring(nl + 1) : "";
+            }
+            return CameraEvidence.summarize(text);
         } catch (IOException ignored) {
             return "unreadable ikernel.log";
         }

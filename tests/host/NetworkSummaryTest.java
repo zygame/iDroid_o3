@@ -137,15 +137,42 @@ public final class NetworkSummaryTest {
         try {
             Files.write(log.toPath(), ("ikernel: wifi: on\n"
                     + "ikernel: dns4: guest poll publisher=not-held route-match=1 servers=0\n"
-                    + "[pid 42 fd 2] idroid-dns: published en0 service up=1 router=1 dns_servers=2\n"
+                    + "[tag] [pid 42 fd 2] idroid-dns: published en0 service up=1 router=1 dns_servers=2\n"
                     + "ikernel: dns4: guest poll publisher=held route-match=1 servers=1\n"
                     + "ikernel: resolve4: queries=64 answered=60 empty=4 via-android=64 via-udp=0 last=answered\n")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             String evidence = NetworkSummary.daemonEvidence(log);
             if (!evidence.contains("publisher=held") || evidence.contains("not-held")
                     || !evidence.contains("queries=64")
-                    || !evidence.contains("idroid-dns: published en0"))
+                    || !evidence.contains("; idroid-dns: published en0")
+                    || evidence.contains("[pid 42"))
                 throw new AssertionError("daemon evidence: " + evidence);
+            // Log larger than the 1 MiB tail: the partial first line at the seek boundary is skipped.
+            byte[] pad = new byte[(1 << 20) + 128];
+            java.util.Arrays.fill(pad, (byte) 'x');
+            byte[] tail = ("\nikernel: dns4: guest poll publisher=held route-match=1 servers=2\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.io.ByteArrayOutputStream big = new java.io.ByteArrayOutputStream();
+            big.write(pad);
+            big.write("ikernel: dns4: truncated-head".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            big.write(tail);
+            Files.write(log.toPath(), big.toByteArray());
+            String bigEvidence = NetworkSummary.daemonEvidence(log);
+            if (!"ikernel: dns4: guest poll publisher=held route-match=1 servers=2".equals(bigEvidence))
+                throw new AssertionError("truncated tail evidence: " + bigEvidence);
+            // Partial first line that happens to start with the prefix right at the seek boundary.
+            byte[] exactPad = new byte[10];
+            java.util.Arrays.fill(exactPad, (byte) 'a');
+            String boundaryLine = "ikernel: dns4: partial-first-line\n";
+            String goodLine = "ikernel: resolve4: queries=1 answered=1 empty=0 via-android=1 via-udp=0 last=answered\n";
+            byte[] body = (boundaryLine + goodLine).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] full = new byte[(1 << 20) + 10];
+            java.util.Arrays.fill(full, (byte) 'z');
+            System.arraycopy(body, 0, full, full.length - (1 << 20), body.length);
+            Files.write(log.toPath(), full);
+            String boundaryEvidence = NetworkSummary.daemonEvidence(log);
+            if (boundaryEvidence.contains("partial-first-line") || !boundaryEvidence.contains("queries=1"))
+                throw new AssertionError("boundary line not skipped: " + boundaryEvidence);
             Files.write(log.toPath(), "ikernel: wifi: on\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             if (!"none in ikernel.log tail".equals(NetworkSummary.daemonEvidence(log)))
                 throw new AssertionError("no daemon evidence");

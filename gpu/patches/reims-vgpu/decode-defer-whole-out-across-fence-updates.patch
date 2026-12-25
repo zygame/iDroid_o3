@@ -33,6 +33,7 @@ The diag1498 counts stay at the same points for comparison
 diag1498-exempt-update-fence counting exempt lookaheads whose
 encoder held an update the deferral crossed.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 52 +++++++++++++-----

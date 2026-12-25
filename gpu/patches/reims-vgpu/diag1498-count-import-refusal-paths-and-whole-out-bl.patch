@@ -17,6 +17,7 @@ diag1498 snapshot lines on stderr at powers of two and every
 1024 import attempts / 4096 reconciles. The degradation-codes
 register is regenerated.
 
+Upstream-Status: Pending
 Signed-off-by: iDroid <idroid@localhost>
 ---
  .../src/rt_platform/buffer.rs                 | 174 +++++++-

@@ -1364,13 +1364,13 @@ void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp) {
     uint32_t path_offset;
   };
   Addr addrs[34];
+  char names[32][12];
   int n = 0;
   addrs[n++] = {"pc", pc & 0x0000007FFFFFFFFFull, 0, 0};
   addrs[n++] = {"lr", lr & 0x0000007FFFFFFFFFull, 0, 0};
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t pair[2] = {};
     if (!read_guest(fp, pair, sizeof pair)) break;
-    static thread_local char names[32][12];
     snprintf(names[i], sizeof names[i], "frame %d", i);
     addrs[n++] = {names[i], pair[1] & 0x0000007FFFFFFFFFull, 0, 0};
     if (pair[0] <= fp) break;
@@ -1379,9 +1379,12 @@ void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp) {
   const uint64_t base = loader::g_cache.base;
   uint32_t images[2];
   if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  const uint64_t table = base + static_cast<uint64_t>(images[0]);
+  if (table < base) return;
   for (uint32_t i = 0; i < images[1]; ++i) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
-    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    const uint64_t entry = table + static_cast<uint64_t>(i) * sizeof(info);
+    if (entry < table || !read_guest(entry, &info, sizeof info)) return;
     for (int k = 0; k < n; ++k)
       if (info.address <= addrs[k].addr && info.address > addrs[k].image) {
         addrs[k].image = info.address;

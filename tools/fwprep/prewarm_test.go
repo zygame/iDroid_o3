@@ -85,6 +85,9 @@ func TestExportTrieLookup(t *testing.T) {
 		{"_", &trieNode{children: []trieChild{
 			{"FigCapturePreloadShaders", trieSymbol(0x1300)},
 			{"PrewarmThreadSafeSBPs", trieSymbol(0x1200)},
+			{"ExactFit", &trieNode{terminal: append(uleb(0), uleb(0x42)...)}},
+			{"Absolute", &trieNode{terminal: append(uleb(0x02), uleb(0x1200)...)}},
+			{"StubResolver", &trieNode{terminal: append(uleb(exportFlagStubAndResolver), append(uleb(0x1200), uleb(0x1210)...)...)}},
 			{"Reexported", &trieNode{terminal: append(uleb(exportFlagReexport), append(uleb(3), 0)...)}},
 		}}},
 		{"plain", trieSymbol(0x1400)},
@@ -97,6 +100,9 @@ func TestExportTrieLookup(t *testing.T) {
 	}{
 		{"_FigCapturePreloadShaders", 0, 0x1300, true},
 		{"_PrewarmThreadSafeSBPs", 0, 0x1200, true},
+		{"_ExactFit", 0, 0x42, true},
+		{"_Absolute", 0x02, 0x1200, true},
+		{"_StubResolver", exportFlagStubAndResolver, 0x1200, true},
 		{"_Reexported", exportFlagReexport, 3, true},
 		{"plain", 0, 0x1400, true},
 		{"PrewarmThreadSafeSBPs", 0, 0, false},   // the underscore is part of the name
@@ -111,15 +117,31 @@ func TestExportTrieLookup(t *testing.T) {
 				c.name, flags, value, found, c.flags, c.value, c.found)
 		}
 	}
-	// A trie cut short, or pointing outside itself, finds nothing and does not run away.
+	// Exact-fit multi-byte termSize terminal (flags + padded value filling termSize).
+	multiTerm := append(uleb(0), uleb(0x1234)...)
+	for len(multiTerm) < 130 {
+		multiTerm = append(multiTerm, 0)
+	}
+	multiTrie := buildTrie(&trieNode{children: []trieChild{{"_M", &trieNode{terminal: multiTerm}}}})
+	if flags, value, found := exportTrieLookup(multiTrie, "_M"); !found || flags != 0 || value != 0x1234 {
+		t.Errorf("multi-byte termSize lookup = flags %#x, value %#x, found %v; want 0, 0x1234, true",
+			flags, value, found)
+	}
+	// A trie cut short, pointing outside itself, or with a terminal whose value spills past
+	// termSize finds nothing and does not run away.
 	for _, bad := range [][]byte{
 		{},
 		{0},
 		trie[:len(trie)/2],
 		{0, 1, '_', 0, 0xFF, 0xFF, 0x7F}, // a child offset past the end
 		{0xFF, 0xFF, 0xFF, 0xFF, 0x7F},   // a terminal larger than the trie
+		{0, 1, 'a', 0, 5, 1, 0, 0x80, 1}, // value ULEB spills past termSize (node 5: termSize=1, flags=0, value=0x80,0x01)
 	} {
-		if _, _, found := exportTrieLookup(bad, "_PrewarmThreadSafeSBPs"); found {
+		name := "_PrewarmThreadSafeSBPs"
+		if len(bad) == 9 {
+			name = "a"
+		}
+		if _, _, found := exportTrieLookup(bad, name); found {
 			t.Errorf("lookup in % x found a symbol", bad)
 		}
 	}
@@ -324,5 +346,80 @@ func TestSkipDuoShaderPrewarm(t *testing.T) {
 	skipDuoShaderPrewarm(t.TempDir())
 	if len(lines) != 0 {
 		t.Errorf("no cache logged %q", lines)
+	}
+
+	// Re-export (0x08), absolute (0x02), and stub+resolver (0x10) entries must not be accepted
+	// as regular PrewarmThreadSafeSBPs definitions.
+	for _, tc := range []struct {
+		label string
+		flags uint64
+		value uint64
+	}{
+		{"reexport", exportFlagReexport, prewarmSymbolOff},
+		{"absolute", 0x02, prewarmSymbolOff},
+		{"stub_and_resolver", exportFlagStubAndResolver, prewarmSymbolOff},
+	} {
+		trie := buildTrie(&trieNode{children: []trieChild{{"_", &trieNode{children: []trieChild{
+			{"FigCapturePreloadShaders", trieSymbol(preloadSymbolOff)},
+			{"PrewarmThreadSafeSBPs", &trieNode{terminal: append(uleb(tc.flags), uleb(tc.value)...)}},
+		}}}}})
+		lines = nil
+		dir, path = prewarmFixture(t, duoCacheUUID, trie, []uint32{call})
+		skipDuoShaderPrewarm(dir)
+		if wordAt(path, 0) != call || !logged("not exported") {
+			t.Errorf("%s symbol was not rejected: word %#08x, log %q", tc.label, wordAt(path, 0), lines)
+		}
+	}
+
+	// Empty retained scan file logs explicitly instead of emitting a blank "retained: " line.
+	emptyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyDir, prewarmReport), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines = nil
+	replayDuoPrewarm(emptyDir)
+	if !logged("empty") || logged("retained: ") {
+		t.Errorf("empty replay logged %q", lines)
+	}
+}
+
+func TestProbeISPCallSite(t *testing.T) {
+	const (
+		base   = prewarmFixtureBase
+		text   = base + prewarmFixtureText
+		target = base + prewarmSymbolOff
+	)
+	call := branch(text, target) | 0x80000000
+	_, path := prewarmFixture(t, duoCacheUUID, prewarmTrie(false), []uint32{call, insnRet})
+	files := []cacheFileMaps{{
+		path: path,
+		maps: []mapping{{addr: base, foff: 0x4000, size: 0x4000, initp: 5}},
+	}}
+	header := &cmCaptureHeader{
+		sections: []addrRange{{addr: text, size: 0x400}},
+	}
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+
+	// Return PC points after BL (retPC = text+4, callPC = text).
+	probeISPCallSite(files, header, text+4, logf)
+	want := fmt.Sprintf("ISP %#x (ret %#x) BL %#x local=true sha256=%s", text, text+4, target, wordDigest(call))
+	if len(lines) != 1 || lines[0] != want {
+		t.Fatalf("retPC-4 probe = %q, want %q", lines, want)
+	}
+
+	// Fallback when address itself holds a BL (callPC = text-4 is outside text).
+	lines = nil
+	probeISPCallSite(files, header, text, logf)
+	wantFallback := fmt.Sprintf("ISP %#x (at addr) BL %#x local=true sha256=%s", text, target, wordDigest(call))
+	if len(lines) != 1 || lines[0] != wantFallback {
+		t.Fatalf("at-addr fallback probe = %q, want %q", lines, wantFallback)
+	}
+
+	// Neither retPC-4 nor retPC holds a direct BL.
+	lines = nil
+	probeISPCallSite(files, header, text+8, logf)
+	if len(lines) != 1 || !strings.Contains(lines[0], "no direct BL") {
+		t.Fatalf("no-BL probe = %q", lines)
 	}
 }

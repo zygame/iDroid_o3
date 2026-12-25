@@ -151,8 +151,11 @@ bool provider_path(const char* p) {
   return p && std::string_view(p).ends_with("/System/Library/MediaCapture/ISP.mediacapture");
 }
 
-bool provider_fd(int fd) {
-  if (!is_cameracaptured() || fd < 0) return false;
+constexpr size_t kProviderFdSlots = 8;
+std::atomic<int> g_provider_fds[kProviderFdSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+std::atomic<int> g_provider_fd_overflow{0};
+
+bool provider_fd_readlink(int fd) {
   char proc[64], host[path::kMax];
   path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
@@ -161,20 +164,55 @@ bool provider_fd(int fd) {
   return provider_path(host);
 }
 
+void provider_fd_track(int fd) {
+  if (!is_cameracaptured() || fd < 0) return;
+  for (auto& slot : g_provider_fds) {
+    if (slot.load(std::memory_order_relaxed) == fd) return;
+  }
+  for (auto& slot : g_provider_fds) {
+    int empty = -1;
+    if (slot.compare_exchange_strong(empty, fd, std::memory_order_acq_rel)) return;
+  }
+  g_provider_fd_overflow.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool provider_fd(int fd) {
+  if (!is_cameracaptured() || fd < 0) return false;
+  for (const auto& slot : g_provider_fds) {
+    if (slot.load(std::memory_order_acquire) == fd) return true;
+  }
+  if (g_provider_fd_overflow.load(std::memory_order_acquire) <= 0) return false;
+  return provider_fd_readlink(fd);
+}
+
+bool provider_fd_untrack(int fd) {
+  if (!is_cameracaptured() || fd < 0) return false;
+  for (auto& slot : g_provider_fds) {
+    int cur = fd;
+    if (slot.compare_exchange_strong(cur, -1, std::memory_order_acq_rel)) return true;
+  }
+  if (g_provider_fd_overflow.load(std::memory_order_acquire) <= 0) return false;
+  if (!provider_fd_readlink(fd)) return false;
+  int ov = g_provider_fd_overflow.load(std::memory_order_relaxed);
+  while (ov > 0 && !g_provider_fd_overflow.compare_exchange_weak(ov, ov - 1, std::memory_order_acq_rel)) {}
+  return true;
+}
+
 void log_camera_stdio(int fd, uint64_t buf, size_t len) {
   if (!is_cameracaptured() || (fd != 1 && fd != 2) || !len) return;
   static std::atomic<int> kept{0};
-  int n = kept.fetch_add(1);
-  if (n == 256) logf("ikernel: cameracaptured stdio log capped at 256 writes");
-  if (n >= 256) return;
+  if (kept.load(std::memory_order_relaxed) >= 256) return;
   char t[900];
   size_t m = len > sizeof t - 1 ? sizeof t - 1 : len;
   if (!copy_in(t, buf, m)) return;
   for (size_t q = 0; q < m; ++q)
     if ((t[q] < 0x20 && t[q] != '\n') || t[q] > 0x7e) t[q] = '.';
   while (m && t[m - 1] == '\n') --m;
+  if (!m) return;
   t[m] = 0;
-  if (m) logf("[cameracaptured fd %d] %s", fd, t);
+  int n = kept.fetch_add(1, std::memory_order_relaxed);
+  if (n == 256) logf("ikernel: cameracaptured stdio log capped at 256 writes");
+  if (n < 256) logf("[cameracaptured fd %d] %s", fd, t);
 }
 
 
@@ -1125,10 +1163,11 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     proc::forget_pty_owner(ptn);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   if (provider) {
-    if (fd >= 0)
+    if (fd >= 0) {
+      provider_fd_track(fd);
       logf("ikernel: camera-provider open pid %d (%s) flags %#x -> fd %d", proc::self_pid(),
            g_exe_path, dflags, fd);
-    else
+    } else
       logf("ikernel: camera-provider open pid %d (%s) flags %#x -> errno %d", proc::self_pid(),
            g_exe_path, dflags, d::err(open_errno));
   }
@@ -3443,9 +3482,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (provider_fd(fd))
-        logf("ikernel: camera-provider close pid %d fd %d", proc::self_pid(), fd);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      if (provider_fd_untrack(fd))
+        logf("ikernel: camera-provider close pid %d fd %d", proc::self_pid(), fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);

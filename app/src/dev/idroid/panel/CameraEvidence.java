@@ -8,7 +8,8 @@ final class CameraEvidence {
         int apps = 0, starts = 0, crashes = 0, ended = 0, received = 0;
         int opened = 0, refused = 0, mapped = 0, stream = 0, failed = 0;
         int requests = 0, stdio = 0;
-        for (String line : log.split("\n")) {
+        for (String raw : log.split("\n")) {
+            String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
             if (line.startsWith("ikernel: Camera.app start pid ")) apps++;
             else if (line.startsWith("ikernel: cameracaptured start pid ")) starts++;
             else if (line.contains("guest breakpoint (brk) (/usr/libexec/cameracaptured")) crashes++;

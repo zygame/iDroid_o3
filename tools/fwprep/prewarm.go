@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -103,7 +104,9 @@ const (
 	lcDyldInfoOnly    = 0x80000022
 	lcDyldExportsTrie = 0x80000033
 
-	exportFlagReexport        = 0x2
+	exportFlagKindMask        = 0x03
+	exportFlagKindRegular     = 0x00
+	exportFlagReexport        = 0x08
 	exportFlagStubAndResolver = 0x10
 )
 
@@ -244,20 +247,20 @@ func exportTrieLookup(trie []byte, name string) (flags, value uint64, found bool
 		if !ok || termSize > uint64(len(trie)) || p+termSize > uint64(len(trie)) {
 			return 0, 0, false
 		}
+		termEnd := p + termSize
 		if rest == "" {
 			if termSize == 0 {
 				return 0, 0, false
 			}
 			flags, p, ok = readULEB(trie, p)
-			if !ok || p > node+termSize {
+			if !ok || p > termEnd {
 				return 0, 0, false
 			}
-			if flags&exportFlagReexport != 0 {
-				value, _, ok = readULEB(trie, p) // the ordinal; a name may follow
-				return flags, value, ok
+			value, after, ok := readULEB(trie, p)
+			if !ok || after > termEnd {
+				return 0, 0, false
 			}
-			value, _, ok = readULEB(trie, p)
-			return flags, value, ok
+			return flags, value, true
 		}
 		p += termSize
 		if p >= uint64(len(trie)) {
@@ -367,11 +370,45 @@ func replayDuoPrewarm(dir string) {
 		return
 	}
 	defer f.Close()
-	var buf [4096]byte
-	n, _ := f.Read(buf[:])
-	for _, line := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
+	data, err := io.ReadAll(io.LimitReader(f, 16*1024))
+	if err != nil {
+		prewarmLogf("cannot read retained scan result: %v", err)
+		return
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		prewarmLogf("retained scan result was empty")
+		return
+	}
+	for _, line := range strings.Split(text, "\n") {
 		prewarmLogf("retained: %s", line)
 	}
+}
+
+func probeISPCallSite(files []cacheFileMaps, header *cmCaptureHeader, retPC uint64, logf func(string, ...any)) {
+	callPC := uint64(0)
+	if retPC >= 4 {
+		callPC = retPC - 4
+		if header.inText(callPC) {
+			if b, ok := readCacheAt(files, callPC, 4); ok {
+				w := le.Uint32(b)
+				if dst, isBL := blTarget(callPC, w); isBL {
+					logf("ISP %#x (ret %#x) BL %#x local=%t sha256=%s", callPC, retPC, dst, header.inText(dst), wordDigest(w))
+					return
+				}
+			}
+		}
+	}
+	if header.inText(retPC) {
+		if b, ok := readCacheAt(files, retPC, 4); ok {
+			w := le.Uint32(b)
+			if dst, isBL := blTarget(retPC, w); isBL {
+				logf("ISP %#x (at addr) BL %#x local=%t sha256=%s", retPC, dst, header.inText(dst), wordDigest(w))
+				return
+			}
+		}
+	}
+	logf("ISP %#x/%#x no direct BL", callPC, retPC)
 }
 
 func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) {
@@ -458,7 +495,10 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 		lookup := func(names []string) (uint64, string) {
 			for _, name := range names {
 				flags, value, found := exportTrieLookup(trie, name)
-				if found && flags&exportFlagReexport == 0 && header.inText(imageAddr+value) {
+				if found && flags&exportFlagReexport == 0 &&
+					flags&exportFlagStubAndResolver == 0 &&
+					flags&exportFlagKindMask == exportFlagKindRegular &&
+					header.inText(imageAddr+value) {
 					return imageAddr + value, name
 				}
 			}
@@ -482,21 +522,8 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 	if prewarm == 0 {
 		// Return PCs from the 1507 ISP bundle load. Read only, never patch by proximity.
 		if imageAddr == 0x1b0404000 && preload == 0x1b074d93c {
-			for _, pc := range []uint64{0x1b074e658, 0x1b0750284, 0x1b0490740} {
-				if !header.inText(pc) {
-					continue
-				}
-				b, ok := readCacheAt(files, pc, 4)
-				if !ok {
-					continue
-				}
-				w := le.Uint32(b)
-				if w>>26 != 0x25 {
-					prewarmLogf("ISP %#x no direct BL", pc)
-					continue
-				}
-				dst := uint64(int64(pc) + int64(int32(w<<6)>>4))
-				prewarmLogf("ISP %#x BL %#x local=%t sha256=%s", pc, dst, header.inText(dst), wordDigest(w))
+			for _, retPC := range []uint64{0x1b074e658, 0x1b0750284, 0x1b0490740} {
+				probeISPCallSite(files, header, retPC, prewarmLogf)
 			}
 		}
 		prewarmLogf("PrewarmThreadSafeSBPs is not exported by CMCapture, so its call site cannot be " +
