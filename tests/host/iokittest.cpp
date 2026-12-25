@@ -102,16 +102,18 @@ static bool g_test_mac = false;
 static bool g_test_tv = false;
 static bool g_test_homeview = false;
 
+static identity::Identity g_test_identity;
+static bool g_test_model_overridden = false;
+
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
-const Identity& get() {
-  static Identity i;
-  return i;
-}
+bool ios() { return !g_test_mac && !tv(); }
+bool model_overridden() { return g_test_model_overridden; }
+const Identity& get() { return g_test_identity; }
 }  // namespace identity
 
 namespace proc {
@@ -246,7 +248,16 @@ void gamepad_motor(unsigned, uint32_t) {}
 void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
-void power(bool) {}
+// The panel's power last told to the link, and a step run as a choice of it is told (once).
+static std::atomic<int> g_power_told{-1};
+static void (*g_power_hook)() = nullptr;
+void power(bool on) {
+  if (void (*hook)() = g_power_hook) {
+    g_power_hook = nullptr;
+    hook();
+  }
+  g_power_told.store(on);
+}
 void brightness(uint32_t) {}
 void color_matrix(const float[9]) {}
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
@@ -622,6 +633,8 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
   return reinterpret_cast<uint32_t*>(addr);
 }
 
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data);
+
 static void test_trackpad_scroll(const uint32_t* pointer) {
   using Input = hostlink::Input;
   uint64_t now = 3'000'000'000;
@@ -774,17 +787,91 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   contact(0, 3, .55f);
   expect("a cancelled long-press drag releases the primary button", masks({1, 1, 0}), 1);
 
+  // The host's pointer (kPointer) moves the first connected mouse (pointer_service): here the
+  // composite keyboard's, at boot in slot 1, not the trackpad's queue above. A report sent
+  // before its reader opens waits for it, as a pen that has just joined as a mouse clicks at
+  // once; it names the slot's current attachment.
+  std::string match;
+  putCStr(match, "<dict><key>Product</key><string>Composite Keyboard</string></dict>");
+  const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+  const uint32_t generation = static_cast<uint32_t>(ipc::g_last_io_object >> 32);
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 2, .b = 1, .x = .25f, .y = .75f});
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 0, .b = 1, .x = .25f, .y = .75f});
+  uint64_t mouse_conn = 0;
+  const uint32_t* mouse = node == ~0ull ? nullptr : open_hid_queue(node, mouse_conn);
+  if (!mouse || hid_request(2818, mig::Kobj::kIoConnect, mouse_conn).ret) {
+    expect("open and arm the connected mouse's queue", 0, 1);
+    return;
+  }
+  uint32_t mouse_offset = 0;
+  auto mouse_masks = [&](std::initializer_list<uint32_t> expected) {
+    const uint32_t end = mouse[2];
+    uint32_t at = mouse_offset;
+    mouse_offset = end;
+    for (auto mask : expected) {
+      if (at + 4 + 28 + 48 > end) return false;
+      const uint32_t* entry = mouse + 3 + at / 4;
+      if (entry[9] != 17 || entry[1 + (28 + 40) / 4] != mask || entry[4] != generation) return false;
+      at += 4 + entry[0];
+    }
+    return at == end;
+  };
+  expect("a click before the mouse's reader opens arrives when it opens", mouse_masks({2, 0}), 1);
+
   // Android reports back and forward alongside the three ordinary buttons.
   // A mouse disconnect must not release another connection's primary drag.
   hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 1});
-  offset = pointer[2];
+  mouse_offset = mouse[2];
   hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 8 | 16 | 32});
-  const uint32_t* side = pointer + 3 + offset / 4;
+  const uint32_t* side = mouse + 3 + mouse_offset / 4;
   expect("both side buttons have HID children", side[1 + 24 / 4], 3);  // header event_count
   hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 16});
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 4});
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
-  expect("side buttons preserve a drag, ignore unknown bits and release on unplug", masks({25, 17, 1, 0}), 1);
+  expect("side buttons preserve a drag, ignore unknown bits and release on unplug", mouse_masks({25, 17, 1, 0}), 1);
+
+  // A stalled reader: the mouse's own reports (a boot mouse's, no connection's) and the host
+  // pointer's (kPointer) wait in the same slot. Past the burst the mouse's release must not
+  // merge into the pointer's report, nor the pointer's into the mouse's (submit_report).
+  auto* queue = const_cast<uint32_t*>(mouse);
+  constexpr uint32_t capacity = 0x10000 - 12 - 28;  // kHidQueueSize
+  uint32_t relative_mask = ~0u;
+  bool pen_hover = false;  // the pointer's report, at its own position
+  auto consume = [&] {  // as the reader does: every entry up to the tail, wrapping as told
+    const auto* entries = reinterpret_cast<const uint8_t*>(queue + 3);
+    uint32_t at = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE), end = __atomic_load_n(&queue[2], __ATOMIC_ACQUIRE);
+    bool any = at != end;
+    while (at != end) {
+      uint32_t size;
+      memcpy(&size, entries + at, 4);
+      if (at + 4 + size > capacity) at = 0, memcpy(&size, entries, 4);
+      const uint32_t* entry = reinterpret_cast<const uint32_t*>(entries + at);
+      if (entry[9] == 17 && !(entry[5] & 1)) relative_mask = entry[1 + (28 + 40) / 4];
+      double x;
+      memcpy(&x, entries + at + 48, sizeof x);
+      if (entry[9] == 17 && (entry[5] & 1) && x == .5) pen_hover = entry[1 + (28 + 40) / 4] == 0;
+      at += 4 + size;
+    }
+    __atomic_store_n(&queue[1], end, __ATOMIC_RELEASE);
+    return any;
+  };
+  consume();
+  relative_mask = ~0u;  // what came before is read: only what follows counts
+  pen_hover = false;
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 1});
+  for (int i = 0; i < 1500; ++i)
+    hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 1, .motion = {1.f}});
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 0, .b = 1, .x = .5f, .y = .5f});
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .a = 0});
+  for (int idle = 0, round = 0; idle < 3 && round < 200; ++round) {
+    idle = consume() ? 0 : idle + 1;
+    // Another connection's pointer, elsewhere: a report drains what waited before its own.
+    hostlink::deliver_input({.kind = Input::kPointer, .source = 5, .a = 0, .b = 1, .x = .25f, .y = .25f});
+  }
+  expect("a stalled mouse's release is its own, not merged into the pointer's report", relative_mask, 0);
+  expect("the pointer's report behind it arrives as its own", pen_hover, 1);
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 5});
 }
 
 static void test_touch_startup() {
@@ -1415,6 +1502,16 @@ static void test_package_service(const char* root) {
       bool turned = r.ret == 0;
       for (size_t i = 0; i < big && turned; ++i) turned = out[i] == in[big - 1 - i];
       expect("a large structure in and out", turned ? 0 : -1, 0);
+      const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+      const size_t out_span = (big + pg - 1) & ~(pg - 1);
+      expect("protect package out buffer PROT_READ", mprotect(out, out_span, PROT_READ), 0);
+      expect("package service read-only OOL output returns kIOReturnBadArgument",
+             call_method(conn, 1, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(out), big, false,
+                         reinterpret_cast<uint64_t>(in), big)
+                 .ret,
+             static_cast<int32_t>(0xe00002c2));
+      expect("restore package out buffer PROT_READ|PROT_WRITE",
+             mprotect(out, out_span, PROT_READ | PROT_WRITE), 0);
     } else {
       expect("guest memory for a large structure", -1, 0);
     }
@@ -1948,6 +2045,40 @@ static void test_swap() {
   expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
+// APFSExtendedSpaceInfo: AppleAPFSContainer selector 8 through io_connect_method_var_output, an
+// XML dictionary out of line keyed by the container's disk and each volume's BSD name.
+static void test_apfs_space_info() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  expect("find AppleAPFSContainer", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open AppleAPFSContainer", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto call = [&](uint32_t selector, std::string* ool) {
+    std::string req;
+    put32(req, selector);
+    put32(req, 0);  // scalar inputs
+    put32(req, 0);  // inband input
+    put64(req, 0);  // ool_input
+    put64(req, 0);  // ool_input_size
+    put32(req, 0);  // inband output capacity
+    put32(req, 0);  // scalar outputs
+    return ask(2872, static_cast<uint32_t>(conn), req, nullptr, mig::Kobj::kIoConnect, nullptr, ool);
+  };
+  std::string ool;
+  expect("APFS space info", call(8, &ool), 0);
+  expect("APFS space info is XML", ool.rfind("<dict>", 0) == 0 && !ool.empty() && ool.back() == 0, 1);
+  expect("APFS space info keys the container's disk",
+         ool.find("<key>disk1</key>") != std::string::npos && ool.find("<key>Volume count</key>") != std::string::npos, 1);
+  expect("APFS space info has the Data volume",
+         ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
+  expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+}
+
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
 // SpringBoard) answer the same DER set, sls = 3: a device without a passcode.
 static void test_keystore() {
@@ -2234,10 +2365,30 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val hidSystem = Val::dictOf({
+      {"name", Val("IOHIDSystem")},
+      {"class", Val("IOHIDSystem")},
+      {"chain", Val::arrOf({Val("IOHIDSystem"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(23)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({
+          {"IOClass", Val("IOHIDSystem")},
+          {"IOUserClientClass", Val("IOHIDParamUserClient")},
+          {"HIDClickTime", Val(uint64_t{500000000})},
+          {"HIDParameters", Val::dictOf({
+              {"HIDClickTime", Val(uint64_t{500000000})},
+              {"HIDPointerAcceleration", Val(uint64_t{0x10000})},
+              {"HIDScrollAcceleration", Val(uint64_t{0x10000})},
+              {"HIDTrackpadAcceleration", Val(uint64_t{0x10000})},
+          })},
+      })},
+      {"children", Val::arrOf({})},
+  });
   // Where the credential manager's service is published.
   Val resources = Val::dictOf({
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
+      {"children", Val::arrOf({hidSystem})},
   });
   Val scaler = Val::dictOf({
       {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
@@ -2245,6 +2396,22 @@ int main() {
       {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
+  // container, System volume (with legacy unmounted snapshot stub) and Data volume.
+  auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
+    return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
+                        {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
+  };
+  Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
+      apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
+          apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 44, Val::dictOf({{"BSD Name", Val("disk1s1")},
+                                                            {"RoleValue", Val(uint64_t{0x1})},
+                                                            {"UUID", Val("DAC03225-0000-4000-8000-00000000DA74")}}),
+                        Val::arrOf({apfs_node("AppleAPFSSnapshot", 45, Val::dictOf({{"BSD Name", Val("disk1s1s1")}}),
+                                              Val::arrOf({}))})),
+              apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
+                        Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
   // inserts one so parent iteration from disk0s1 finds it and its child IOMedia size.
   Val containerMedia = Val::dictOf({
@@ -2252,7 +2419,7 @@ int main() {
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(16)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({apfsScheme})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
@@ -2359,6 +2526,7 @@ int main() {
     pid_t child = fork();
     if (child == 0) {
       iokit::g_dynamic_island = true;
+      expect("requested island", iokit::has_dynamic_island(), 1);
       iokit::g_panel_width = 786;
       iokit::g_panel_height = 1704;
       std::string match;
@@ -2383,6 +2551,156 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // A second panel (an iPhone Duo's): /product keeps the tree's shape, --dynamic-island or not.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_dynamic_island = true;
+      iokit::g_panel2_width = 2007;
+      iokit::g_panel2_height = 2853;
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      expect("find product", node != ~0ull, 1);
+      std::string reply, ask_key;
+      putCStr(ask_key, "artwork-device-subtype");
+      put32(ask_key, 16);
+      expect("two-panel subtype", ask(2812, static_cast<uint32_t>(node), ask_key, &reply), 0);
+      expect("two-panel subtype kept", reply.size() >= 8 && u32At(reply, 0) == 4 &&
+                 reply.substr(4, 4) == std::string("\xe4\x09\0\0", 4), 1);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("two-panel product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // A fold: the outer panel goes off as the inner one's first picture comes. The link moves to
+  // the inner one, and its power is the last told: never the outer one's off told after it.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_panel2_width = 2007;
+      iokit::g_panel2_height = 2853;
+      iokit::display_power(1, false);
+      iokit::display_power(1, true);  // on, and nothing drawn on it yet
+      static std::atomic<bool> moved{false}, done{false};
+      static std::thread incoming;
+      // While the outer panel's off is told, the inner panel's first picture: it waits for that
+      // choice to be told, or is told first and must not be undone.
+      hostlink::g_power_hook = [] {
+        incoming = std::thread([] {
+          moved.store(iokit::shows(1));
+          done.store(true);
+        });
+        for (int i = 0; i < 100 && !done.load(); ++i) usleep(1000);
+      };
+      iokit::display_power(0, false);
+      incoming.join();
+      expect("fold: the inner panel shown", moved.load(), 1);
+      expect("fold: its power told last", hostlink::g_power_told.load(), 1);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("fold power", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    iokit::init_panel_power();  // the displays are shared with the child: as they were, both on
+  }
+  // macOS boot APFS volume group: size_disk() backfills matching VolGroupUUID on legacy
+  // registries' System (0x1) and Data (0x40) volumes and drops any unmounted snapshot stub.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_mac = true;
+      auto find_bsd = [](const char* bsd) {
+        std::string m;
+        putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
+        return ask_port(2873, mig::Kobj::kIoMain, 0, m);
+      };
+      const uint64_t sys_vol = find_bsd("disk1s1");
+      const uint64_t data_vol = find_bsd("disk1s2");
+      const uint64_t snap = find_bsd("disk1s1s1");
+      std::string snap_cls_match;
+      putCStr(snap_cls_match, "<dict><key>IOProviderClass</key><string>AppleAPFSSnapshot</string></dict>");
+      const uint64_t snap_by_cls = ask_port(2873, mig::Kobj::kIoMain, 0, snap_cls_match);
+      expect("mac APFS System volume matched", sys_vol != ~0ull, 1);
+      expect("mac APFS Data volume matched", data_vol != ~0ull, 1);
+      expect("mac APFS unmounted snapshot stub removed", snap == ~0ull && snap_by_cls == ~0ull, 1);
+      const std::string want_vg("DAC03225-0000-4000-8000-00000000DA74\0", 37);
+      for (auto [label, vol] : {std::pair<const char*, uint64_t>{"System", sys_vol}, {"Data", data_vol}}) {
+        if (vol == ~0ull) continue;
+        std::string ask_key, reply;
+        putCStr(ask_key, "VolGroupUUID");
+        put32(ask_key, 64);
+        expect(label, ask(2812, static_cast<uint32_t>(vol), ask_key, &reply), 0);
+        if (reply.size() < 4 + want_vg.size() || u32At(reply, 0) != want_vg.size() ||
+            reply.substr(4, want_vg.size()) != want_vg) {
+          printf("FAIL mac VolGroupUUID on %s\n", label);
+          ++failures;
+        }
+      }
+      // AppleAPFSContainer selector 44 returns 0-based volume indices for a VolGroupUUID.
+      std::string cont_match;
+      putCStr(cont_match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+      const uint64_t cont = ask_port(2873, mig::Kobj::kIoMain, 0, cont_match);
+      const uint64_t cont_conn = cont == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, cont, std::string(4, 0));
+      expect("open AppleAPFSContainer", cont_conn != ~0ull, 1);
+      if (cont_conn != ~0ull) {
+        constexpr int32_t bad_arg = static_cast<int32_t>(0xe00002c2);
+        constexpr int32_t not_found = static_cast<int32_t>(0xe00002f0);
+        const uint8_t req[17] = {
+          0xda, 0xc0, 0x32, 0x25, 0x00, 0x00, 0x40, 0x00,
+          0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xda, 0x74, 100
+        };
+        const auto r = call_method(cont_conn, 44, {}, req, sizeof req, 108);
+        expect("selector 44 VolGroupUUID lookup succeeds", r.ret, 0);
+        const bool ok_body = r.payload.size() >= 4 + 108 &&
+                             u32At(std::string(r.payload.begin(), r.payload.end()), 0) == 108 &&
+                             r.payload[4 + 0] == 2 && r.payload[4 + 8] == 0 && r.payload[4 + 9] == 1;
+        expect("selector 44 returns System(0) and Data(1)", ok_body, 1);
+        uint8_t capped_req[17];
+        memcpy(capped_req, req, sizeof req);
+        capped_req[16] = 1;
+        const auto rc = call_method(cont_conn, 44, {}, capped_req, sizeof capped_req, 108);
+        expect("selector 44 respects max_count=1",
+               rc.ret == 0 && rc.payload.size() >= 4 + 108 && rc.payload[4 + 0] == 1 && rc.payload[4 + 8] == 0, 1);
+        const uint8_t unknown[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 100};
+        expect("selector 44 unknown VolGroupUUID -> NotFound",
+               call_method(cont_conn, 44, {}, unknown, sizeof unknown, 108).ret, not_found);
+        expect("selector 44 short input -> BadArgument",
+               call_method(cont_conn, 44, {}, req, 16, 108).ret, bad_arg);
+        expect("selector 44 short output -> BadArgument",
+               call_method(cont_conn, 44, {}, req, sizeof req, 107).ret, bad_arg);
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("mac APFS volume group", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+
+  // SpringBoard can query the firmware shape before any IOKit request.
+  {
+    snprintf(file, sizeof file, "%s/registry.bin", dir);
+    auto write_registry = [&](const std::string& bytes) {
+      FILE* f = fopen(file, "wb");
+      if (!f) return false;
+      bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+      return fclose(f) == 0 && ok;
+    };
+    for (auto& [key, value] : product.dict)
+      if (key == "props") value.dict.emplace_back("island-notch-location", Val::data(std::string("\1\0\0\0", 4)));
+    std::string native("\xd3\x00\x00\x00", 4);
+    encode(product, true, native);
+    if (!write_registry(native)) return 2;
+    pid_t child = fork();
+    if (child == 0) _exit(iokit::has_dynamic_island() ? 0 : 1);
+    int status = 0;
+    expect("native island without override", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    if (!write_registry(registry)) return 2;
   }
 
   // Run before the parent's first IOKit call so these threads race on load().
@@ -2461,6 +2779,7 @@ int main() {
     put32(island, 16);
     expect("no island without --dynamic-island",
            ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+    expect("notched firmware without override", iokit::has_dynamic_island(), 0);
   }
   std::string text;
   putCStr(text, "Text");
@@ -2472,6 +2791,7 @@ int main() {
   test_interrupted_carplay_detach();
   test_keystore();
   test_user_volume();
+  test_apfs_space_info();
   test_aks_ref_key_dispatch();
 
   // Battery interest registration must succeed when the battery link is enabled even
@@ -3129,6 +3449,23 @@ int main() {
   hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &replacement, .source = 3});
   expect("old mouse cannot read replacement identity",
          askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), kIOReturnNotFound);
+  {
+    // The host's pointer names the slot's current attachment, not the one it replaced.
+    std::string product;
+    putCStr(product, "<dict><key>Product</key><string>New mouse</string></dict>");
+    const bool found = ask_port(2873, mig::Kobj::kIoMain, 0, product) != ~0ull;
+    const uint64_t node = ipc::g_last_io_object;  // with its attachment's generation
+    const uint32_t generation = static_cast<uint32_t>(node >> 32);
+    uint64_t conn = 0;
+    const uint32_t* q = found ? open_hid_queue(node, conn) : nullptr;
+    expect("open the replacement mouse's queue", q && !hid_request(2818, mig::Kobj::kIoConnect, conn).ret, 1);
+    if (q) {
+      const uint32_t at = q[2];
+      hostlink::deliver_input({.kind = hostlink::Input::kPointer, .source = 3, .a = 0, .b = 1, .x = .5f, .y = .5f});
+      const uint32_t* entry = q + 3 + at / 4;
+      expect("the pointer names the replacement attachment", q[2] != at && generation != 0 && entry[4] == generation, 1);
+    }
+  }
   test_match_during_replacement();
   expect("recursive downward IOPlatformSerialNumber",
          askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
@@ -3251,6 +3588,47 @@ int main() {
                propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
     }
     device_id::reset_for_test();
+  }
+
+  // --device-model override updates platform, device-tree root, and product model identifier properties.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      int cfails = 0;
+      g_test_mac = false;
+      g_test_model_overridden = true;
+      snprintf(g_test_identity.machine, sizeof g_test_identity.machine, "iPhone16,2");
+      iokit::set_serial("");
+
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t prodNode = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      const std::string wantModel("iPhone16,2\0", 11);
+      const std::string wantCompat("D27AP\0iPhone16,2\0AppleARM\0", 26);
+      auto check_b = [&](const char* label, uint32_t node, const char* key, const std::string& want) {
+        if (propBytes(node, key) != want) {
+          printf("FAIL device-model %s (%s)\n", label, key);
+          ++cfails;
+        }
+      };
+      if (prodNode == ~0ull) {
+        printf("FAIL device-model find product\n");
+        ++cfails;
+      } else {
+        check_b("product", static_cast<uint32_t>(prodNode), "sub-product-type", wantModel);
+        check_b("product", static_cast<uint32_t>(prodNode), "fdr-product-type", wantModel);
+      }
+      for (auto [label, node] : {std::pair<const char*, uint32_t>{"ped", pedNode}, {"arm", armNode}}) {
+        check_b(label, node, "model", wantModel);
+        check_b(label, node, "compatible", wantCompat);
+      }
+      fflush(stdout);
+      _exit(cfails ? 1 : 0);
+    }
+    int status = 0;
+    expect("device-model override updates registry",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
@@ -3522,6 +3900,13 @@ auto test_compass_motion = []() {
     expect(label, ask(2812, static_cast<uint32_t>(node), req, &reply), 0);
     const uint32_t qsz = (reply.size() >= 8 && u32At(reply, 0) >= 4) ? u32At(reply, 4) : 0;
     expect((std::string("compass QueueSize ") + label).c_str(), qsz, 65496);
+    // Nobody asked for a rate yet: off, whatever the registry says.
+    std::string rate_req, rate_reply;
+    putCStr(rate_req, "ReportInterval");
+    put32(rate_req, 16);
+    expect(label, ask(2812, static_cast<uint32_t>(node), rate_req, &rate_reply), 0);
+    const uint32_t us = (rate_reply.size() >= 8 && u32At(rate_reply, 0) >= 4) ? u32At(rate_reply, 4) : 1;
+    expect((std::string("compass ReportInterval before a client's ") + label).c_str(), us, 0);
   }
 
   // Independent ReportInterval slots with 0-stop and min_nonzero aggregation.
@@ -3781,6 +4166,308 @@ auto test_compass_motion = []() {
         expect("child iterator from IOBlockStorageDevice reaches APPLE SSD IOMedia",
                child_media != ~0ull && conforms_to(child_media, "IOMedia"), 1);
       }
+    }
+  }
+
+  // GPU utilization cache expiry & throttling regression tests (follow-up to #4055).
+  {
+    struct FakeKgsl {
+      const char* reply = nullptr;  // nullptr simulates failed open/read
+      int reads = 0;
+    };
+    auto fake_read = [](char* buf, size_t size, void* ctx) -> bool {
+      auto* k = static_cast<FakeKgsl*>(ctx);
+      ++k->reads;
+      if (!k->reply) return false;
+      snprintf(buf, size, "%s", k->reply);
+      return true;
+    };
+    constexpr uint64_t kMs = 1'000'000ULL;
+    constexpr uint64_t kSec = 1'000'000'000ULL;
+
+    iokit::GpuBusyState st{};
+    FakeKgsl kgsl{};
+
+    // Startup: no valid sample yet -> 0, and allow_sample=false never reads KGSL.
+    expect("gpu util startup non-sampling returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling does not read KGSL", kgsl.reads, 0);
+
+    // Failed read at startup keeps 0.
+    expect("gpu util startup failed read returns 0",
+           iokit::sample_gpu_utilization(st, 10 * kSec, true, fake_read, &kgsl), 0);
+    expect("gpu util startup failed read attempted once", kgsl.reads, 1);
+
+    // 200 ms throttle suppresses second read within window.
+    kgsl.reply = "14 100\n";
+    expect("gpu util throttled read skips KGSL",
+           iokit::sample_gpu_utilization(st, 10 * kSec + 100 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled read did not increment reads", kgsl.reads, 1);
+
+    // Valid 14% sample after 200 ms.
+    const uint64_t t_valid = 10 * kSec + 250 * kMs;
+    expect("gpu util valid 14% sample",
+           iokit::sample_gpu_utilization(st, t_valid, true, fake_read, &kgsl), 14);
+    expect("gpu util valid read count", kgsl.reads, 2);
+
+    // Transient "0 0" within grace period preserves 14% without refreshing valid timestamp.
+    kgsl.reply = "0 0\n";
+    expect("gpu util transient 0 0 preserves 14% at +300ms",
+           iokit::sample_gpu_utilization(st, t_valid + 300 * kMs, true, fake_read, &kgsl), 14);
+    expect("gpu util transient 0 0 read count", kgsl.reads, 3);
+
+    // Malformed read at +600ms still preserves 14% within 1s grace period.
+    kgsl.reply = "garbage\n";
+    expect("gpu util malformed read preserves 14% at +600ms",
+           iokit::sample_gpu_utilization(st, t_valid + 600 * kMs, true, fake_read, &kgsl), 14);
+
+    // Failed read at +999ms still preserves 14%.
+    kgsl.reply = nullptr;
+    expect("gpu util failed read preserves 14% at +999ms",
+           iokit::sample_gpu_utilization(st, t_valid + 999 * kMs, true, fake_read, &kgsl), 14);
+
+    // Non-sampling read at +1000ms expires to 0 without opening KGSL.
+    const int reads_before_expire = kgsl.reads;
+    expect("gpu util non-sampling expires at +1000ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1000 * kMs, false, fake_read, &kgsl), 0);
+    expect("gpu util non-sampling expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Throttled sampling read at +1050ms (51ms after +999ms attempt) also expires to 0.
+    kgsl.reply = "99 100\n";
+    expect("gpu util throttled read also expires at +1050ms",
+           iokit::sample_gpu_utilization(st, t_valid + 1050 * kMs, true, fake_read, &kgsl), 0);
+    expect("gpu util throttled expiry does not read KGSL", kgsl.reads, reads_before_expire);
+
+    // Repeated "0 0" past expiry keeps reporting 0.
+    kgsl.reply = "0 0\n";
+    expect("gpu util repeated 0 0 past expiry returns 0",
+           iokit::sample_gpu_utilization(st, t_valid + 1300 * kMs, true, fake_read, &kgsl), 0);
+
+    // Fresh nonzero recovery immediately registers.
+    kgsl.reply = "37 100\n";
+    const uint64_t t_recover = t_valid + 1600 * kMs;
+    expect("gpu util fresh nonzero recovery",
+           iokit::sample_gpu_utilization(st, t_recover, true, fake_read, &kgsl), 37);
+
+    // Valid zero (busy=0, total>0) immediately drops to 0 without waiting for grace period.
+    kgsl.reply = "0 1000\n";
+    expect("gpu util valid zero drops immediately after load",
+           iokit::sample_gpu_utilization(st, t_recover + 250 * kMs, true, fake_read, &kgsl), 0);
+
+    // Clamping > 100% and rounding check.
+    kgsl.reply = "150 100\n";
+    expect("gpu util clamps to 100",
+           iokit::sample_gpu_utilization(st, t_recover + 500 * kMs, true, fake_read, &kgsl), 100);
+  }
+
+  // Fault-safe guest memory checks for registry bin_buf (2888/2889) and service_properties (2828).
+  {
+    const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    uint8_t* buf = static_cast<uint8_t*>(alloc_guest_ool(2 * pg));
+    expect("guest fault test pages mapped", buf != nullptr, 1);
+    if (buf) {
+      uint8_t* noacc = buf;
+      uint8_t* ro = buf + pg;
+      expect("mprotect noacc PROT_NONE", mprotect(noacc, pg, PROT_NONE), 0);
+      expect("mprotect ro PROT_READ", mprotect(ro, pg, PROT_READ), 0);
+      const uint64_t kNoAcc = reinterpret_cast<uint64_t>(noacc);
+      const uint64_t kRo = reinterpret_cast<uint64_t>(ro);
+
+      std::string match_disk;
+      putCStr(match_disk, "<dict><key>BSD Name</key><string>disk0s1</string></dict>");
+      const uint64_t disk_node = ask_port(2873, mig::Kobj::kIoObject, 0, match_disk);
+      expect("fault test found disk0s1", disk_node != ~0ull, 1);
+      if (disk_node != ~0ull) {
+        auto make_2889 = [&](uint64_t dst, uint64_t cap) {
+          std::string req;
+          putCStr(req, "IOService");
+          putCStr(req, "BSD Name");
+          put32(req, 0);
+          put64(req, dst);
+          put64(req, cap);
+          return req;
+        };
+        auto make_2888 = [&](uint64_t dst, uint64_t cap) {
+          std::string req;
+          put64(req, dst);
+          put64(req, cap);
+          return req;
+        };
+        constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
+        expect("2889 PROT_NONE returns kIOReturnBadArgument",
+               ask(2889, static_cast<uint32_t>(disk_node), make_2889(kNoAcc, pg)), kBadArg);
+        expect("2889 PROT_READ returns kIOReturnBadArgument",
+               ask(2889, static_cast<uint32_t>(disk_node), make_2889(kRo, pg)), kBadArg);
+        expect("2888 PROT_NONE returns kIOReturnBadArgument",
+               ask(2888, static_cast<uint32_t>(disk_node), make_2888(kNoAcc, pg)), kBadArg);
+        expect("2888 PROT_READ returns kIOReturnBadArgument",
+               ask(2888, static_cast<uint32_t>(disk_node), make_2888(kRo, pg)), kBadArg);
+
+        expect("restore noacc to PROT_READ|PROT_WRITE for control", mprotect(noacc, pg, PROT_READ | PROT_WRITE), 0);
+        std::string rep2889, rep2888;
+        memset(noacc, 0xaa, pg);
+        expect("2889 writable succeeds",
+               ask(2889, static_cast<uint32_t>(disk_node), make_2889(kNoAcc, pg), &rep2889), 0);
+        {
+          uint64_t written = 0;
+          if (rep2889.size() >= 8) memcpy(&written, rep2889.data(), 8);
+          expect("2889 wrote non-empty bytes", written > 0 && written <= pg ? 1 : 0, 1);
+          expect("2889 destination no longer sentinel",
+                 written > 0 && noacc[0] != 0xaa ? 1 : 0, 1);
+        }
+        memset(noacc, 0x55, pg);
+        expect("2888 writable succeeds",
+               ask(2888, static_cast<uint32_t>(disk_node), make_2888(kNoAcc, pg), &rep2888), 0);
+        {
+          uint64_t written = 0;
+          if (rep2888.size() >= 8) memcpy(&written, rep2888.data(), 8);
+          expect("2888 wrote non-empty bytes", written > 0 && written <= pg ? 1 : 0, 1);
+          expect("2888 destination no longer sentinel",
+                 written > 0 && noacc[0] != 0x55 ? 1 : 0, 1);
+        }
+        expect("re-protect noacc PROT_NONE", mprotect(noacc, pg, PROT_NONE), 0);
+      }
+
+      std::string match_hid;
+      putCStr(match_hid, "<dict><key>IONameMatch</key><string>compassmotion</string></dict>");
+      const uint64_t hid_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_hid);
+      expect("fault test found compassmotion", hid_obj != ~0ull, 1);
+      if (hid_obj != ~0ull) {
+        auto send_2828 = [&](uint32_t rq_size, uint64_t addr, uint32_t sz) {
+          uint8_t body[20] = {};
+          const uint32_t count = 1;
+          memcpy(body, &count, 4);
+          memcpy(body + 4, &addr, 8);
+          body[4 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+          memcpy(body + 4 + 12, &sz, 4);
+          mig::Request rq{};
+          rq.id = 2828;
+          rq.kobj_data = hid_obj;
+          rq.bits = 0x80000000u;
+          rq.size = rq_size;
+          rq.body = body;
+          mig::ReplySpec out;
+          return iokit::serve(mig::Kobj::kIoObject, rq, out) ? out.ret : 0x7fffffff;
+        };
+        expect("2828 truncated complex message handled safely", send_2828(24, kNoAcc, 32), 0);
+        expect("2828 PROT_NONE OOL descriptor handled safely", send_2828(24 + 4 + 16, kNoAcc, 32), 0);
+        expect("2828 oversized OOL descriptor handled safely", send_2828(24 + 4 + 16, kRo, 0x100000), 0);
+      }
+
+      munmap(buf, 2 * pg);
+    }
+  }
+
+  // IOHIDSystem / Apple Internal Trackpad acceleration parameter persistence (MIG 2821 & 2828).
+  {
+    std::string match_hidsys;
+    putCStr(match_hidsys, "<dict><key>IOProviderClass</key><string>IOHIDSystem</string></dict>");
+    const uint64_t hidsys_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_hidsys);
+    expect("IOHIDSystem found", hidsys_obj != ~0ull, 1);
+    std::string match_ptr;
+    putCStr(match_ptr, "<dict><key>IONameMatch</key><string>pointer</string></dict>");
+    const uint64_t ptr_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_ptr);
+    expect("pointer service found", ptr_obj != ~0ull, 1);
+
+    if (hidsys_obj != ~0ull && ptr_obj != ~0ull) {
+      auto opened = hid_request(2862, mig::Kobj::kIoObject, hidsys_obj, 1 /*kIOHIDParamConnectType*/);
+      expect("IOHIDSystem IOServiceOpen succeeds", opened.ret == 0 && opened.ports.size() == 1 ? 1 : 0, 1);
+      uint64_t hidsys_conn = ~0ull;
+      if (!opened.ret && opened.ports.size() == 1)
+        (void)ipc::kobject_of(opened.ports[0], &hidsys_conn);
+
+      auto set_props = [&](uint32_t mig_id, mig::Kobj kind, uint64_t obj, const std::string& blob) {
+        const uint64_t saved_hi = vm::g_guest_hi;
+        vm::g_guest_hi = UINT64_MAX;
+        uint8_t body[20] = {};
+        const uint32_t count = 1;
+        const uint64_t addr = reinterpret_cast<uint64_t>(blob.data());
+        const uint32_t sz = static_cast<uint32_t>(blob.size());
+        memcpy(body, &count, 4);
+        memcpy(body + 4, &addr, 8);
+        body[4 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+        memcpy(body + 4 + 12, &sz, 4);
+        mig::Request rq{};
+        rq.id = mig_id;
+        rq.kobj_data = obj;
+        rq.bits = 0x80000000u;
+        rq.size = 24 + sizeof body;
+        rq.body = body;
+        mig::ReplySpec out;
+        int32_t rc = iokit::serve(kind, rq, out) ? out.ret : 0x7fffffff;
+        vm::g_guest_hi = saved_hi;
+        return rc;
+      };
+
+      auto get_xml_prop = [&](uint64_t obj, const char* name) {
+        std::string req, ool;
+        putCStr(req, name);
+        (void)ask(2805, static_cast<uint32_t>(obj), req, nullptr, mig::Kobj::kIoObject, nullptr, &ool);
+        return ool;
+      };
+
+      // 1. IOHIDSetParameter / IOHIDSetAccelerationWithKey sends a 4-byte LE int32 OSData
+      //    via io_connect_set_properties (2821) on IOHIDSystem (0x30000 = 3.0x).
+      const char fixed3[4] = {0x00, 0x00, 0x03, 0x00};  // 0x00030000 LE
+      Val data_req = Val::dictOf({
+          {"HIDTrackpadAcceleration", Val::data(std::string(fixed3, sizeof fixed3))},
+      });
+      std::string bin_req("\xd3\x00\x00\x00", 4);
+      encode(data_req, true, bin_req);
+      expect("IOHIDSystem 2821 OSData HIDTrackpadAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_req), 0);
+
+      std::string params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects updated HIDTrackpadAcceleration",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x30000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters preserves existing HIDClickTime",
+             params_xml.find("<key>HIDClickTime</key>") != std::string::npos, 1);
+      std::string ptr_accel_xml = get_xml_prop(ptr_obj, "HIDTrackpadAcceleration");
+      expect("pointer service reflects updated HIDTrackpadAcceleration",
+             ptr_accel_xml.find("0x30000") != std::string::npos, 1);
+
+      // 2. Nested HIDParameters dict with float <real> and 32-bit negative OSNumber (-1.0 = -65536).
+      const std::string xml_nested =
+          "<dict><key>HIDParameters</key><dict>"
+          "<key>HIDPointerAcceleration</key><real>2.5</real>"
+          "<key>HIDTrackpadScrollAcceleration</key><integer>0x18000</integer>"
+          "</dict></dict>";
+      expect("IOHIDSystem 2828 nested HIDParameters",
+             set_props(2828, mig::Kobj::kIoObject, hidsys_obj, xml_nested), 0);
+      Val neg32 = Val(uint64_t{0xffff0000u});  // -65536 in 32-bit 16.16 fixed point
+      neg32.bits = 32;
+      Val neg_req = Val::dictOf({{"HIDMouseAcceleration", neg32}});
+      std::string bin_neg("\xd3\x00\x00\x00", 4);
+      encode(neg_req, true, bin_neg);
+      expect("IOHIDSystem 2821 signed 32-bit OSNumber HIDMouseAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_neg), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects float HIDPointerAcceleration (2.5 -> 0x28000)",
+             params_xml.find("<key>HIDPointerAcceleration</key><integer size=\"64\">0x28000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters reflects HIDTrackpadScrollAcceleration (0x18000)",
+             params_xml.find("<key>HIDTrackpadScrollAcceleration</key><integer size=\"64\">0x18000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters sign-extends negative 32-bit HIDMouseAcceleration",
+             params_xml.find("<key>HIDMouseAcceleration</key><integer size=\"64\">0xffffffffffff0000</integer>") !=
+                 std::string::npos,
+             1);
+
+      // 3. Setting HIDTrackpadAcceleration directly on the pointer IOHIDEventService (2828)
+      //    also updates shared state visible via IOHIDSystem.
+      const std::string xml_ptr =
+          "<dict><key>HIDTrackpadAcceleration</key><integer>0x20000</integer></dict>";
+      expect("pointer service 2828 HIDTrackpadAcceleration",
+             set_props(2828, mig::Kobj::kIoObject, ptr_obj, xml_ptr), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters sees update written via pointer service",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x20000</integer>") !=
+                 std::string::npos,
+             1);
     }
   }
 

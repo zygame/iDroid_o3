@@ -5,11 +5,13 @@
 // on both the calling thread (RUSAGE_THREAD fast path) and a peer thread (/proc/self/task/<tid>),
 // plus short-buffer, unknown-flavor, retired-thread, and invalid-kobject error handling.
 //   scripts/test-host.sh
+#include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -22,15 +24,28 @@
 #include <cstring>
 
 #include "../../kernel/ipc.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
+
+namespace shm {
+bool wait_raw(std::atomic<uint32_t>* w, uint32_t expect, int64_t, bool*) {
+  syscall(SYS_futex, w, FUTEX_WAIT, expect, nullptr, nullptr, 0);
+  return true;
+}
+void wake_all(std::atomic<uint32_t>* w) {
+  w->fetch_add(1, std::memory_order_release);
+  syscall(SYS_futex, w, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+}
+}  // namespace shm
 
 uint32_t g_log_mask = 0;
 char g_exe_path[1024] = "threadinfotest";
@@ -61,6 +76,13 @@ void logf(const char* fmt, ...) {
 }
 
 // Stubs for unused subsystems referenced by other switch arms in mig.cpp / signals.cpp.
+namespace identity {
+const Identity& get() {  // the phone's (host_info's CPU subtype)
+  static const Identity phone;
+  return phone;
+}
+}  // namespace identity
+
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
 int protect(uint64_t, uint64_t, int) { return 0; }
@@ -78,6 +100,7 @@ int current_task() { return 0; }
 int32_t pid_of_task(int t) { return t == 3 ? 4242 : (t == 0 ? getpid() : -1); }
 uint32_t task_port_name(int, int32_t) { return 0; }
 int host_special_get(int, uint32_t*) { return 4; }
+uint32_t io_main_port() { return 0; }
 int host_special_set(int, uint32_t) { return 0; }
 int special_port_get(int, int, uint32_t*) { return 4; }
 int special_port_set(int, int, uint32_t) { return 0; }
@@ -341,6 +364,11 @@ void dump_state() {}
 namespace trap {
 void dispatch(Ctx&, int) {}
 void task_counters(int, uint8_t (&)[96], bool) {}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (!vm::range_in_guest(dst, n)) return false;
   iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
@@ -890,6 +918,110 @@ int main() {
               call_policy_set(kSelfPort, mig::Kobj::kTask, 0, 1, 0, nullptr, 8, &pret) &&
               pret == kKernInvalidArgument && threads::policy_calls == 3,
           "MIG_thread_policy_set rejects truncated payload and non-thread kobject");
+    const int32_t prec_words[1] = {32};
+    check(call_policy_set(0x5999, mig::Kobj::kThread, 0, 3, 1, prec_words, 12, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 4 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetPrecedence &&
+              threads::policy_last.importance == 32 &&
+              call_policy_set(0x5999, mig::Kobj::kThread, 0, 3, 0, nullptr, 8, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 4,
+          "MIG_thread_policy_set dispatches THREAD_PRECEDENCE_POLICY and rejects empty payload");
+
+    // MIG_thread_policy (3616, pthread_setschedparam) and MIG_thread_set_policy (3624) wire parsing.
+    auto call_thread_policy = [](uint32_t port, mig::Kobj kind, uint32_t bits, int32_t policy, uint32_t count,
+                                 const int32_t* base, int32_t set_limit, uint32_t payload_bytes, int32_t* ret_out) {
+      uint8_t body[80] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &policy, 4);
+      memcpy(body + 12, &count, 4);
+      if (base && count && count <= 5) memcpy(body + 16, base, 4 * count);
+      if (count <= 5) memcpy(body + 16 + 4 * count, &set_limit, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + 8 + payload_bytes;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3616;  // MIG_thread_policy
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+    const int32_t rr63[2] = {63, 10}, ts47[1] = {47}, fifo15[1] = {15};
+    check(call_thread_policy(0x5999, mig::Kobj::kThread, 0, 2, 2, rr63, 1, 20, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 5 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 32,
+          "MIG_thread_policy dispatches POLICY_RR priority 63");
+    check(call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 1, 1, ts47, 1, 16, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 6 && threads::policy_port == kSelfPort &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 16 &&
+              call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 4, 1, fifo15, 1, 16, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 7 && threads::policy_last.importance == -16,
+          "MIG_thread_policy dispatches POLICY_TIMESHARE and POLICY_FIFO");
+    check(call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 99, 1, ts47, 1, 16, &pret) &&
+              pret == qos_nice::kKernInvalidPolicy &&
+              call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 2, 2, rr63, 1, 16, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_policy(kSelfPort, mig::Kobj::kTask, 0, 1, 1, ts47, 1, 16, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 7,
+          "MIG_thread_policy rejects invalid policy, truncated payload, and non-thread kobject");
+
+    auto call_thread_set_policy = [](uint32_t port, mig::Kobj kind, uint32_t pset, int32_t policy, uint32_t base_cnt,
+                                     const int32_t* base, uint32_t lim_cnt, const int32_t* lim,
+                                     uint32_t payload_bytes, int32_t* ret_out) {
+      uint8_t body[96] = {};
+      uint32_t dcnt = 1;
+      memcpy(body, &dcnt, 4);
+      memcpy(body + 4, &pset, 4);  // mach_msg_port_descriptor_t (12 bytes, type 0)
+      body[16 + 4] = 1;            // NDR at offset 16 (4 + 12): {0,0,0,0,1,0,0,0}
+      uint8_t* data = body + 24;
+      memcpy(data, &policy, 4);
+      memcpy(data + 4, &base_cnt, 4);
+      if (base && base_cnt && base_cnt <= 5) memcpy(data + 8, base, 4 * base_cnt);
+      const uint32_t loff = 8 + 4 * (base_cnt <= 5 ? base_cnt : 0);
+      memcpy(data + loff, &lim_cnt, 4);
+      if (lim && lim_cnt && lim_cnt <= 1) memcpy(data + loff + 4, lim, 4 * lim_cnt);
+      mig::Request rq{};
+      rq.bits = 0x80000000u;  // MACH_MSGH_BITS_COMPLEX
+      rq.size = 24 + 16 + 8 + payload_bytes;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3624;  // MIG_thread_set_policy
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+    const int32_t lim63[1] = {63}, lim_bad[1] = {128};
+    check(call_thread_set_policy(0x5999, mig::Kobj::kThread, 0x3003, 2, 2, rr63, 1, lim63, 24, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 8 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 32 &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 4, 1, fifo15, 1, lim63, 20, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 9 && threads::policy_last.importance == -16,
+          "MIG_thread_set_policy dispatches complex POLICY_RR and POLICY_FIFO requests");
+    check(call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0, 2, 2, rr63, 1, lim63, 24, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 2, 2, rr63, 1, lim63, 20, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 1, 1, ts47, 1, lim_bad, 20, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kTask, 0x3003, 1, 1, ts47, 1, lim63, 20, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 9,
+          "MIG_thread_set_policy rejects null pset, truncated limit, out-of-range limit, and non-thread kobject");
 
     ipc::remap_from = ipc::remap_to = 0;
     ipc::owned_self = 0;
@@ -1386,52 +1518,102 @@ int main() {
               exc[0] == 0 && exc[1] == 0 && exc[2] == 0 && exc[3] == 0,
           "ARM_EXCEPTION_STATE64 answers 4 zero words");
 
-    // Repeated unsupported or short-buffer thread_get_state calls log once per (flavor, count).
-    uint32_t dbg[132] = {};
+    // ARM_DEBUG_STATE64 (15, 130 words): no thread has debug state, so every word is zero.
+    // A larger buffer comes back as 130 words, a smaller one is refused; neither success logs.
+    uint32_t dbg[132];
     const int before = g_get_state_logs;
+    memset(dbg, 0xa5, sizeof dbg);
     uint32_t cnt = 130;
-    const int r1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    const int d1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    bool dbg_zero = true;
+    for (uint32_t i = 0; i < 130; ++i) dbg_zero = dbg_zero && dbg[i] == 0;
+    check(d1 == 0 && cnt == 130 && dbg_zero && dbg[130] == 0xa5a5a5a5u,
+          "ARM_DEBUG_STATE64 answers 130 zero words");
+    memset(dbg, 0xa5, sizeof dbg);
+    cnt = 132;
+    const int d2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    dbg_zero = true;
+    for (uint32_t i = 0; i < 130; ++i) dbg_zero = dbg_zero && dbg[i] == 0;
+    check(d2 == 0 && cnt == 130 && dbg_zero && dbg[130] == 0xa5a5a5a5u,
+          "ARM_DEBUG_STATE64 with a larger buffer answers 130 zero words");
+    check(g_get_state_logs == before, "answered thread_get_state (15, 130) logs nothing");
+    cnt = 129;
+    const int d3 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    cnt = 129;
+    const int d4 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
+    check(d3 == 4 && d4 == 4 && g_get_state_logs == before + 1 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 129") == 0,
+          "short-buffer thread_get_state (15, 129) returns KERN_INVALID_ARGUMENT and logs once");
     cnt = 130;
-    const int r2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(r1 == 4 && r2 == 4 && g_get_state_logs == before + 1 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 130") == 0,
-          "repeated thread_get_state (15, 130) logs once");
-    cnt = 131;
-    const int r3 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    cnt = 131;
-    const int r4 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(r3 == 4 && r4 == 4 && g_get_state_logs == before + 2 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 131") == 0,
-          "adjacent thread_get_state (15, 131) logs separately and once");
+    cnt = 130;
+    check(thread_get_state_port(0x5eed, 15, dbg, &cnt) == 4,
+          "ARM_DEBUG_STATE64 on a port that names no thread returns KERN_INVALID_ARGUMENT");
+    {
+      // Through MIG (3603): the reply carries old_stateCnt and the 130 words.
+      uint32_t body[4] = {0, 1, 15, 130};
+      mig::Request rq{};
+      rq.id = 3603;
+      rq.size = 24 + sizeof body;
+      rq.remote = kSelfPort;
+      rq.local = 0x2003;
+      rq.body = reinterpret_cast<uint8_t*>(body);
+      trap::Ctx ctx{};
+      uint32_t reply[256], size = 0;
+      memset(reply, 0xa5, sizeof reply);
+      uint64_t notifier = 0;
+      bool ok = mig::parse(rq);
+      if (ok) mig::serve(ctx, mig::Kobj::kThread, rq, reinterpret_cast<uint8_t*>(reply), sizeof reply, &size, &notifier);
+      ok = ok && size == 40 + 4 * 130 && reply[5] == 3603 + 100 && reply[8] == 0 && reply[9] == 130;
+      for (uint32_t i = 0; ok && i < 130; ++i) ok = reply[10 + i] == 0;
+      check(ok, "thread_get_state ARM_DEBUG_STATE64 MIG reply carries 130 zero words");
+    }
+
+    // Repeated unsupported or short-buffer thread_get_state calls log once per (flavor, count).
+    // ARM_DEBUG_STATE32 (14, 66 words) stays refused: XNU has none for a 64-bit thread.
+    const int logged = g_get_state_logs;
+    cnt = 66;
+    const int r1 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 66;
+    const int r2 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(r1 == 4 && r2 == 4 && g_get_state_logs == logged + 1 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 66") == 0,
+          "repeated thread_get_state (14, 66) logs once");
+    cnt = 67;
+    const int r3 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 67;
+    const int r4 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(r3 == 4 && r4 == 4 && g_get_state_logs == logged + 2 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 67") == 0,
+          "adjacent thread_get_state (14, 67) logs separately and once");
     cnt = 0;
     const int r5 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
     cnt = 0;
     const int r6 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
-    check(r5 == 4 && r6 == 4 && g_get_state_logs == before + 3 &&
+    check(r5 == 4 && r6 == 4 && g_get_state_logs == logged + 3 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 0 count 0") == 0,
           "thread_get_state (0, 0) logs once without colliding with empty slots");
     cnt = 1;
     const int r7 = thread_get_state_port(kSelfPort, 6, dbg, &cnt);
     cnt = 1;
     const int r8 = thread_get_state_port(kSelfPort, 6, dbg, &cnt);
-    check(r7 == 4 && r8 == 4 && g_get_state_logs == before + 4 &&
+    check(r7 == 4 && r8 == 4 && g_get_state_logs == logged + 4 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 6 count 1") == 0,
           "short-buffer thread_get_state (6, 1) logs once");
 
     // Forked children reset deduplication state and log their own first occurrence.
     guest_signals_on_fork(nullptr);
-    cnt = 130;
-    const int f1 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    cnt = 130;
-    const int f2 = thread_get_state_port(kSelfPort, 15, dbg, &cnt);
-    check(f1 == 4 && f2 == 4 && g_get_state_logs == before + 5 &&
-              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 15 count 130") == 0,
-          "fork reset allows thread_get_state (15, 130) to log once again");
+    cnt = 66;
+    const int f1 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    cnt = 66;
+    const int f2 = thread_get_state_port(kSelfPort, 14, dbg, &cnt);
+    check(f1 == 4 && f2 == 4 && g_get_state_logs == logged + 5 &&
+              strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 14 count 66") == 0,
+          "fork reset allows thread_get_state (14, 66) to log once again");
     cnt = 0;
     const int f3 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
     cnt = 0;
     const int f4 = thread_get_state_port(kSelfPort, 0, dbg, &cnt);
-    check(f3 == 4 && f4 == 4 && g_get_state_logs == before + 6 &&
+    check(f3 == 4 && f4 == 4 && g_get_state_logs == logged + 6 &&
               strcmp(g_last_get_state_log, "ikernel: thread_get_state: flavor 0 count 0") == 0,
           "fork reset allows thread_get_state (0, 0) to log once again");
   }
@@ -1524,12 +1706,96 @@ int main() {
       };
 
       const char kSrcText[16] = "vm_read_ok_1234";
+      memcpy(reinterpret_cast<void*>(gbase + 128), kSrcText, sizeof kSrcText);
       int32_t ret = -1;
       uint64_t outsize = 0;
-      check(run_read_overwrite(4808, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, gbase + 256, &ret, &outsize) &&
+      check(run_read_overwrite(4808, gbase + 128, sizeof kSrcText, gbase + 256, &ret, &outsize) &&
                 ret == kKernSuccess && outsize == sizeof kSrcText &&
                 memcmp(reinterpret_cast<void*>(gbase + 256), kSrcText, sizeof kSrcText) == 0,
-            "mach_vm_read_overwrite copies bytes into guest buffer");
+            "mach_vm_read_overwrite copies guest bytes into guest buffer");
+
+      // Source addresses outside [kGuestLo, guest_hi()) must never read host/ikernel memory.
+      check(!vm::range_in_guest(reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText),
+            "host stack buffer lies outside guest range");
+      memset(reinterpret_cast<void*>(gbase + 256), 0x5a, sizeof kSrcText);
+      check(run_read_overwrite(4808, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, gbase + 256, &ret,
+                               nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/ &&
+                memcmp(reinterpret_cast<void*>(gbase + 256), "\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a",
+                       sizeof kSrcText) == 0,
+            "mach_vm_read_overwrite rejects host stack source and leaves dst untouched");
+      check(run_read_overwrite(4808, vm::kGuestLo - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects source straddling kGuestLo");
+      check(run_read_overwrite(4808, vm::guest_hi() - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects source straddling guest_hi");
+      check(run_read_overwrite(4808, UINT64_MAX - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects wrapping source range");
+      check(run_read_overwrite(4808, 0, 0, 0, &ret, &outsize) && ret == kKernSuccess && outsize == 0,
+            "zero-length mach_vm_read_overwrite succeeds with outsize 0");
+
+      auto run_vm_read = [](mig::Kobj kind, uint64_t src_addr, uint64_t sz, uint32_t body_len,
+                            uint8_t* reply_out, uint32_t cap, uint32_t* rsize_out) {
+        uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body + 8, &src_addr, 8);
+        memcpy(body + 16, &sz, 8);
+        mig::Request rq{};
+        rq.size = 24 + body_len;
+        rq.remote = 0x103;
+        rq.local = 0x2003;
+        rq.id = 4804;  // MIG_mach_vm_read
+        rq.body = body;
+        if (!mig::parse(rq)) return false;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, kind, rq, reply_out, cap, rsize_out, &notifier);
+        return true;
+      };
+      uint8_t rbuf[128] = {};
+      uint32_t rsize = 0;
+      uint32_t rbits = 0, ool_len = 0, rcnt = 0;
+      uint64_t ool_ptr = 0;
+      check(run_vm_read(mig::Kobj::kTask, gbase + 128, sizeof kSrcText, 24, rbuf, sizeof rbuf, &rsize),
+            "mach_vm_read parses valid guest request");
+      memcpy(&rbits, rbuf, 4);
+      memcpy(&ool_ptr, rbuf + 28, 8);
+      memcpy(&ool_len, rbuf + 40, 4);
+      memcpy(&rcnt, rbuf + 52, 4);
+      check((rbits & 0x80000000u) != 0 && rbuf[39] == 1 && ool_ptr != 0 &&
+                ool_len == sizeof kSrcText && rcnt == sizeof kSrcText &&
+                memcmp(reinterpret_cast<const void*>(ool_ptr), kSrcText, sizeof kSrcText) == 0,
+            "mach_vm_read returns guest bytes in OOL descriptor");
+
+      auto vm_read_err = [&](mig::Kobj kind, uint64_t src_addr, uint64_t sz, uint32_t body_len) -> int32_t {
+        uint8_t reply[128] = {};
+        uint32_t sz_out = 0;
+        if (!run_vm_read(kind, src_addr, sz, body_len, reply, sizeof reply, &sz_out)) return -1;
+        uint32_t bits = 0;
+        memcpy(&bits, reply, 4);
+        if (bits & 0x80000000u) return 0;
+        int32_t kr = -1;
+        memcpy(&kr, reply + 32, 4);
+        return kr;
+      };
+      check(vm_read_err(mig::Kobj::kTask, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, 24) ==
+                1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects host stack source");
+      check(vm_read_err(mig::Kobj::kTask, vm::kGuestLo - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects source straddling kGuestLo");
+      check(vm_read_err(mig::Kobj::kTask, vm::guest_hi() - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects source straddling guest_hi");
+      check(vm_read_err(mig::Kobj::kTask, UINT64_MAX - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects wrapping source range");
+      check(vm_read_err(mig::Kobj::kThread, gbase + 128, sizeof kSrcText, 24) ==
+                4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects non-task kobject port");
+      check(vm_read_err(mig::Kobj::kTask, gbase + 128, sizeof kSrcText, 16) ==
+                4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects truncated payload");
+      check(vm_read_err(mig::Kobj::kTask, gbase + 128, 0, 24) == 4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects zero-length read");
 
       // Overlapping same-task range: dst = src + 4 must copy the original pre-write bytes cleanly.
       memcpy(reinterpret_cast<void*>(gbase + 512), "0123456789abcdef", 16);
@@ -1834,6 +2100,36 @@ int main() {
     check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects kTaskName");
     identity::g_mac = false;
     proc::g_sup_ok = false;
+  }
+
+  // A held process (pid_suspend): its guest threads stand where they would next enter guest
+  // code, whether they return from a call or start, until the hold ends.
+  {
+    static TaskHold hold;
+    static std::atomic<int> through{0};
+    g_task_hold = &hold;
+    __atomic_store_n(&hold.held, 1, __ATOMIC_RELEASE);
+    pthread_t leaving, starting;
+    pthread_create(&leaving, nullptr, [](void*) -> void* {
+      static ThreadHost block{};
+      static ucontext_t regs{};
+      stop_if_suspended(&block, &regs);
+      ++through;
+      return nullptr;
+    }, nullptr);
+    pthread_create(&starting, nullptr, [](void*) -> void* {
+      wait_task_hold();
+      ++through;
+      return nullptr;
+    }, nullptr);
+    usleep(100 * 1000);
+    check(through.load() == 0, "a held process's threads do not enter guest code");
+    __atomic_store_n(&hold.held, 0, __ATOMIC_RELEASE);
+    shm::wake_all(&hold.seq);
+    pthread_join(leaving, nullptr);
+    pthread_join(starting, nullptr);
+    check(through.load() == 2, "they go on once the hold ends");
+    g_task_hold = nullptr;
   }
 
   printf(failures ? "FAILED\n" : "done\n");

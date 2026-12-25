@@ -133,6 +133,13 @@ enum Op : uint32_t {
   // submitted it. Echo its id only after teardown has finished. A surface
   // poll on another connection is insufficient while that call can still run.
   kSurfaceClientGone = 19,
+  // A CPU published surface in[0] while still writing it. Invalidate a clean
+  // device copy only; this is not a lock or a request for the GPU's pixels.
+  kSurfacePublish = 20,
+  // Resize the host display window's backing image reader to in[0] x in[1] pixels
+  // (e.g. when an iPhone Duo switches between its outer and inner panels).
+  // kIOReturnUnsupported where the host has no display of its own. Of no client.
+  kDisplayMode = 21,
 };
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;

@@ -32,7 +32,7 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log", "fwprep-camera.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
@@ -45,10 +45,26 @@ final class LogShare {
         return archive(LogProvider.dir(c), out -> {
             Device guest = Device.current(c);
             File home = guest.home(c);
+            long now = System.currentTimeMillis();
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + " (network-v4 written " + NetworkSummary.writtenAgo(new File(home, "network-v4"), now) + ")"
+                    + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
+                    + " (network-dns written " + NetworkSummary.writtenAgo(new File(home, "network-dns"), now)
+                    + ", publisher lock " + NetworkLink.publisherStatus(home) + ")"
+                    + "\n- idroid-dns in root: "
+                    + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    + "\n- DNS daemon evidence: "
+                    + NetworkSummary.daemonEvidence(new File(home, "ikernel.log"))
+                    // Only a check the user ran and consented to (Settings): collecting
+                    // logs must not itself send the guest to example.com.
+                    + "\n- Last guest network check (en0/libc DNS/HTTPS): "
+                    + NetworkSummary.lastNetworkCheck(new File(home, "network-check.last"), now)
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
+                    + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
+                    + "\n- Panel bitmap draws (process)=" + PanelView.bitmapDraws.get()
+                    + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
@@ -57,6 +73,26 @@ final class LogShare {
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
+    }
+
+    static String cameraDaemonCounts(File log) {
+        if (!log.isFile()) return "no ikernel.log";
+        try (RandomAccessFile in = new RandomAccessFile(log, "r")) {
+            long total = in.length();
+            int length = (int) Math.min(LOG_TAIL, total);
+            long from = total - length;
+            in.seek(from);
+            byte[] buf = new byte[length];
+            in.readFully(buf);
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            if (from > 0) {
+                int nl = text.indexOf('\n');
+                text = nl >= 0 ? text.substring(nl + 1) : "";
+            }
+            return CameraEvidence.summarize(text);
+        } catch (IOException ignored) {
+            return "unreadable ikernel.log";
+        }
     }
 
     private static int thermalStatus(Context c) {

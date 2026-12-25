@@ -1,28 +1,123 @@
 # iDroid_o3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
-本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`873056e7`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
-- **当前优化分支**：`opt/xring-o3-perf`（提交 `79f27c02`）
-- **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）
+## O3 1511 · 上游合并、大屏零拷贝动态分辨率与相机/崩溃修复
 
-## 优化补丁汇总（7 个）
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1511-o3` / `1511`），使用同一签名可直接覆盖升级 `1510`。
+- 上游合并：合并 `tiann/iDroid` `main`（`873056e7`，77 个提交），重放 9 个 `metal2vulkan` 与 7 个 `reims-vgpu` O3 补丁；移植上游 PR `#4777`（`NetworkLink` 默认网络回调竞态修复）。iOS/macOS guest bundle、守护进程及 Mesa/PanVK 驱动 `.so` 已从上游 `beta`（`873056e7`）同步。
+- 方案 A · 折叠屏大屏零拷贝动态分辨率（消除闪烁）：Duo 启用 `DisplayLink`（`--display`、`kDisplayMode = 21`、`DisplayOut::resize`、按显示器拆分 `FrameInfo`、`app/jni/display.c` 按尺寸 LRU 回收、`DuoDisplay`/`DuoTurns` Z Fold 8 回退与竖屏锁定）；回退位图路径扩至 4 槽环形缓冲（`PanelView.FRAME_RING = 4`）。
+- 相机 ISP 预热跳过：依据 `1510` `fwprep-job.log` 确认的调用点摘要，在 Duo 缓存中将 `0x1B074E658` 改为 `NOP`（`keep: true`，补丁版本升至 `duo-7`）。
+- 崩溃治理：在 `tools/fwprep/launchd.go` 中禁用 `com.apple.ap.promotedcontentd`（`p1-2-v42`），避免 `APFoundation` 中 7 次 `SIGILL` 崩溃循环。
+- 地图“无互联网连接”说明：`device.txt` 显示 `Saved IPv4 default route: direct`（`gateway == 0`，典型 Android 全隧道 TUN VPN 场景）。`kernel/bsd_if.cpp` 按 XNU 语义不设置 `RTF_GATEWAY`（`AF_LINK`），`NetworkLink.java` 清除 `TRANSPORT_VPN` 标记，因此 `configd` 不选举 `PrimaryService` 导致地图横幅提示离线；但 `Network.framework` 与 `DNSAgent` 仍可正常加载瓦片。为保持与 XNU 及测试不变量一致，本版不伪造默认网关或 VPN 类型。
+
+## O3 1510 · 代码审查修复与包名清理
+
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1510-o3` / `1510`），使用同一签名可直接覆盖升级 `1509`。
+- `tools/fwprep`：修正 dyld export trie `exportFlagReexport` 位掩码（`0x2` → `0x8`）与 terminal 边界校验，拒绝 re-export / absolute / stub+resolver 非普通符号；Duo 缓存 ISP 调用点改为优先探测 `retPC - 4`（必要时回退 `retPC`）；`replayDuoPrewarm` 改用 `io.ReadAll` + `LimitReader` 并跳过空内容；补丁版本升至 `duo-6`。
+- `kernel`：`provider_fd` 改为每进程 8 槽原子追踪表（溢出回退 `readlink`），消除 `cameracaptured` 每次文件 `mmap`/`close` 上的热路径 `readlink`；`log_camera_stdio` 先确认 `copy_in` 且内容非空再消耗 256 次配额；`log_crash_images` 的帧名缓冲区改为栈局部数组并增加 `uint64_t` 回绕检查。
+- Android 日志统计：[`NetworkSummary.daemonEvidence`](app/src/dev/idroid/panel/NetworkSummary.java) 修正 `] idroid-dns:` 截取偏移并跳过截断首行；[`LogShare.cameraDaemonCounts`](app/src/dev/idroid/panel/LogShare.java) 跳过截断首行；[`CameraEvidence.summarize`](app/src/dev/idroid/panel/CameraEvidence.java) 去除行尾 `\r`。
+- 包名隔离遗漏修复：[`scripts/demo.sh`](scripts/demo.sh) `am start` 显式指定 `$PKG/dev.idroid.panel.MainActivity`，[`gpu/perf/app-drag.sh`](gpu/perf/app-drag.sh) 焦点正则与 [`tests/host/test_ipa_preflight.py`](tests/host/test_ipa_preflight.py) mock `run-as` 同步改为 `dev.idroid.o3`。
+- GPU 补丁：`metal2vulkan` 3 个与 `reims-vgpu` 4 个新增补丁补齐 `Upstream-Status: Pending`；`places.rs` 的 `take_from` 不可达失败分支改为归还块后回退到新分配，并重新构建 `gpu-host` / `libreims_vgpu.so`。
+- 已知限制：相机黑屏/预览仍待真机验证（`duo-6` 将在真机记录 `retPC - 4` 的实际 ISP `BL` 调用目标）。
+
+## O3 1509 · 独立安装包
+
+- 应用名 iDroid O3，包名 `dev.idroid.o3`。与上游及 1508 并存，保留旧应用直到数据备份完成。首次启动需单独配置固件和权限，不会自动迁移旧数据。
+- 分离文件、日志、权限服务和快捷方式，更新检查指向 O3。保留 1508 的双位图显示改动，用户反馈输入闪烁已消失。相机预览仍待解决。
+
+## O3 1508 · 相机诊断与输入闪烁测试版
+
+- “提交问题”的预填表单和模板选择均转到 zygame/iDroid_o3，需仓库管理员开启 Issues。
+- 1507 日志显示相机服务收到请求，但没有打开视频流。1508 在指定 Duo 缓存上记录 ISP 调用目标，不跳过未经确认的函数。
+- 备用显示路径交替使用两张位图，增加一帧内存开销。复现输入闪烁后请在同一进程导出日志，对照 device.txt 中的 Panel bitmap draws 和 Layer submit。
+- 黑屏和闪烁均需真机验证。请勿公开完整日志。
+
+## O3 1507 · 网络与线程调度预览版
+
+[查看 1507 发布说明与源码](https://github.com/zygame/iDroid_o3/releases/tag/o3-1507) · [1507 源码](https://github.com/zygame/iDroid_o3/tree/fix/xring-o3-1507)
+
+小米 18 Fold（玄戒 O3）测试版，版本号 0.12.0-1507-o3，可覆盖安装同签名的 1505 和 1506。请先备份重要数据。
+
+- 为 iOS 网络路径补充 DNSAgent，修正 Wi-Fi 配置残留和导出日志时的 DNS 锁检查。
+- 修正线程栈提示、互斥锁策略及辅助线程优先级。导出的 device.txt 包含提交与呈现间隔统计。
+- 增加 ISP 调用栈和相机设备查询记录。应用内“源代码”指向 O3 仓库。
+
+**已知限制** 1506 真机仍出现相机会话创建超时。1507 的相机预览、Apple 应用内容加载和流畅度改善均待真机确认。请勿公开上传含个人信息的完整日志。
+
+APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 dirty 后缀），沿用 1505 的 GPU 和 guest 组件。请按下列 SHA-256 核对文件。
+
+`896fc1951d55d94a5f119bdc8dd3cf6a9e1804ae9ba7879b013bb30d92eb8fcd`
+
+本轮移植上游 tiann/iDroid 的 #4766、#4702、#4779 和 #3513。测试时请分别检查 App Store 首页、Safari 网页和相机首帧，并在安卓设置中运行“网络诊断”。
+
+## O3 1506 · 相机与显示诊断
+
+分支 `fix/xring-o3-1506` 基于 1505（`df7916bc`）。新增相机会话 IPC 记录、启动后 3、8、15 秒的线程采样、ISP 模块映射结果和显示帧间隔统计。固件准备工具会保留预热扫描结果。
+
+复现时打开相机至少 30 秒，再从安卓端导出日志。重点检查 `fwprep-job.log` 与本次启动的 `ikernel.log`。分享前请检查日志中的个人信息。
+
+## O3 1505 · 相机 Provider 证据与 Duo ISP 预热尝试
+
+分支 `fix/xring-o3-1505`（`df7916bc`）：在 `ikernel` 记录相机 provider 加载证据（`92f64ed3`）；在 Duo 缓存按符号名定位并尝试跳过 ISP shader prewarm（`54345b29`）。
+
+## O3 1504 · DNS 分层定位与崩溃模块统计
+
+分支 `fix/xring-o3-1504`（`eb38a0f8`）：证明失效的 DNS 层并解除发布者锁卡死（`f22c03b4`）；在 `ikernel` 记录 guest 崩溃所在模块名并统计 `cameracaptured` 启停（`50d8dfcd`）。
+
+## O3 1503 · 上游合并、镜头筛选与无网络分层诊断
+
+分支 `fix/xring-o3-1503-full`（`9ff144c6`）：合并上游 `tiann/iDroid` `main`（`1c8632da`）；`fwprep` 按 board profile 仅配置匹配镜头并跳过不匹配镜头（`3cc840dd`）；无网络时按 en0 / libc / TCP / HTTPS 分层输出诊断（`4d246c40`）。
+
+## O3 1502 · GPU Whole-out 归因与 DNS/相机边界收敛
+
+提交 `b542c8f8`：新增 `reims-vgpu` whole-out 字节按阻塞原因与下次访问归因补丁；收紧 DNS 迁移边界（`a2df0471`）；相机显式选择 board profile 并记录全链路日志（`dbe4af3b`）。
+
+## O3 1501 · Duo 相机切片与独立 DNS 任务
+
+提交 `cfa58f34`：Duo 相机黑屏诊断并支持 `arm64e_x1` provider 切片（`68fb0d34`）；不依赖 `mDNSResponder` 注册 DNS 任务并记录 DNS 活动（`0e329177`）。
+
+## O3 1500 · Duo iPhone 入口补全与 GPU 补丁增补
+
+分支 `fix/xring-o3-1500`（`149514a9` / `32044396`）：赋予 iPhone Duo 完整 iPhone 硬件、面板、Sileo 与安全启动入口，按 root board profile 配置相机；GPU 新增跨 fence-update 延迟 whole-out 与队列内松散 image block 复用。
+
+## O3 1498 – 1499 · 真机诊断探针与池压力回收
+
+提交 `7203d79d`、`83801aee`：`1498` 新增 `diag1498` 诊断补丁定性 XRing O3 host import 内存类型不交；`1499` 新增跨 fence-wait 延迟 whole-out、池内存压力下回收 image reserves、大块优先排空松散块队列与 import usage 探针。
+
+## O3 1497 · 首批 GPU 优化与独立 O3 架构
+
+分支 `opt/xring-o3-perf`（`79f27c02`，基于 `fix/xring-o3-disjoint-image-memory-v2` `8ff203a2` 与 `bd568cee`）：适配分离图像/缓冲区内存类型与 program-scope 纹理/采样器参数绑定，并落地首批 7 个 XRing O3 GPU 优化补丁。
+
+- **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）→ 已合并至上游 `main`（`873056e7`）
+
+## 优化补丁汇总（共 16 个：`metal2vulkan` 9 个、`reims-vgpu` 7 个）
 
 ### `metal2vulkan`（[`gpu/patches/metal2vulkan/series`](gpu/patches/metal2vulkan/series)）
 
-| 补丁 | 解决的问题与改动 |
-| --- | --- |
-| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址，解决 `rt-imports-refused` 全量拒绝（`1,143/1,143`）导致的 CPU 拷贝/下载开销与额外内存占用。 |
-| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
-| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
-| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
+| 补丁 | 轮次 | 解决的问题与改动 |
+| --- | --- | --- |
+| [`Runtime-support-disjoint-image-and-buffer-memory-typ.patch`](gpu/patches/metal2vulkan/Runtime-support-disjoint-image-and-buffer-memory-typ.patch) | 基线 | 支持图像与缓冲区内存类型不交：回退 `Source::HeapOwn` 并为无法使用 buffer Private 类型的 `Bind::Pooled` 图像引入纯 `VkDeviceMemory` 16 MiB image-only 块池（含热备用块与延迟释放）。 |
+| [`AIR-bind-program-scope-textures-and-samplers-as-para.patch`](gpu/patches/metal2vulkan/AIR-bind-program-scope-textures-and-samplers-as-para.patch) | 基线 | 将 program-scope 纹理与采样器作为参数绑定。 |
+| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 1497 | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址。注：真机定性（1498/1499 探针）显示此驱动上 region buffer 的 host import 因内存类型不交（offered `0x2` 与 listed `0x4100`）结构性不可能，`rt-imports-refused` 仍全量拒绝、走拷贝回退；探针保留作回归监测。 |
+| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 1497 | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
+| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | 1497 | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
+| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | 1497 | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
+| [`Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch`](gpu/patches/metal2vulkan/Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch) | 1498 | 输出 import-gate（驱动、内存类型位图、别名探测原因）、raster-order 扩展选择（EXT vs ARM）与 image pool 分档快照（每 10s 或增长 64 MiB）。 |
+| [`Runtime-reclaim-image-reserves-under-held-pressure-d.patch`](gpu/patches/metal2vulkan/Runtime-reclaim-image-reserves-under-held-pressure-d.patch) | 1499 | 在 held 内存压力下立即回收空闲 image reserves（释放时不再保留新热备用），排空 `Loose::ImageBlock` 队列时优先释放大块并探测 import usage。 |
+| [`Runtime-reuse-queued-loose-image-blocks-for-placemen.patch`](gpu/patches/metal2vulkan/Runtime-reuse-queued-loose-image-blocks-for-placemen.patch) | 1500 | 分配前优先整块复用队列内同内存类型且冗余不超过 1/16（上限 1 MiB）的 `Loose::ImageBlock`，并统计 `large_reuse_*` 与 `loose_delay_*` 指标。 |
 
 ### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)）
 
-| 补丁 | 解决的问题与改动 |
-| --- | --- |
-| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
-| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
-| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
+| 补丁 | 轮次 | 解决的问题与改动 |
+| --- | --- | --- |
+| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 1497 | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
+| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | 1497 | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
+| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 1497 | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
+| [`diag1498-count-import-refusal-paths-and-whole-out-bl.patch`](gpu/patches/reims-vgpu/diag1498-count-import-refusal-paths-and-whole-out-bl.patch) | 1498 | 统计 host-pointer 导入拒绝路径与 whole-out 阻塞原因计数。 |
+| [`decode-defer-whole-out-across-fence-waits-narrow-blo.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-waits-narrow-blo.patch) | 1499 | 跨 fence wait 延迟 whole-out 回写，并按 block 收窄阻塞范围。 |
+| [`decode-defer-whole-out-across-fence-updates.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-updates.patch) | 1500 | 跨 fence update 继续延迟 whole-out 回写，减少中间全量回传。 |
+| [`diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch`](gpu/patches/reims-vgpu/diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch) | 1502 | 按阻塞原因与下一次访问类型归因 whole-out 回写字节数。 |
 
 ## 真机验证关注指标（`gpu-host.log`）
 
@@ -33,10 +128,10 @@
 
 ## 测试 APK 打包说明
 
-- 本分支 7 个优化补丁均在 Android host 端（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`），未改动 `guest/` 与 iOS 端 bundle。
-- 打包时若为浅克隆仓库，请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（基于 `e52fbb82` 测试包 `1496` 顺延，如 `1497`）：
+- 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle、守护进程与 Mesa/PanVK 驱动 `.so` 同步自上游 `beta`（`873056e7`）。
+- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1511`）：
   ```sh
-  VERSION_NAME="0.11.0-236-g79f27c02" VERSION_CODE=1497 scripts/build-apk.sh
+  VERSION_NAME="0.12.0-1511-o3" VERSION_CODE=1511 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 
@@ -53,6 +148,7 @@
 
 <p align="center">
   Run unmodified iOS natively on Android, inside an ordinary app.<br>
+  Or iPadOS, macOS, watchOS, tvOS.<br>
   No flashing. No root. No CPU emulation.
 </p>
 
@@ -69,6 +165,8 @@
 iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
 on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
 emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
+Apple's other systems are built on the same kernel, so iDroid runs them too: see
+[Supported systems](#supported-systems).
 
 > **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
 > software: the app downloads the firmware directly from Apple's servers onto your device.
@@ -86,7 +184,25 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
 </p>
 
+## Supported systems
+
+| System | Device | Status | Download | Free storage |
+| --- | --- | --- | --- | --- |
+| **iOS 27.2.1** | iPhone 14 | Default, the most complete | 11 GB | 50 GB |
+| **iPadOS 27.2.1** | iPad mini (6th generation) | Supported | 10.5 GB | 50 GB |
+| **macOS 27.2.1** | MacBook Air (M1) | Experimental | 14 GB | 65 GB |
+| **watchOS 27.2** | Apple Watch Series 9 | Experimental | 5 GB | 24 GB |
+| **tvOS 27.3** ([guide](docs/tvos.md)) | Apple TV 4K | Experimental | 5 GB | 26 GB |
+| **HomeView Software 27.3** ([guide](docs/homeview.md)) | Apple HomeView | Experimental | 7.4 GB | 29 GB |
+
+Choose one on the welcome screen, and add others later in **Settings → Device**. The app
+downloads and prepares each of them on the phone. They are installed side by side, each with
+its own apps and data, and one runs at a time. In the experimental ones, some system services
+and apps do not work yet.
+
 ## What it can do
+
+This list is about iOS; the other systems share the kernel, the graphics and the network.
 
 - **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
   Switching away keeps iOS running in the background; force-stopping or uninstalling the app
@@ -116,7 +232,8 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
 
 ## How it works
 
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
+Android phones and Apple's devices share the arm64 architecture, so iDroid replaces only the
+kernel. iOS is the example here; the other systems run the same way:
 
 - **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
   answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
@@ -143,9 +260,9 @@ The in-app setup guide checks your device automatically. See
 | **Processor** | arm64 with LSE atomics |
 | **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
+| **Free storage** | 50 GB free for iOS (less when using a local IPSW file), 24 to 65 GB for [the other systems](#supported-systems) |
 | **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
+| **Firmware** | iOS 27.2.1 for iPhone 14, or [another system's](#supported-systems), downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started
 
@@ -154,16 +271,19 @@ The in-app setup guide checks your device automatically. See
    Untested builds of the latest code, made at every change, are the
    [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
    **Settings → About and updates → Beta builds** to be offered them in the app.
-2. Follow the first-run setup guide:
+2. Choose a system (iOS unless you pick another) and follow the first-run setup guide:
    - **Check device:** checks processor, kernel, memory, storage, and GPU.
    - **Allow processes:** lifts Android's child-process ("phantom process") limit
      (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
+   - **Get firmware:** downloads the required firmware (~11 GB for iOS, resumable) from
+     Apple's servers, or lets you pick a firmware file already on your phone.
    - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
+3. **Boot.** The first boot of iOS takes a few minutes at the Apple logo, like setting up a
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+   (by default there is no lock screen, and the side button does not lock; Settings → Display and graphics → Lock Screen turns the guest's own Lock Screen on, locking iOS when you leave iDroid and waking it to the Cover Sheet when you return — swipe up to unlock, with no guest passcode, so Android's lock remains the protection). macOS starts at its login
+   window instead: sign in as `darwin` with the password `darwin`.
+4. **Add another system** (optional) in **Settings → Device**, and switch between the
+   installed ones there. Switching shuts down the one that is running.
 
 ### External keyboards
 
@@ -188,6 +308,15 @@ movement, a mouse button press or scrolling. Typing alone does not capture the p
 For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
 in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the
 floating menu button.
+
+### Stylus
+
+An Android stylus such as the S Pen is an Apple Pencil on the iPad, with pressure, tilt,
+hovering and the eraser. A click of the pen's button is the Pencil's double-tap (in Notes,
+for example, it switches to the eraser and back). The iPhone and the Mac take no Apple Pencil,
+so there the pen is a mouse: hovering moves the pointer, the tip taps (the Mac's left
+button), and a click of the pen's button, or the tip with the button held, is a right click. The iPhone shows its
+pointer only with AssistiveTouch on, as for a mouse.
 
 ### Game controllers
 
@@ -219,7 +348,7 @@ the feedback plug-in. No USB takeover or root is needed.
 
 ### Running in Docker
 
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
+You can also run iOS with iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
 (via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
 (on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
 
@@ -254,6 +383,7 @@ Want to build iDroid from source, inspect how it works, or contribute?
 | --- | --- |
 | [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
 | [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
+| [docs/tvos.md](docs/tvos.md), [docs/homeview.md](docs/homeview.md) | Using the Apple TV and HomeView systems, and how their firmware is prepared |
 | [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
 | [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
 | [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
@@ -263,7 +393,8 @@ Want to build iDroid from source, inspect how it works, or contribute?
 ## Legal
 
 iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
-iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
+iOS, iPhone, iPad, iPadOS, Mac, macOS, Apple Watch, watchOS, Apple TV and tvOS are trademarks
+of Apple Inc.; Android is a trademark of Google LLC.
 
 This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names of
 system calls and MIG routines taken from the tables in Apple's open-source XNU;

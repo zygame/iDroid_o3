@@ -11,10 +11,10 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
- * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
- * and files/mac/ respectively. Imports use files/tv/ and files/homeview/.
- * The welcome screen or Settings
- * selects one device at a time and records its model in files/device, absent for the phone.
+ * The iPhone uses files/ itself. iPhone Duo, Apple Watch, iPad, Mac, Apple TV and HomeView use
+ * files/duo/, files/watch/, files/pad/, files/mac/, files/tv/ and files/homeview/. The welcome
+ * screen or Settings selects one device at a time and records its model in files/device, absent
+ * for the phone.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
@@ -31,6 +31,20 @@ enum Device {
             new long[] {51588L, 8965061L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone Duo (V68AP, T8160): its own build of iOS 27.2.1, for arm64e_x1, laid out as the
+     * phone's. Two panels, the outer one and the inner one it unfolds to (DuoDisplay); the
+     * shape here is the outer one's.
+     */
+    DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.2.1", "24B91034", "duo",
+            "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/"
+                    + "iPhone19,4_27.2.1_24B91034_Restore.ipsw",
+            13445557143L,
+            new String[] {"Firmware/all_flash/DeviceTree.v68ap.im4p", "141-28400-104.dmg.aea", "141-28898-100.dmg.aea"},
+            // The ZIP stores 74466 bytes for the tree. fwprep checks its 74522 bytes after inflation.
+            new long[] {74466L, 2415919104L, 9529458688L},
+            new long[] {16_500_000_000L, 6_400_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
+            55_000_000_000L, 1398f / 2034f, 1398),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -74,14 +88,31 @@ enum Device {
             new long[] {43125L, 32865328L, 2415919104L, 11274289152L},
             new long[] {18_000_000_000L, 6_440_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             65_000_000_000L, 16f / 9f, 1920),
-    /** Imported over ADB with a tvOS Metal client built from the installed APK. */
+    /**
+     * Apple HomeView, the square tabletop touchscreen. It runs tvOS with BreadBoard for its
+     * home. Its IPSW is laid out as the watch's: the shared cache is on the System volume.
+     */
     HOMEVIEW("HomeAccessory17,1", "Apple HomeView", "HomeView", "HomeView Software", "27.3", "24V669", "homeview",
-            "", 0, new String[] {"DeviceTree.j490ap.im4p"}, new long[] {0},
-            new long[5], 0, 1f, 1088),
-    /** Imported once over ADB. No IPSW exists, so never offer it for download. */
+            "https://updates.cdn-apple.com/2026FallFCS/3f1c29a3-3ef4-4b35-b4fd-c3db59a4fe11/"
+                    + "HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw",
+            8534079936L,
+            new String[] {"Firmware/all_flash/DeviceTree.j490ap.im4p", "141-74088-081.dmg.aea"},
+            new long[] {48783L, 7449083904L},
+            new long[] {13_322_605_482L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            29_000_000_000L, 1f, 1088),
+    /**
+     * Apple TV 4K (3rd generation), Wi-Fi. Apple publishes no IPSW of it, only the full OTA
+     * update, which is downloaded whole (ota): fwprep takes the device tree out of it too.
+     */
     TV("AppleTV14,1", "Apple TV 4K", "Apple TV", "tvOS", "27.3", "24K312", "tv",
-            "", 0, new String[] {"DeviceTree.j255ap.im4p"}, new long[] {0},
-            new long[5], 0, 16f / 9f, 3840);
+            "https://updates.cdn-apple.com/2026FallFCS/a93d10cd-4d00-446a-9de2-b795e2d4c68e/"
+                    + "com_apple_MobileAsset_SoftwareUpdate/"
+                    + "e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea",
+            4966055936L,
+            new String[] {"e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea"},
+            new long[] {4966055936L},
+            new long[] {11_990_000_000L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            26_000_000_000L, 16f / 9f, 3840);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, kind, system, version, build;
@@ -135,7 +166,17 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return this == PHONE || this == PAD || this == DUO;
+    }
+
+    /** Whether the device is an iPhone: the phone's own controls (quick actions, picture in picture). */
+    boolean iphone() {
+        return this == PHONE || this == DUO;
+    }
+
+    /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
+    boolean tvos() {
+        return this == TV || this == HOMEVIEW;
     }
 
     /** Whether Android's Wi-Fi state feeds this guest's Wi-Fi UI (iOS wifid, macOS airportd). */
@@ -143,8 +184,14 @@ enum Device {
         return ios() || this == MAC;
     }
 
+    /** Whether the firmware is an OTA update, the one member being all of it, and not an IPSW. */
+    boolean ota() {
+        return this == TV;
+    }
+
     /** The device tree's file name (the download keeps the base name). */
     String deviceTree() {
+        if (ota()) return "DeviceTree.j255ap.im4p";
         return members[0].substring(members[0].lastIndexOf('/') + 1);
     }
 
@@ -167,23 +214,30 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
-    }
-
-    static Device[] available(Context c) {
-        java.util.ArrayList<Device> devices = new java.util.ArrayList<>(java.util.Arrays.asList(listed()));
-        for (Device d : values()) if (d.importOnly() && d.installed(c)) devices.add(d);
-        return devices.toArray(new Device[0]);
-    }
-
-    boolean importOnly() {
-        return this == TV || this == HOMEVIEW;
+        return new Device[] {PHONE, DUO, PAD, MAC, WATCH, TV, HOMEVIEW};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
     boolean installed(Context c) {
         File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
         return new File(home, "root/sbin/launchd").exists();
+    }
+
+    /**
+     * The build the installed root says it is (ProductBuildVersion in its SystemVersion.plist),
+     * which an imported or older root can have apart from {@link #build}; null when unknown.
+     */
+    String installedBuild(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        File plist = new File(home, "root/System/Library/CoreServices/SystemVersion.plist");
+        try {
+            String xml = new String(java.nio.file.Files.readAllBytes(plist.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<key>ProductBuildVersion</key>\\s*<string>([^<]+)</string>").matcher(xml);
+            return m.find() ? m.group(1).trim() : null;
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
@@ -200,8 +254,10 @@ enum Device {
                 && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
             navigation = navigationHeight(c, d, longSide);
         }
+        boolean immersive = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PhoneDisplay.IMMERSIVE, false);
         return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
-                Math.min(w, h), longSide, navigation);
+                Math.min(w, h), longSide, navigation, immersive);
     }
 
     /** The persistent navigation bar in physical pixels, independent of transient visibility. */
@@ -253,7 +309,7 @@ enum Device {
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
     static int[] macTargetDisplayMetrics(Context c) {
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
-        android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
+        android.view.Display disp = ExternalDisplay.pickBootDisplay(c);
         if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         return displayMetrics(c, disp);
     }
@@ -296,23 +352,47 @@ enum Device {
         }
     }
 
-    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    /** Preferred orientation for the local macOS display. */
+    enum MacOrientation {
+        LANDSCAPE(R.string.settings_mac_orientation_landscape),
+        PORTRAIT(R.string.settings_mac_orientation_portrait);
+
+        private static final String PREF = "mac_local_orientation";
+        final int label;
+
+        MacOrientation(int label) {
+            this.label = label;
+        }
+
+        static MacOrientation current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, LANDSCAPE.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return LANDSCAPE; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    /** Display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
-        android.view.Display external = MacExternalDisplay.pickBootDisplay(c);
+        android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
+        boolean portrait = external == null && MacOrientation.current(c) == MacOrientation.PORTRAIT;
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
-                dm[0], dm[1], dm[2]);
+                dm[0], dm[1], dm[2], portrait);
     }
 
     /**
      * The guide's words are about iOS on an iPhone; for another device they name its system
-     * and it instead (styles kept).
+     * and it instead (styles kept), and an OTA update where that is what its firmware is.
      */
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}};
+        String[][] swaps = {{PHONE.name, name}, {PHONE.kind, kind}, {PHONE.system, system}, {"IPSW", ota() ? "OTA" : "IPSW"}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);
@@ -327,16 +407,21 @@ enum Device {
 
     /** The device the app is now. */
     static Device current(Context c) {
+        if (WatchActivity.companion) return WATCH;
         Device d = current;
         if (d != null) return d;
-        d = PHONE;
+        current = selected(c);
+        return current;
+    }
+
+    static Device selected(Context c) {
+        Device d = PHONE;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
-            for (Device x : values()) if (x.model.equals(name) && (!x.importOnly() || x.installed(c))) d = x;
+            for (Device x : values()) if (x.model.equals(name)) d = x;
         } catch (IOException e) {
             // no choice made: the phone
         }
-        current = d;
         return d;
     }
 

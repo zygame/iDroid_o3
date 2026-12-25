@@ -40,9 +40,9 @@ public final class SetupActivity extends Activity {
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, FIRST_BOOT }
 
     /** An extra: the guide starts at the firmware step (a device whose system Settings deleted). */
-    static final String FIRMWARE_STEP = "dev.idroid.panel.setup.FIRMWARE";
+    static final String FIRMWARE_STEP = "dev.idroid.o3.setup.FIRMWARE";
     /** Opens at the GPU step after a host startup failure (Kernel.gpuRequired). */
-    static final String GPU_STEP = "dev.idroid.panel.setup.GPU";
+    static final String GPU_STEP = "dev.idroid.o3.setup.GPU";
 
     private Ui ui;
     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
@@ -226,7 +226,7 @@ public final class SetupActivity extends Activity {
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
         stepLabel.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
         back.setVisibility(n <= 0 ? View.INVISIBLE : View.VISIBLE);
-        back.setEnabled(!DownloadService.running());
+        back.setEnabled(!shownCleaning && !DownloadService.running());
         next.setText(R.string.next);
         next.setEnabled(!shownCleaning);
         next.setOnClickListener(v -> {
@@ -237,6 +237,7 @@ public final class SetupActivity extends Activity {
         if (shownCleaning) {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
+            ui.progress(body, dp(12)).setIndeterminate(true);
         } else switch (step) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
@@ -261,7 +262,7 @@ public final class SetupActivity extends Activity {
         TextView choose = text(body, getString(R.string.welcome_choose), 13, GREY);
         choose.setPadding(0, dp(4), 0, 0);
         Device current = Device.current(this);
-        for (Device d : Device.available(this)) deviceRow(d, d == current);
+        for (Device d : Device.listed()) deviceRow(d, d == current);
         // What Start leads to and under whose license (each row says how much it downloads).
         text(body, getText(R.string.welcome_note), 13, GREY);
         // Until the switch is made the app is still the device before: Start waits for it, or
@@ -556,7 +557,7 @@ public final class SetupActivity extends Activity {
         if (!Gpu.supportsHost()) {
             if (allowed) {
                 item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
-                if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
+                if (Device.current(this).iphone()) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             } else {
                 item(R.string.gpu_title, getString(R.string.gpu_required_android), RED);
                 sayWhatChanged();
@@ -593,7 +594,7 @@ public final class SetupActivity extends Activity {
         if (unsupported) sayWhatChanged();
         if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED || gpu == Gpu.Probe.FAILED) {
             if (unsupported) text(body, getString(R.string.gpu_required_report), 14, GREY);
-            else if (allowed && Device.current(this) == Device.PHONE)
+            else if (allowed && Device.current(this).iphone())
                 text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
@@ -679,14 +680,18 @@ public final class SetupActivity extends Activity {
                 copy.setText(R.string.phantom_copied);
             });
             body.addView(row);
-            // The monitor flag cannot distinguish a stock cap from one raised via device_config.
-            text(body, getString(R.string.phantom_adb_verify, getString(R.string.phantom_did_adb)), 15, WHITE);
-            code("adb shell \"dumpsys activity settings | grep max_phantom_processes\"");
-            button(body, getString(R.string.phantom_did_adb), v -> {
-                Setup.phantomLiftedWithAdb(this);
-                render();
-            });
-            text(body, getString(R.string.phantom_adb_note), 13, GREY);
+            // Android 12: the monitor flag cannot distinguish a stock cap from one raised via
+            // device_config, so the user checks and tells. From 13 on the commands turn the flag
+            // off, and this page turns green by itself.
+            if (guide.takesWord()) {
+                text(body, getString(R.string.phantom_adb_verify, getString(R.string.phantom_did_adb)), 15, WHITE);
+                code("adb shell \"dumpsys activity settings | grep max_phantom_processes\"");
+                button(body, getString(R.string.phantom_did_adb), v -> {
+                    Setup.phantomLiftedWithAdb(this);
+                    render();
+                });
+                text(body, getString(R.string.phantom_adb_note), 13, GREY);
+            }
         }
 
         boolean battery = Setup.batteryUnrestricted(this);
@@ -728,11 +733,11 @@ public final class SetupActivity extends Activity {
         Device device = Device.current(this);
         button(body, getString(R.string.staging_clean), v -> Dialogs.builder(this)
                 .setTitle(getString(R.string.staging_title, device.name))
-                .setMessage(R.string.staging_detail)
+                .setMessage(words(getText(R.string.staging_detail)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.staging_clean, (dialog, which) -> {
                     if (device == Device.current(this) && hasStaging()) DownloadService.clean(this, device);
-                    else render();
+                    render();  // show the pending request immediately, before the service starts
                 }).show());
     }
 
@@ -904,7 +909,7 @@ public final class SetupActivity extends Activity {
                 break;
             default: break;
         }
-        progressDetail.setText(detail);
+        progressDetail.setText(words(detail));
         progressDetail.setTextColor(color);
     }
 

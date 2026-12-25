@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -99,11 +100,17 @@ bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   if (mask) *mask = m;
   return a != 0;
 }
-// The guest's memory here is one mapping (init_guest_mem); anything else is not the guest's.
+// Mirror kernel/bsd_sysctl.cpp so PROT_NONE / PROT_READ pages inside the guest mapping
+// return false instead of faulting the test process.
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
-  memcpy(dst, reinterpret_cast<const void*>(src), n);
-  return true;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 }  // namespace trap
 
@@ -1028,6 +1035,191 @@ void test_carplay() {
   g_exe_path[0] = 0;
 }
 
+void test_bad_guest_pointers() {
+  const size_t page = static_cast<size_t>(getpagesize());
+  uint8_t* bad = g_guest_mem + 0x20000;
+  uint8_t* ro = g_guest_mem + 0x30000;
+  check(mprotect(bad, page, PROT_NONE) == 0, "mprotect PROT_NONE bad page");
+
+  auto make_ro_req = [&](uint32_t type, uint64_t data, uint32_t len) {
+    check(mprotect(ro, page, PROT_READ | PROT_WRITE) == 0, "unlock ro page");
+    auto* r = reinterpret_cast<A80211Req*>(ro);
+    memset(r, 0, sizeof *r);
+    memcpy(r->ifname, "en0", 4);
+    r->req_type = type;
+    r->req_data = data;
+    r->req_len = len;
+    check(mprotect(ro, page, PROT_READ) == 0, "lock ro page");
+    return reinterpret_cast<uint64_t>(r);
+  };
+
+  // Seed an associated Wi-Fi report so SSID (1) and CURRENT_NETWORK (103) reach copy_out.
+  wifi::Report rep{};
+  rep.powered = 1;
+  rep.associated = 1;
+  rep.rssi = -50;
+  rep.frequency = 5180;
+  rep.security = 2;
+  rep.ssid_len = 4;
+  memcpy(rep.ssid, "Test", 4);
+  wifi::report(rep);
+
+  trap::Sys res{};
+  // Bad ioctl arg pointer.
+  check(wifi::handle_ioctl(0, kSiocGA80211, reinterpret_cast<uint64_t>(bad), &res) &&
+            res.err == darwin::EFAULT_,
+        "SIOCGA80211 bad arg returns EFAULT");
+
+  // Valid request placed on a read-only page: write-back of req_val/req_len fails with EFAULT.
+  check(wifi::handle_ioctl(0, kSiocGA80211, make_ro_req(15, 0, 0), &res) &&
+            res.err == darwin::EFAULT_,
+        "SIOCGA80211 OP_MODE ro arg returns EFAULT");
+  check(wifi::handle_ioctl(0, kSiocGA80211, make_ro_req(13, 0, 0), &res) &&
+            res.err == darwin::EFAULT_,
+        "SIOCGA80211 STATE ro arg returns EFAULT");
+  check(wifi::handle_ioctl(0, kSiocGA80211, make_ro_req(1, reinterpret_cast<uint64_t>(g_guest_mem + 256), 32), &res) &&
+            res.err == darwin::EFAULT_,
+        "SIOCGA80211 SSID ro arg returns EFAULT");
+
+  // req_data on PROT_NONE and PROT_READ pages for CARD_CAPABILITIES (12) and POWER (19).
+  check(mprotect(ro, page, PROT_READ) == 0, "ro page read-only");
+  auto call_get = [&](uint32_t type, void* data, uint32_t len) {
+    auto* r = reinterpret_cast<A80211Req*>(g_guest_mem);
+    memset(r, 0, sizeof *r);
+    memcpy(r->ifname, "en0", 4);
+    r->req_type = type;
+    r->req_data = reinterpret_cast<uint64_t>(data);
+    r->req_len = len;
+    trap::Sys out{};
+    check(wifi::handle_ioctl(0, kSiocGA80211, reinterpret_cast<uint64_t>(r), &out),
+          "SIOCGA80211 handled for bad data");
+    return out.err;
+  };
+  check(call_get(12, bad, 32) == darwin::EFAULT_, "CARD_CAPABILITIES bad req_data returns EFAULT");
+  check(call_get(12, ro, 32) == darwin::EFAULT_, "CARD_CAPABILITIES ro req_data returns EFAULT");
+  check(call_get(19, bad, 24) == darwin::EFAULT_, "POWER bad req_data returns EFAULT");
+  check(call_get(19, ro, 24) == darwin::EFAULT_, "POWER ro req_data returns EFAULT");
+
+  // CURRENT_NETWORK (103) exercises fill_scan_entry copy_in + give_guest copy_out.
+  check(call_get(103, bad, 0x100) == darwin::EFAULT_, "CURRENT_NETWORK bad req_data returns EFAULT");
+  check(call_get(103, ro, 0x100) == darwin::EFAULT_, "CURRENT_NETWORK ro req_data returns EFAULT");
+
+  // SUPPORTED_CHANNELS (27) and SUPPORTED_CHANNELS_EXT (254) must reject huge/unmapped buffers
+  // without allocating req_len bytes on the host heap, while still zero-padding valid oversized
+  // guest buffers.
+  for (uint32_t type : {27u, 254u}) {
+    check(call_get(type, bad, 0xffffffffu) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS huge req_len on bad page returns EFAULT");
+    check(call_get(type, g_guest_mem + 256, 0xffffffffu) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS huge req_len on guest page returns EFAULT");
+    check(call_get(type, g_guest_mem + 256, 0x80000000u) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS 2GiB req_len returns EFAULT");
+    check(call_get(type, bad, 512) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS bad req_data returns EFAULT");
+    check(call_get(type, ro, 512) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS ro req_data returns EFAULT");
+
+    uint8_t chan_buf[1024];
+    memset(chan_buf, 0xaa, sizeof chan_buf);
+    trap::Sys ok_res = a80211_get(type, chan_buf, sizeof chan_buf);
+    uint32_t ver = 0, count = 0;
+    memcpy(&ver, chan_buf + 0, 4);
+    memcpy(&count, chan_buf + 4, 4);
+    size_t payload_end = 8 + static_cast<size_t>(count) * sizeof(A80211Channel);
+    bool tail_zero = payload_end < sizeof chan_buf;
+    for (size_t i = payload_end; tail_zero && i < sizeof chan_buf; ++i) {
+      if (chan_buf[i] != 0) tail_zero = false;
+    }
+    check(!ok_res.err && ver == 1 && count > 0 && tail_zero,
+          "SUPPORTED_CHANNELS fills channel list and zero-pads trailing bytes");
+  }
+
+  // SCAN_REQ (10) with unreadable req_data returns EFAULT.
+  check(a80211_set_at(10, reinterpret_cast<uint64_t>(bad), 0x80).err == darwin::EFAULT_,
+        "SCAN_REQ bad req_data returns EFAULT");
+
+  // set_kev_filter with unreadable arg returns EFAULT.
+  int fd = wifi::open_kev_socket();
+  check(fd >= 0, "open_kev_socket for bad filter");
+  check(wifi::set_kev_filter(fd, reinterpret_cast<uint64_t>(bad), &res) &&
+            res.err == darwin::EFAULT_,
+        "set_kev_filter bad arg returns EFAULT");
+  wifi::on_fd_closed(fd);
+  close(fd);
+
+  check(mprotect(bad, page, PROT_READ | PROT_WRITE) == 0, "restore bad page");
+  check(mprotect(ro, page, PROT_READ | PROT_WRITE) == 0, "restore ro page");
+}
+
+void test_kev_filter_and_concurrency() {
+  wifi::Report rep = make_report("KevRaceNet", 2, 5180, 0x0a000002u);
+  wifi::report(rep);
+
+  auto set_filter = [](int fd, uint32_t vendor, uint32_t cls, uint32_t sub, size_t off) {
+    auto* f = reinterpret_cast<KevFilter*>(g_guest_mem + off);
+    *f = KevFilter{vendor, cls, sub};
+    trap::Sys res{};
+    return wifi::set_kev_filter(fd, reinterpret_cast<uint64_t>(f), &res) && !res.err;
+  };
+
+  // Non-matching vendor or subclass must not receive an initial 802.11 LINK_CHANGED.
+  {
+    int fd_bad_vendor = wifi::open_kev_socket();
+    int fd_bad_sub = wifi::open_kev_socket();
+    int fd_wild = wifi::open_kev_socket();
+    check(fd_bad_vendor >= 0 && fd_bad_sub >= 0 && fd_wild >= 0, "open_kev_socket for filter checks");
+    check(set_filter(fd_bad_vendor, 2, 6, 1, 256), "set non-matching vendor filter");
+    check(set_filter(fd_bad_sub, 1, 6, 99, 288), "set non-matching subclass filter");
+    check(set_filter(fd_wild, 0, 6, 0, 320), "set wildcard vendor/subclass 802.11 filter");
+    KevMsg msg{};
+    check(!recv_kev(fd_bad_vendor, &msg, 30), "non-matching vendor gets no initial LINK_CHANGED");
+    check(!recv_kev(fd_bad_sub, &msg, 30), "non-matching subclass gets no initial LINK_CHANGED");
+    check(recv_kev(fd_wild, &msg, 200) && msg.event_code == 4,
+          "wildcard vendor/subclass 802.11 filter gets initial LINK_CHANGED");
+    for (int fd : {fd_bad_vendor, fd_bad_sub, fd_wild}) {
+      wifi::on_fd_closed(fd);
+      close(fd);
+    }
+  }
+
+  // Stress concurrent set_kev_filter, on_fd_closed, and wifi::report (deliver_event_to_local_sockets)
+  // to catch races on g_kev_id_counter and write_fd lifetime.
+  auto* filter_mem = reinterpret_cast<KevFilter*>(g_guest_mem + 512);
+  *filter_mem = KevFilter{1, 6, 1};
+  const uint64_t filter_addr = reinterpret_cast<uint64_t>(filter_mem);
+
+  std::atomic<bool> stop{false};
+  std::thread reporter([&] {
+    int i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      wifi::Report r = make_report("KevRaceNet", 2, 5180, 0x0a000002u);
+      r.rssi = (i++ & 1) ? -48 : -62;
+      wifi::report(r);
+      std::this_thread::yield();
+    }
+  });
+
+  for (int iter = 0; iter < 200; ++iter) {
+    int fd = wifi::open_kev_socket();
+    check(fd >= 0, "open_kev_socket in concurrency stress");
+    if (fd < 0) break;
+    std::atomic<bool> go{false};
+    std::thread closer([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      wifi::on_fd_closed(fd);
+    });
+    go.store(true, std::memory_order_release);
+    trap::Sys res{};
+    check(wifi::set_kev_filter(fd, filter_addr, &res) && !res.err,
+          "set_kev_filter during concurrent close");
+    closer.join();
+    close(fd);
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  reporter.join();
+}
+
 }  // namespace
 
 int main() {
@@ -1040,6 +1232,8 @@ int main() {
   test_events_and_handover();
   test_scans_and_commands();
   test_carplay();
+  test_bad_guest_pointers();
+  test_kev_filter_and_concurrency();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

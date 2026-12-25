@@ -17,9 +17,12 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <notify.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -32,6 +35,33 @@
 
 extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
+
+enum { kTypeA = 1, kTypeAAAA = 28, kTypeHTTPS = 65, kClassIN = 1 };
+static const struct in6_addr loopback6 = IN6ADDR_LOOPBACK_INIT;
+
+// RFC 6761 assigns localhost and its subdomains to the local loopback interfaces.
+static bool localhost_name(const char* name, size_t len) {
+  static const char label[] = "localhost";
+  size_t label_len = sizeof(label) - 1;
+  if (len && name[len - 1] == '.') --len;
+  // A dot escaped in a DNS-SD presentation name is part of a label.
+  // Leave escaped names to the existing resolver, which rejects backslashes.
+  if (len < label_len || memchr(name, '\\', len)) return false;
+  size_t start = len - label_len;
+  return (!start || name[start - 1] == '.') && !strncasecmp(name + start, label, label_len);
+}
+
+static size_t resolve_ipv4(const char* name, size_t len, bool local, uint32_t addresses[16]) {
+  if (local) {
+    addresses[0] = htonl(INADDR_LOOPBACK);
+    return 1;
+  }
+  const size_t capacity = 16 * sizeof(*addresses);
+  size_t bytes = capacity;
+  if (sysctlbyname("net.idroid.resolve4", addresses, &bytes, (void*)name, len) || bytes > capacity)
+    return 0;
+  return bytes / sizeof(*addresses);
+}
 
 static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
@@ -52,6 +82,11 @@ static void start_udp(void* unused) {
 }
 
 int main(void) {
+  // stderr is closed for a launchd daemon, and ikernel keeps such writes in its
+  // log: these lines are how a shared log says the daemon ran at all, where its
+  // failures alone could not tell a daemon that never started from one whose
+  // configd publication worked.
+  fprintf(stderr, "idroid-dns: starting\n");
   start_udp(NULL);
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
@@ -67,13 +102,13 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, size_t len) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
-  xpc_dictionary_set_uint64(rr, "rclass", 1);
+  xpc_dictionary_set_uint64(rr, "rclass", kClassIN);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
   xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
-  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
+  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", len);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
@@ -89,6 +124,11 @@ struct LookupQuery {
   int want_svcb;
 };
 
+// Query counts, said in the log when they change (publish_service's tick): a
+// daemon that publishes but is never asked, and one asked but answering
+// nothing, are different failures and were indistinguishable in a log.
+static _Atomic long g_xpc_lookups, g_xpc_answered, g_udp_queries, g_udp_answered;
+
 static void answer(xpc_connection_t peer, xpc_object_t request) {
   const char* command = xpc_dictionary_get_string(request, "command");
   xpc_object_t params = xpc_dictionary_get_value(request, "params");
@@ -103,6 +143,7 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     xpc_release(reply);
   }
   if (!lookup) return;
+  atomic_fetch_add(&g_xpc_lookups, 1);
   // Run the blocking Android resolver query concurrently so one slow lookup does not
   // head-of-line block other DNS requests on the same XPC connection.
   struct LookupQuery q;
@@ -113,15 +154,16 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   q.want_svcb = xpc_dictionary_get_value(params, "service_scheme") != NULL;
   xpc_retain(peer);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    uint32_t addresses[16] = {0};
-    size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
-      len = 0;
+    uint32_t addresses[16];
+    bool local = localhost_name(q.host, q.host_len);
+    size_t count = resolve_ipv4(q.host, q.host_len, local, addresses);
+    if (count) atomic_fetch_add(&g_xpc_answered, 1);
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, kTypeHTTPS, NULL, 0);
+    add_record(results, q.name, kTypeAAAA, local ? &loopback6 : NULL, local ? sizeof(loopback6) : 0);
+    if (!count) add_record(results, q.name, kTypeA, NULL, 0);
+    for (size_t i = 0; i < count; ++i)
+      add_record(results, q.name, kTypeA, &addresses[i], sizeof(addresses[i]));
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
@@ -132,8 +174,8 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   });
 }
 
-// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A question is answered from
-// Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
+// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: both loopback families are local.
+// For other names, ask Android's resolver for A records, as for Network.framework's answers.
 // The kernel keeps the port to iDroid (a local socket in the app's own directory).
 enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
 
@@ -144,6 +186,17 @@ struct Query {
   size_t len;
   uint8_t packet[kDnsMax + 1];  // distinguish an oversized datagram from an exact fit
 };
+
+static bool append_address(uint8_t* out, size_t* len, uint16_t type, const void* addr, size_t size) {
+  // The owner is the question's name (a pointer to offset 12).
+  const uint8_t rr[12] = {0xc0, kDnsHeader, 0, (uint8_t)type, 0, kClassIN,
+                          0, 0, 0, kDnsTtl, 0, (uint8_t)size};
+  if (*len + sizeof(rr) + size > kDnsMax) return false;
+  memcpy(out + *len, rr, sizeof(rr));
+  memcpy(out + *len + sizeof(rr), addr, size);
+  *len += sizeof(rr) + size;
+  return true;
+}
 
 static void reply(struct Query* q) {
   const uint8_t* p = q->packet;
@@ -184,20 +237,23 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
-  if (!rcode && type == 1 && qclass == 1 && name_len) {
-    uint32_t addresses[16];
-    size_t size = sizeof addresses;
+  if (!rcode) atomic_fetch_add(&g_udp_queries, 1);
+  if (!rcode && qclass == kClassIN && name_len) {
     name[name_len] = 0;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
-    for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
-      // The name is the question's (a pointer to offset 12), class IN, a minute.
-      const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
-      memcpy(out + len, rr, sizeof rr);
-      memcpy(out + len + sizeof rr, &addresses[i], 4);
-      len += 16;
+    bool local = localhost_name(name, name_len);
+    if (type == kTypeA) {
+      uint32_t addresses[16];
+      size_t found = resolve_ipv4(name, name_len, local, addresses);
+      for (size_t i = 0; i < found; ++i) {
+        if (!append_address(out, &len, type, &addresses[i], sizeof(addresses[i]))) break;
+        ++count;
+      }
+    } else if (type == kTypeAAAA && local) {
+      count = append_address(out, &len, type, &loopback6, sizeof(loopback6));
     }
   }
   out[7] = (uint8_t)count;
+  if (count) atomic_fetch_add(&g_udp_answered, 1);
   sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
 }
 
@@ -241,6 +297,7 @@ static int serve_queries(void) {
     }
   });
   dispatch_resume(source);
+  fprintf(stderr, "idroid-dns: serving DNS queries at 127.0.0.1:53\n");
   return 1;
 }
 
@@ -551,25 +608,64 @@ static CFDictionaryRef global_proxy_dictionary(CFDictionaryRef proxies) {
   return global;
 }
 
+// The proxy state a shared log can rule in or out, said when it changes:
+// kinds only, never the proxy's host or port. publish_proxy runs on the one
+// service queue, so the remembered state needs no lock.
+static void note_proxy_state(int state, const char* kinds) {
+  static int said = -2;  // -1 unreadable, 0 disabled, 1 enabled
+  if (state == said) return;
+  said = state;
+  if (state > 0) fprintf(stderr, "idroid-dns: proxy enabled kinds=%s\n", kinds);
+  else if (state == 0) fprintf(stderr, "idroid-dns: proxy disabled\n");
+  else fprintf(stderr, "idroid-dns: proxy preferences unreadable\n");
+}
+
+static void proxy_kinds(CFDictionaryRef proxies, char* out, size_t size) {
+  size_t used = 0;
+  out[0] = 0;
+#define KIND(key, name)                                                                            \
+  do {                                                                                             \
+    if (cf_truthy(proxies, CFSTR(key))) {                                                          \
+      int wrote = snprintf(out + used, size - used, "%s%s", used ? "+" : "", name);               \
+      if (wrote > 0 && (size_t)wrote < size - used) used += (size_t)wrote;                         \
+    }                                                                                              \
+  } while (0)
+  KIND("HTTPEnable", "http");
+  KIND("HTTPSEnable", "https");
+  KIND("SOCKSEnable", "socks");
+  KIND("ProxyAutoConfigEnable", "pac");
+  KIND("ProxyAutoDiscoveryEnable", "wpad");
+#undef KIND
+}
+
 static int publish_proxy(SCDynamicStoreRef store) {
   CFDictionaryRef proxies = NULL;
   enum ProxyReadStatus status = read_preferences_proxies(&proxies);
   if (status == kProxyReadError) {
+    note_proxy_state(-1, NULL);
     fprintf(stderr, "idroid-dns: cannot read proxy preferences; keeping existing proxy\n");
     return 0;
   }
   if (status == kProxyReadDisabled) {
     CFPropertyListRef existing = store_copy(store, CFSTR(PROXY_KEY));
-    if (!existing) return 1;
+    if (!existing) {
+      note_proxy_state(0, NULL);
+      return 1;
+    }
     CFRelease(existing);
     const void* keys[] = {CFSTR(PROXY_KEY)};
     CFArrayRef gone = CFArrayCreate(NULL, keys, 1, &kCFTypeArrayCallBacks);
     Boolean done = store_set(store, NULL, gone, NULL);
     CFRelease(gone);
-    if (done) notify_post("com.apple.system.config.proxy_change");
+    if (done) {
+      notify_post("com.apple.system.config.proxy_change");
+      note_proxy_state(0, NULL);
+    }
     if (!done) fprintf(stderr, "idroid-dns: cannot remove global proxies: %s\n", sc_error_string(sc_error()));
     return done;
   }
+  char kinds[32];
+  proxy_kinds(proxies, kinds, sizeof kinds);
   CFDictionaryRef global = global_proxy_dictionary(proxies);
   CFRelease(proxies);
   if (!global) {
@@ -580,6 +676,7 @@ static int publish_proxy(SCDynamicStoreRef store) {
   if (existing && CFEqual(existing, global)) {
     CFRelease(existing);
     CFRelease(global);
+    note_proxy_state(1, kinds);
     return 1;
   }
   if (existing) CFRelease(existing);
@@ -589,7 +686,10 @@ static int publish_proxy(SCDynamicStoreRef store) {
   Boolean done = store_set(store, dict, NULL, NULL);
   CFRelease(dict);
   CFRelease(global);
-  if (done) notify_post("com.apple.system.config.proxy_change");
+  if (done) {
+    notify_post("com.apple.system.config.proxy_change");
+    note_proxy_state(1, kinds);
+  }
   if (!done) fprintf(stderr, "idroid-dns: cannot publish global proxies: %s\n", sc_error_string(sc_error()));
   return done;
 }
@@ -629,6 +729,37 @@ static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns
   return 1;
 }
 
+// What configd made of the published service, read back from the global
+// keys IPMonitor elects: how many DNS servers the system resolver was given
+// (-1 for no global DNS at all) and whether en0's service is the primary
+// IPv4 service (1), another service is (0), or there is none (-1). A daemon
+// that published into a store that never elected it was indistinguishable
+// in a log from one whose publication worked. Counts and presence only.
+static void global_state(SCDynamicStoreRef store, long* dns_servers, int* primary) {
+  *dns_servers = -1;
+  *primary = -1;
+  CFPropertyListRef dns = store_copy(store, CFSTR("State:/Network/Global/DNS"));
+  if (dns) {
+    if (CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
+      CFArrayRef servers =
+          (CFArrayRef)CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("ServerAddresses"));
+      if (servers && CFGetTypeID(servers) == CFArrayGetTypeID())
+        *dns_servers = (long)CFArrayGetCount(servers);
+    }
+    CFRelease(dns);
+  }
+  CFPropertyListRef ipv4 = store_copy(store, CFSTR("State:/Network/Global/IPv4"));
+  if (ipv4) {
+    if (CFGetTypeID(ipv4) == CFDictionaryGetTypeID()) {
+      CFTypeRef service =
+          CFDictionaryGetValue((CFDictionaryRef)ipv4, CFSTR("PrimaryService"));
+      if (service && CFGetTypeID(service) == CFStringGetTypeID())
+        *primary = CFEqual(service, CFSTR("dev.idroid.en0")) ? 1 : 0;
+    }
+    CFRelease(ipv4);
+  }
+}
+
 static void publish_service(void) {
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
   // The session is the queue's: one that failed (configd gone, or back without it) is let go,
@@ -639,7 +770,17 @@ static void publish_service(void) {
   memset(&last, 0, sizeof last);
   memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
+  __block long said_xpc = -1, said_udp = -1;
+  __block long said_global_dns = -2;
+  __block int said_primary = -2;
   void (^sync_now)(void) = ^{
+    long xpc = atomic_load(&g_xpc_lookups), udp = atomic_load(&g_udp_queries);
+    if (xpc != said_xpc || udp != said_udp) {
+      said_xpc = xpc;
+      said_udp = udp;
+      fprintf(stderr, "idroid-dns: queries xpc=%ld answered=%ld udp=%ld answered=%ld published=%d\n",
+              xpc, atomic_load(&g_xpc_answered), udp, atomic_load(&g_udp_answered), have);
+    }
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
       return;
@@ -649,6 +790,16 @@ static void publish_service(void) {
     // must not prevent the resolver from being registered; the next tick retries it.
     (void)publish_proxy(store);
 #endif
+    if (have == 1) {
+      long global_dns;
+      int primary;
+      global_state(store, &global_dns, &primary);
+      if (global_dns != said_global_dns || primary != said_primary) {
+        said_global_dns = global_dns;
+        said_primary = primary;
+        fprintf(stderr, "idroid-dns: configd global_dns=%ld primary=%d\n", global_dns, primary);
+      }
+    }
     struct Lease now;
     int up = read_lease(&now);
     if (up < 0) return;
@@ -670,6 +821,9 @@ static void publish_service(void) {
     last = now;
     last_dns = dns;
     have = up;
+    // Counts and presence only, no addresses: the log is shared for reports.
+    fprintf(stderr, "idroid-dns: published en0 service up=%d router=%d dns_servers=%zu\n",
+            up, up && now.router.s_addr ? 1 : 0, up ? dns.count + 1 : (size_t)0);
   };
 
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);

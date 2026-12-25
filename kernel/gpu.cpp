@@ -388,9 +388,26 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   while (n < 0 && errno == EINTR && !thread_ending());
   if (n < 0) return false;  // No control message was received.
   int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
+  bool cmsg_bad = false;
+  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm)) {
+    if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+    if (cm->cmsg_len < CMSG_LEN(0)) {
+      cmsg_bad = true;
+      continue;
+    }
+    const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < count; ++i) {
+      int fd_in = -1;
+      memcpy(&fd_in, CMSG_DATA(cm) + i * sizeof(int), sizeof fd_in);
+      if (got < 0) got = fd_in;
+      else if (fd_in >= 0) {
+        ::close(fd_in);
+        cmsg_bad = true;
+      }
+    }
+  }
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && !cmsg_bad &&
+            (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -1215,6 +1232,10 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   return shown;
 }
 
+bool set_display_mode(uint32_t width, uint32_t height) {
+  return display_call(gpulink::kDisplayMode, {width, height}) == 0;
+}
+
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {
   if (g_host.empty()) return -1;
   if (*link < 0) *link = dial();
@@ -1276,6 +1297,8 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (polling) *polling = g_ram_polling;
   return true;
 }
+
+void surface_publish(uint32_t id) { any_call(gpulink::kSurfacePublish, {id}); }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 

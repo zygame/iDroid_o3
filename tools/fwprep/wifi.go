@@ -40,6 +40,10 @@ func syncWifiService(root string, enable bool) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// Said in fwprep-job.log: without preferences.plist there is no
+			// dev.idroid.en0 service for configd to elect, and a silent no-op
+			// here looks exactly like a registration that worked.
+			fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: no %s yet\n", scPrefsRelPath)
 			return nil
 		}
 		return err
@@ -63,19 +67,26 @@ func syncWifiService(root string, enable bool) error {
 	}
 	curSet, _ := doc["CurrentSet"].(string)
 	if !strings.HasPrefix(curSet, "/Sets/") {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: CurrentSet %q\n", curSet)
 		return nil
 	}
 	setID := strings.TrimPrefix(curSet, "/Sets/")
 	if setID == "" {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: empty CurrentSet\n")
 		return nil
 	}
 	sets, _ := doc["Sets"].(map[string]any)
 	set, _ := sets[setID].(map[string]any)
 	if set == nil {
+		fmt.Fprintf(os.Stderr, "fwprep: wifi service not registered: no set %q\n", setID)
 		return nil
 	}
 
 	changed := false
+	// Said with the outcome below: a proxy the guest is told to use is one of
+	// the layers a shared log must be able to rule in or out, and until now
+	// nothing in the log package mentioned it at all.
+	proxyNote := ""
 	services, _ := doc["NetworkServices"].(map[string]any)
 	if services == nil && enable {
 		services = map[string]any{}
@@ -150,8 +161,9 @@ func syncWifiService(root string, enable bool) error {
 		// dev.idroid.en0. Mirror that service whenever it has a Proxies
 		// dictionary, including the disabled dictionary Settings leaves after
 		// the user clears the proxy.
-		if proxies, found := primaryServiceProxies(services, curOrder); found &&
-			!reflect.DeepEqual(svc["Proxies"], proxies) {
+		proxies, found := primaryServiceProxies(services, curOrder)
+		proxyNote = " (" + proxySummary(proxies, found) + ")"
+		if found && !reflect.DeepEqual(svc["Proxies"], proxies) {
 			svc["Proxies"] = clonePlistValue(proxies)
 			changed = true
 		}
@@ -174,34 +186,37 @@ func syncWifiService(root string, enable bool) error {
 				changed = true
 			}
 		}
-		if netMap != nil {
-			if setSvc, _ := netMap["Service"].(map[string]any); setSvc != nil {
-				if _, ok := setSvc[wifiServiceID]; ok {
-					delete(setSvc, wifiServiceID)
-					changed = true
-				}
+		// The service is global. Previously active sets can still refer to
+		// it even if the global entry has already been removed.
+		for _, rawSet := range sets {
+			set, _ := rawSet.(map[string]any)
+			netMap, _ := set["Network"].(map[string]any)
+			setSvc, _ := netMap["Service"].(map[string]any)
+			if _, ok := setSvc[wifiServiceID]; ok {
+				delete(setSvc, wifiServiceID)
+				changed = true
 			}
-			if global, _ := netMap["Global"].(map[string]any); global != nil {
-				if ipv4, _ := global["IPv4"].(map[string]any); ipv4 != nil {
-					if curOrder, _ := ipv4["ServiceOrder"].([]any); len(curOrder) > 0 {
-						newOrder := make([]any, 0, len(curOrder))
-						for _, item := range curOrder {
-							if s, ok := item.(string); ok && s == wifiServiceID {
-								continue
-							}
-							newOrder = append(newOrder, item)
-						}
-						if len(newOrder) != len(curOrder) {
-							ipv4["ServiceOrder"] = newOrder
-							changed = true
-						}
-					}
+			global, _ := netMap["Global"].(map[string]any)
+			ipv4, _ := global["IPv4"].(map[string]any)
+			curOrder, _ := ipv4["ServiceOrder"].([]any)
+			newOrder := make([]any, 0, len(curOrder))
+			for _, item := range curOrder {
+				if s, ok := item.(string); ok && s == wifiServiceID {
+					continue
 				}
+				newOrder = append(newOrder, item)
+			}
+			if len(newOrder) != len(curOrder) {
+				ipv4["ServiceOrder"] = newOrder
+				changed = true
 			}
 		}
 	}
 
 	if !changed {
+		if enable {
+			fmt.Fprintf(os.Stderr, "fwprep: wifi service %s current%s\n", wifiServiceID, proxyNote)
+		}
 		return nil
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -212,7 +227,52 @@ func syncWifiService(root string, enable bool) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	if err := writeFileAtomicMode(path, out, st.Mode().Perm()); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "fwprep: wifi service %s %s%s\n", wifiServiceID,
+		map[bool]string{true: "registered", false: "removed"}[enable], proxyNote)
+	return nil
+}
+
+// proxySummary says which proxy kinds the real en0 service has enabled, for
+// fwprep-job.log: kinds only, never the proxy's host or port, which are the
+// user's. "proxy none" is no Proxies dictionary on that service at all and
+// "proxy off" a dictionary with nothing enabled; the guest daemon treats
+// both as disabled, but they are different states to tell apart in a log.
+func proxySummary(proxies map[string]any, found bool) string {
+	if !found {
+		return "proxy none"
+	}
+	var kinds []string
+	for _, kind := range []struct{ key, name string }{
+		{"HTTPEnable", "http"}, {"HTTPSEnable", "https"}, {"SOCKSEnable", "socks"},
+		{"ProxyAutoConfigEnable", "pac"}, {"ProxyAutoDiscoveryEnable", "wpad"},
+	} {
+		if plistTruthy(proxies[kind.key]) {
+			kinds = append(kinds, kind.name)
+		}
+	}
+	if len(kinds) == 0 {
+		return "proxy off"
+	}
+	return "proxy " + strings.Join(kinds, "+")
+}
+
+// plistTruthy mirrors the guest daemon's reading of an enable flag: a boolean
+// or a nonzero number.
+func plistTruthy(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case int64:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return v != 0
+	}
+	return false
 }
 
 // primaryServiceProxies returns the Proxies dictionary of the first real en0

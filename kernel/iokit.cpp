@@ -75,13 +75,37 @@ bool g_frame_pace = true;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
+uint32_t g_panel2_width = 0;
+uint32_t g_panel2_height = 0;
+
 namespace {
-std::atomic<bool>* g_panel_on;
+// The built-in displays: disp0's framebuffer, the main display, and an iPhone Duo's second
+// one (its inner panel, dispsec). Each is switched on and off by itself; the panel link
+// shows one of them, and with it the power the link tells the app: the one the hinge says
+// (the host's screen in use: the outer panel shut, the inner one open) while it is on, else
+// the one switched on last (a Duo's system turns the panel it leaves off). A Duo's system
+// also switches on and draws the panel it is not on in a fold's transition, ahead of the
+// swap, which the link does not show the host's screen.
+constexpr int kDisplays = 2;
+struct Displays {
+  std::atomic<bool> on[kDisplays];
+  std::atomic<bool> fresh[kDisplays];  // switched on, and nothing drawn on it since
+  std::atomic<int> shown;
+  std::atomic<int> hinged;  // the display the hinge says (-1: none told)
+  // Held while the display to show is chosen and its power told to the panel link (shows,
+  // display_power), so a choice is never told after a later one: a swap worker and a
+  // framebuffer client may each make one at once, in other processes.
+  shm::Lock lock;
+};
+Displays* g_displays;
 }
 
 void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  // As iBoot leaves the displays: on. All IOMobileFramebuffer clients see the same panels.
+  g_displays = new (shm::alloc(sizeof(Displays))) Displays{};
+  for (auto& on : g_displays->on) on.store(true);
+  g_displays->shown.store(0);
+  g_displays->hinged.store(-1);
 }
 
 namespace {
@@ -119,6 +143,16 @@ constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
 #define kPanelHeight (g_panel_height ? g_panel_height : identity::get().panel_height)
 #define kPanelPpi (g_panel_ppi ? g_panel_ppi : identity::get().panel_ppi)
+
+// A display's panel, in pixels: the main one's, or the second's (--panel2 or the identity's).
+uint32_t panel_width(int display) {
+  if (display == 0) return kPanelWidth;
+  return g_panel2_width ? g_panel2_width : identity::get().panel2_width;
+}
+uint32_t panel_height(int display) {
+  if (display == 0) return kPanelHeight;
+  return g_panel2_height ? g_panel2_height : identity::get().panel2_height;
+}
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
@@ -518,6 +552,7 @@ std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
+bool g_native_island = false;
 Lock g_load_lock;
 // The host's input devices: services of the generic desktop page.
 constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsageGamepad = 0x05, kUsageKeyboard = 0x06;
@@ -549,6 +584,19 @@ struct PadSettings {
   int color = -1;
   bool motion = true;
 };
+struct HidParams {
+  static constexpr size_t kCount = 6;
+  bool set[kCount];
+  int64_t values[kCount];
+};
+constexpr const char* kHidAccelKeys[HidParams::kCount] = {
+    "HIDTrackpadAcceleration",
+    "HIDPointerAcceleration",
+    "HIDMouseAcceleration",
+    "HIDScrollAcceleration",
+    "HIDTrackpadScrollAcceleration",
+    "HIDMouseScrollAcceleration",
+};
 GamepadSlot g_gamepads[hostlink::kGamepads];
 
 // Only this slot uses these two flags in DeviceInfo.
@@ -571,6 +619,7 @@ struct InputRegistry {
   uint32_t pad_generation[hostlink::kGamepads]{};
   uint32_t keyboard_generation[hostlink::kKeyboards]{}, mouse_generation[hostlink::kMice]{};
   PadSettings settings[hostlink::kGamepads];
+  HidParams hid_params;
 
   uint32_t& generation(const Node& n) {
     if (n.car_touch) return car_generation;
@@ -587,6 +636,7 @@ struct InputRegistry {
 InputRegistry* g_inputs;
 
 bool published(const Node& n) {
+  if (!n.planes) return false;
   if (!n.hotplug()) return true;
   shm::Hold hold(g_inputs->lock);
   return g_inputs->device(n).flags & 1;
@@ -1244,7 +1294,7 @@ void size_disk() {
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     auto& n = g_nodes[i];
     if (n.id > top) top = n.id;
-    if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
+    if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
     for (auto& kv : n.props.dict)
@@ -1279,6 +1329,52 @@ void size_disk() {
       g_nodes[whole_disk].parent = blk_idx;
       for (int& c : g_nodes[par].children)
         if (c == whole_disk) { c = blk_idx; break; }
+    }
+  }
+  // macOS pairs the sealed System volume (RoleValue 0x1) and its Data volume (RoleValue 0x40)
+  // via a shared VolGroupUUID so Install.framework / DiskManagement resolve firmlinked Data
+  // paths (/Applications, /Library, ...) back to the "/" mount point rather than splitting
+  // packages with customLocation into a separate IFPKInstallElement on /System/Volumes/Data.
+  // Ensure existing registries built before fwprep emitted VolGroupUUID carry it too.
+  if (identity::mac()) {
+    for (auto& cont : g_nodes) {
+      if (cont.cls != "AppleAPFSContainer") continue;
+      int sys_idx = -1, data_idx = -1;
+      for (int c : cont.children) {
+        if (c < 0 || static_cast<size_t>(c) >= g_nodes.size()) continue;
+        const Node& v = g_nodes[c];
+        if (v.cls != "AppleAPFSVolume") continue;
+        const Value* role = v.props.get("RoleValue");
+        if (!role || role->t != Value::kNumber) continue;
+        if (role->num == 0x1 && sys_idx < 0) sys_idx = c;
+        else if (role->num == 0x40 && data_idx < 0) data_idx = c;
+      }
+      if (sys_idx < 0 || data_idx < 0) continue;
+      const Value* sys_uuid = g_nodes[sys_idx].props.get("UUID");
+      if (!sys_uuid || sys_uuid->t != Value::kString || sys_uuid->s.empty()) continue;
+      Value vg;
+      vg.t = Value::kString;
+      vg.s = sys_uuid->s;
+      if (!g_nodes[sys_idx].props.get("VolGroupUUID"))
+        set_prop(g_nodes[sys_idx].props, "VolGroupUUID", vg);
+      if (!g_nodes[data_idx].props.get("VolGroupUUID"))
+        set_prop(g_nodes[data_idx].props, "VolGroupUUID", vg);
+      // Since macOS mounts "/" directly from /dev/disk1s1 (kMacMounts[0]), remove any
+      // unmounted AppleAPFSSnapshot stub beneath the System volume so APFS volume-group
+      // lookup (Install.framework's IFDiskManager) matches /dev/disk1s1 in getfsstat64.
+      std::erase_if(g_nodes[sys_idx].children, [&](int s) {
+        if (s < 0 || static_cast<size_t>(s) >= g_nodes.size() ||
+            g_nodes[s].cls != "AppleAPFSSnapshot")
+          return false;
+        g_nodes[s].parent = -1;
+        g_nodes[s].planes = 0;
+        g_nodes[s].id = 0;
+        g_nodes[s].name.clear();
+        g_nodes[s].cls.clear();
+        g_nodes[s].chain.clear();
+        g_nodes[s].props.dict.clear();
+        return true;
+      });
     }
   }
 }
@@ -1432,6 +1528,35 @@ void configure_platform() {
       }
     }
   }
+
+  if (identity::model_overridden()) {
+    const auto& id = identity::get();
+    Value model_data;
+    model_data.t = Value::kData;
+    model_data.s = std::string(id.machine);
+    model_data.s.push_back('\0');
+    Value compat_data;
+    compat_data.t = Value::kData;
+    compat_data.s = std::string(id.board);
+    compat_data.s.push_back('\0');
+    compat_data.s += id.machine;
+    compat_data.s.push_back('\0');
+    compat_data.s += "AppleARM";
+    compat_data.s.push_back('\0');
+    if (platform >= 0) {
+      set_prop(g_nodes[platform].props, "model", model_data);
+      set_prop(g_nodes[platform].props, "compatible", compat_data);
+    }
+    if (g_dt_root >= 0) {
+      set_prop(g_nodes[g_dt_root].props, "model", model_data);
+      set_prop(g_nodes[g_dt_root].props, "compatible", compat_data);
+    }
+    for (auto& n : g_nodes) {
+      if (n.name != "product") continue;
+      set_prop(n.props, "sub-product-type", model_data);
+      set_prop(n.props, "fdr-product-type", model_data);
+    }
+  }
 }
 
 void load() {
@@ -1474,11 +1599,13 @@ void load() {
   Node* product = nullptr;
   for (auto& n : g_nodes)
     if (n.name == "product") product = &n;
-  bool native_island = false;
+  g_native_island = false;
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
-      native_island = v->s.find_first_not_of('\0') != std::string::npos;
-  if (product && identity::phone() && (g_dynamic_island || native_island)) {
+      g_native_island = v->s.find_first_not_of('\0') != std::string::npos;
+  // An iPhone Duo's tree (a second panel) has its own island and screen shape, made for the
+  // panels it is served as they are: no other phone's is fitted over them.
+  if (product && identity::phone() && !panel_width(1) && (g_dynamic_island || g_native_island)) {
     // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
     // around it, the corners) follows /product's artwork-device-subtype and
     // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
@@ -1498,7 +1625,7 @@ void load() {
       d.s.assign(reinterpret_cast<const char*>(&v), 4);
       return d;
     };
-    if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
+    if (!g_native_island) set_prop(product->props, "island-notch-location", u32(1));
     set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
     // The radius in pixels, then the scale it is at.
     Value corner = u32(model->corner * scale);
@@ -1752,39 +1879,39 @@ bool motion_sensor_is_fastpath(int node);
 
 struct GpuBusyCache {
   shm::Lock lock;
-  uint64_t last_ns;
-  uint64_t last_util;
+  GpuBusyState state;
 };
 GpuBusyCache* g_gpu_busy;
 
+uint64_t cached_gpu_utilization(const GpuBusyState& state, uint64_t now_ns) {
+  static constexpr uint64_t kStaleSampleExpiryNs = 1'000'000'000ULL;  // 1 s
+  if (!state.has_valid) return 0;
+  if (now_ns >= state.last_valid_ns && now_ns - state.last_valid_ns >= kStaleSampleExpiryNs) {
+    return 0;
+  }
+  return state.last_util;
+}
+
+bool read_kgsl_gpubusy(char* buf, size_t size, void*) {
+  if (!buf || size < 2) return false;
+  int fd = ::open("/sys/class/kgsl/kgsl-3d0/gpubusy", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  ssize_t n = ::read(fd, buf, size - 1);
+  ::close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  return true;
+}
+
 uint64_t read_gpu_utilization(bool allow_sample) {
-  static constexpr uint64_t kMinSampleIntervalNs = 200'000'000ULL;  // 200 ms
   if (!g_gpu_busy) return 0;
   shm::Hold hold(g_gpu_busy->lock);
-  if (!allow_sample) return g_gpu_busy->last_util;
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   const uint64_t now_ns =
       static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
-  if (g_gpu_busy->last_ns != 0 && now_ns >= g_gpu_busy->last_ns &&
-      now_ns - g_gpu_busy->last_ns < kMinSampleIntervalNs) {
-    return g_gpu_busy->last_util;
-  }
-  if (int fd = ::open("/sys/class/kgsl/kgsl-3d0/gpubusy", O_RDONLY | O_CLOEXEC); fd >= 0) {
-    char buf[64] = {};
-    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
-    ::close(fd);
-    if (n > 0) {
-      unsigned long long busy = 0, total = 0;
-      if (sscanf(buf, "%llu %llu", &busy, &total) == 2 && total > 0) {
-        uint64_t util = static_cast<uint64_t>((busy * 100ULL + total / 2ULL) / total);
-        if (util > 100) util = 100;
-        g_gpu_busy->last_util = util;
-      }
-    }
-  }
-  g_gpu_busy->last_ns = now_ns;
-  return g_gpu_busy->last_util;
+  return iokit::sample_gpu_utilization(g_gpu_busy->state, now_ns, allow_sample, read_kgsl_gpubusy,
+                                       nullptr);
 }
 
 // HomeView has one extra, directory-backed User volume. newfs_apfs and
@@ -1868,6 +1995,59 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     snapshot = props;
     snapshot.dict.emplace_back("Statistics", std::move(stats));
     return snapshot;
+  }
+  if (conforms(g_nodes[node], "IOHIDSystem") && g_inputs) {
+    HidParams hp;
+    {
+      shm::Hold hold(g_inputs->lock);
+      hp = g_inputs->hid_params;
+    }
+    bool any = false;
+    for (bool s : hp.set) any |= s;
+    if (any) {
+      snapshot = props;
+      Value* params = nullptr;
+      for (auto& kv : snapshot.dict) {
+        if (kv.first == "HIDParameters" && kv.second.t == Value::kDict) {
+          params = &kv.second;
+          break;
+        }
+      }
+      if (!params) {
+        Value d;
+        d.t = Value::kDict;
+        snapshot.dict.emplace_back("HIDParameters", std::move(d));
+        params = &snapshot.dict.back().second;
+      }
+      for (size_t i = 0; i < HidParams::kCount; ++i) {
+        if (!hp.set[i]) continue;
+        set_prop(*params, kHidAccelKeys[i], make_num(static_cast<uint64_t>(hp.values[i]), 64));
+      }
+      for (size_t i = 0; i < HidParams::kCount; ++i) {
+        if (!hp.set[i]) continue;
+        set_prop(snapshot, kHidAccelKeys[i], make_num(static_cast<uint64_t>(hp.values[i]), 64));
+      }
+      return snapshot;
+    }
+  }
+  if (conforms(g_nodes[node], "IOHIDEventService") && !g_nodes[node].hotplug() && g_inputs) {
+    const Value* page = props.get("PrimaryUsagePage");
+    const Value* usage = props.get("PrimaryUsage");
+    if (page && usage && page->num == kUsagePageGenericDesktop && usage->num == 0x02) {
+      HidParams hp;
+      {
+        shm::Hold hold(g_inputs->lock);
+        hp = g_inputs->hid_params;
+      }
+      if (hp.set[0] || hp.set[4]) {
+        snapshot = props;
+        if (hp.set[0])
+          set_prop(snapshot, kHidAccelKeys[0], make_num(static_cast<uint64_t>(hp.values[0]), 64));
+        if (hp.set[4])
+          set_prop(snapshot, kHidAccelKeys[4], make_num(static_cast<uint64_t>(hp.values[4]), 64));
+        return snapshot;
+      }
+    }
   }
   if (node != g_battery && !g_nodes[node].hotplug()) return props;
   snapshot = props;
@@ -2427,8 +2607,6 @@ struct FrameInfo {
   uint32_t notify_port = 0;   // the client's receive right, by name
   uint32_t mask = 0;          // the values the client wants
   bool on = false;            // the notification is
-  bool carried = false;       // a thread of this process carries the host's reports
-  bool untold = false;        // the host has none to carry: the swaps it shows are told of here
   // The presentation time each of the last swaps asked for, to tell it back.
   struct Asked {
     uint32_t swap;
@@ -2442,20 +2620,29 @@ struct FrameInfo {
   uint64_t told = 0;     // the last presentation time told: they do not go back
   uint64_t glass_ns = 0;  // when the last swap told of was on the glass, CLOCK_MONOTONIC: a refresh
 };
-FrameInfo g_frame_info;
+FrameInfo g_frame_info[kDisplays];
+std::atomic<bool> g_frame_info_carried{false};  // a thread of this process carries the host's reports
+std::atomic<bool> g_frame_info_untold{false};   // the host has none to carry: swaps are told of here
+std::atomic<uint8_t> g_swap_display[64];        // swap_id -> display for carry_frame_info
 
 // Whether the display can tell when a swap was on the glass: where the GPU's host shows them.
+// Each built-in display keeps its own FrameInfo queue so multi-display guests (e.g. iPhone Duo)
+// receive real SurfaceFlinger on-glass timestamps and adaptive VSync pacing on the shown panel,
+// while swaps on the hidden panel report immediately without stalling.
 bool frame_info_told() { return gpu::has_host() && !gpu::kept_from_here(); }
 
 // Whether the host tells nothing of the swaps it shows (carry_frame_info).
-bool frame_info_untold() {
-  std::lock_guard<std::mutex> hold(g_frame_info.lock);
-  return g_frame_info.untold;
+bool frame_info_untold() { return g_frame_info_untold.load(std::memory_order_acquire); }
+
+FrameInfo& frame_info_for(int display) {
+  return g_frame_info[display >= 0 && display < kDisplays ? display : 0];
 }
 
 // A swap was given: what it asked for is told back with its report.
-void frame_info_asked(uint32_t swap, uint64_t requested) {
-  FrameInfo& f = g_frame_info;
+void frame_info_asked(int display, uint32_t swap, uint64_t requested) {
+  if (display < 0 || display >= kDisplays) display = 0;
+  g_swap_display[swap & 63].store(static_cast<uint8_t>(display), std::memory_order_release);
+  FrameInfo& f = frame_info_for(display);
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on) return;
   f.asked[f.asked_next++ % (sizeof f.asked / sizeof f.asked[0])] = {swap, requested};
@@ -2489,8 +2676,8 @@ uint64_t ns_of_mach_time(uint64_t mach) {
 // 2 ms at 60 Hz, and a refresh told longer ago says too little of where the screen's are now).
 // `*lead_ns`: how long before a refresh the screen's compositor takes its pictures, as
 // measured. 0 where nothing tells the swaps' times, or none was told yet.
-uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
-  FrameInfo& f = g_frame_info;
+uint64_t frame_info_asked_glass(int display, uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
+  FrameInfo& f = frame_info_for(display);
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
   const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
@@ -2507,9 +2694,9 @@ uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t
 // The report of swap `swap`: on the glass at `glass_ns` (CLOCK_MONOTONIC), which the screen's
 // compositor took `lead_ns` before (0: not known); a `glass_ns` of 0 is a swap whose time
 // nothing tells.
-void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_t budget = 0,
+void frame_info_tell(int display, uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_t budget = 0,
                      uint64_t delivery = 0) {
-  FrameInfo& f = g_frame_info;
+  FrameInfo& f = frame_info_for(display);
   std::lock_guard<std::mutex> hold(f.lock);
   if (!f.on || !f.queue || !f.notify_port || !f.mask) return;
   const uint64_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60;
@@ -2582,8 +2769,7 @@ void* carry_frame_info(void*) {
       // way, and are reported there. So are the swaps a host from before kShown shows, which
       // it tells nothing of. One that is gone may come back.
       if (n == -2) {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.untold = true;
+        g_frame_info_untold.store(true, std::memory_order_release);
         return nullptr;
       }
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -2591,7 +2777,8 @@ void* carry_frame_info(void*) {
     }
     for (int i = 0; i < n; ++i) {
       const auto& s = shown[i];
-      frame_info_tell(s.swap, s.glass_ns, s.lead_ns, s.budget, s.delivery);
+      const int d = g_swap_display[s.swap & 63].load(std::memory_order_acquire);
+      frame_info_tell(d < kDisplays ? d : 0, s.swap, s.glass_ns, s.lead_ns, s.budget, s.delivery);
     }
   }
   return nullptr;
@@ -2599,23 +2786,29 @@ void* carry_frame_info(void*) {
 
 // The notification goes on or off. On, a thread of this process starts to carry the host's
 // reports, once.
-void frame_info_enable(bool on) {
-  FrameInfo& f = g_frame_info;
-  std::lock_guard<std::mutex> hold(f.lock);
-  if (!on) {
-    f.phase = {};
-    f.pace = {};
+void frame_info_enable(int display, bool on) {
+  FrameInfo& f = frame_info_for(display);
+  {
+    std::lock_guard<std::mutex> hold(f.lock);
+    if (!on) {
+      f.phase = {};
+      f.pace = {};
+    }
+    f.on = on;
   }
-  f.on = on;
-  if (!on || f.carried || !frame_info_told()) return;
+  if (!on || !frame_info_told() || g_frame_info_carried.exchange(true, std::memory_order_acq_rel)) return;
   pthread_t thread;
   if (create_host_thread(&thread, nullptr, carry_frame_info, nullptr) != 0) {
+    g_frame_info_carried.store(false, std::memory_order_release);
     logf("ikernel: no thread for the display's frame info (errno %d)", errno);
     return;
   }
   pthread_detach(thread);
-  f.carried = true;
 }
+
+// The surface each display was last given, in the process that swaps (backboardd): what the
+// link shows of a display at once when it becomes the one shown.
+std::atomic<uint32_t> g_display_surface[kDisplays];
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
@@ -2645,6 +2838,7 @@ struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapLayer> layers;  // bottom first
+  int display = 0;                // the framebuffer's (kDisplays)
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
@@ -2654,17 +2848,38 @@ struct Swap {
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
 
-bool valid_picture_layout(const iosurface::Props& lay) {
+// Where a surface's picture rows are, for the panel link: the surface's own, or the colour plane of a
+// 10-bit extended-range BGR plane and an 8-bit alpha one (an iPhone Duo's compositor draws its
+// framebuffers so on the GPU), which the link reads alone.
+struct PictureRows {
+  uint64_t first = 0, stride = 0;
+  bool xr = false;
+};
+
+bool picture_rows(const iosurface::Props& lay, PictureRows* rows) {
   const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const iosurface::Plane& colour = lay.planes[0];
+  const bool xr = lay.plane_count == 2 && colour.bytes_per_element == 4 && colour.element_width == 1 &&
+                  colour.element_height == 1 && colour.width >= w && colour.height >= h;
+  const uint64_t first = xr ? colour.offset : lay.offset;
+  const uint64_t stride = xr ? colour.bytes_per_row : lay.bytes_per_row;
   const uint64_t bpp = rgba16f ? 8 : 4;
   const uint64_t row_bytes = uint64_t{w} * bpp;
   uint64_t tail_rows = 0;
-  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-         lay.bytes_per_row >= row_bytes &&
-         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+  if (!(w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+        (lay.plane_count == 0 || xr) && (xr || lay.offset == 0) && lay.element_width == 1 &&
+        lay.element_height == 1 && stride >= row_bytes &&
+        !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) && first <= lay.alloc_size &&
+        tail_rows <= lay.alloc_size - first && row_bytes <= lay.alloc_size - first - tail_rows))
+    return false;
+  *rows = {first, stride, xr};
+  return true;
+}
+
+bool valid_picture_layout(const iosurface::Props& lay) {
+  PictureRows rows;
+  return picture_rows(lay, &rows);
 }
 
 // Hold a new front buffer before sending it to the host, but publish its pixels to
@@ -2678,18 +2893,58 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   }
   uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  if (!valid_picture_layout(lay)) {
+  PictureRows rows;
+  if (!picture_rows(lay, &rows)) {
     ILOG(kMissing,
-         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-         swap_id, surface_id, w, h, lay.bytes_per_element,
+         "framebuffer: swap %u surface %u invalid layout (%ux%u, format %08x, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+         swap_id, surface_id, w, h, lay.pixel_format, lay.bytes_per_element,
          static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
          lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
     iosurface::unhold(surface_id);
     return false;
   }
-  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  if (rows.xr && !said_before(0x10B1A9E000000000ull | lay.pixel_format))
+    logf("framebuffer: surface %u is two planes (format %08x), the panel link reads the colour one (%ux%u, %llu a row)",
+         surface_id, lay.pixel_format, w, h, static_cast<unsigned long long>(rows.stride));
+  *picture = {static_cast<const uint8_t*>(base) + rows.first, w, h, rows.stride, rgba16f, rows.xr};
   return true;
 }
+
+}  // namespace
+
+// Whether a picture for `display` is one the panel link shows: the link shows one display
+// (Displays), the other's pictures are its own, and it moves to the other display from that
+// one's first picture on where it becomes the one.
+bool shows(int display) {
+  if (display == g_displays->shown.load(std::memory_order_acquire)) return true;
+  bool hinge_said;
+  {
+    shm::Hold hold(g_displays->lock);
+    const int hinged = g_displays->hinged.load(std::memory_order_acquire);
+    if (display == g_displays->shown.load(std::memory_order_acquire)) return true;
+    if (!g_displays->on[display].load(std::memory_order_acquire)) return false;
+    if (hinged >= 0 && g_displays->on[hinged].load(std::memory_order_acquire)) {
+      // The hinge moved to this display: shown from its next picture on. Not from the last it
+      // was given, which is how a fold's transition left it: dimmed to black. The other one's
+      // pictures meanwhile are a transition's, ahead of the swap.
+      if (display != hinged) return false;
+      g_displays->fresh[display].store(false);
+    } else if (hinged >= 0) {
+      // The hinge's display off: iOS is on this one, whatever the hinge says.
+      g_displays->fresh[display].store(false);
+    } else if (!g_displays->fresh[display].exchange(false)) {
+      return false;
+    }
+    g_displays->shown.store(display, std::memory_order_release);
+    hostlink::power(true);
+    hinge_said = hinged >= 0;
+  }
+  logf("framebuffer: the panel link shows display %d (%ux%u)%s", display, panel_width(display),
+       panel_height(display), hinge_said ? ", the hinge's" : "");
+  return true;
+}
+
+namespace {
 
 void wait_failed(uint32_t id, const SwapEvent& e) {
   ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", id,
@@ -2700,7 +2955,7 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // the host copied the picture, with any signals it already posted removed from
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
-bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
+bool present(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
              uint64_t not_before_ns = 0) {
   using Result = gpulink::SwapResult;
   const bool changed = surface_id != g_front.id;
@@ -2770,8 +3025,34 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
-  if (!on_host || frame_info_untold()) frame_info_tell(swap_id, 0, 0);
+  if ((!on_host || frame_info_untold()) && swap_id) frame_info_tell(display, swap_id, 0, 0);
   return copied;
+}
+
+// present for display `display`'s swap: the surface it was given is kept, and the picture goes
+// to the screen only where the link shows that display (shows). The other display's waits for
+// nothing and copies nothing. When a multi-display guest switches panels, resize the GPU host's
+// zero-copy display reader to match the active panel before presenting.
+uint32_t g_gpu_display_w = 0, g_gpu_display_h = 0;
+
+bool present_on(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
+                uint64_t not_before_ns = 0) {
+  if (surface_id) g_display_surface[display].store(surface_id);
+  if (!shows(display)) {
+    if (swap_id) frame_info_tell(display, swap_id, 0, 0);
+    return false;
+  }
+  if (swap && panel_width(1) && gpu::present() && !gpu::kept_from_here()) {
+    const uint32_t w = panel_width(display), h = panel_height(display);
+    if (w != g_gpu_display_w || h != g_gpu_display_h) {
+      if (gpu::set_display_mode(w, h)) {
+        g_gpu_display_w = w;
+        g_gpu_display_h = h;
+        combine = false;
+      }
+    }
+  }
+  return present(display, swap_id, surface_id, swap, combine, not_before_ns);
 }
 
 // The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
@@ -2798,11 +3079,12 @@ class Composer {
     std::lock_guard<std::mutex> hold(lock_);
     if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
       pid_ = getpid();
-      for (Target& t : targets_) t = {};
+      for (auto& display : targets_)
+        for (Target& t : display) t = {};
     }
-    Target& t = targets_[next_];
-    if (!t.id && !make(&t)) return swap.surface;
-    next_ = (next_ + 1) % kTargets;
+    Target& t = targets_[swap.display][next_[swap.display]];
+    if (!t.id && !make(&t, swap.display)) return swap.surface;
+    next_[swap.display] = (next_[swap.display] + 1) % kTargets;
     iosurface::cpu_writes(t.id);
     bool first = true;
     for (const SwapLayer& l : swap.layers) {
@@ -2858,9 +3140,9 @@ class Composer {
     }
   }
 
-  static bool make(Target* t) {
+  static bool make(Target* t, int display) {
     iosurface::Props p{};
-    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.width = panel_width(display), p.height = panel_height(display);
     p.pixel_format = 0x42475241;  // 'BGRA'
     p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
     std::vector<uint64_t> out;
@@ -2883,8 +3165,8 @@ class Composer {
 
   std::mutex lock_;
   int pid_ = 0;
-  int next_ = 0;
-  Target targets_[kTargets];
+  int next_[kDisplays] = {};
+  Target targets_[kDisplays][kTargets];  // each display's, of its size
 };
 Composer g_composer;
 
@@ -2895,7 +3177,9 @@ int g_swaps_pid = 0;  // the process whose thread shows them
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
-void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
+void frames_note(uint64_t taken_ms, uint64_t queued_ms, int display) {
+  static uint64_t per_display[kDisplays];
+  ++per_display[display];
   static uint64_t since = 0, shown = 0, queued = 0, waited = 0, longest = 0, last_queued = 0, last_shown = 0;
   // Each swap of the second as "a+b": the milliseconds from the swap before's SwapEnd to its
   // own, and from its own SwapEnd until it was shown; '<' before one given before the swap
@@ -2918,6 +3202,9 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   }
   last_queued = queued_ms, last_shown = now;
   if (now - since < 1000) return;
+  logf("frames: display 0 %llu, display 1 %llu (shown %d)", (unsigned long long)per_display[0],
+       (unsigned long long)per_display[1], g_displays->shown.load());
+  per_display[0] = per_display[1] = 0;
   logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s",
        (unsigned long long)shown, (unsigned long long)(now - since), (unsigned long long)(queued / shown),
        (unsigned long long)(waited / shown), (unsigned long long)longest, each);
@@ -2930,7 +3217,7 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
-  std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  std::vector<SwapEvent> on_glass[kDisplays];  // the signals of the swap on each display's glass
   bool settle = false;
   for (;;) {
     Swap swap;
@@ -2952,10 +3239,13 @@ void* show_swaps(void*) {
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
     }
+    std::vector<SwapEvent>& shown = on_glass[swap.display];
     if (swap.blank) {
-      // The GPU's host shows the surface no longer, so the compositor may let go of it
-      // and any pending release signals from the previous swap can fire immediately.
-      if (g_front_on_host.exchange(false)) gpu::present_surface(0);
+      // The display is off: the GPU's host shows its surface no longer where it was the one
+      // shown, so the compositor may let go of it, and the release signals of the swap on its
+      // glass fire.
+      if (swap.display == g_displays->shown.load(std::memory_order_acquire) && g_front_on_host.exchange(false))
+        gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
       continue;
@@ -2968,15 +3258,15 @@ void* show_swaps(void*) {
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
     uint64_t asked_ns = 0, lead_ns = 0, not_before_ns = 0;
-    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.requested, period_ns, &lead_ns);
+    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.display, swap.requested, period_ns, &lead_ns);
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
     if (asked_ns) {
-      std::lock_guard<std::mutex> hold(g_frame_info.lock);
-      auto& pace = g_frame_info.pace;
-      not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
-      kept = pace.later();
+      FrameInfo& fi = frame_info_for(swap.display);
+      std::lock_guard<std::mutex> hold(fi.lock);
+      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
+      kept = fi.pace.later();
     }
     if (composed) {
       for (const SwapEvent& e : swap.waits)
@@ -2988,19 +3278,20 @@ void* show_swaps(void*) {
       shown.clear();
       // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
       // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
+      if (uint32_t composed_surface = g_composer.shown(swap)) present_on(swap.display, swap.id, composed_surface);
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+      copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
       {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.pace.returned(swap.id, replied_ns);
-        budget_ns = g_frame_info.pace.budget_ns();
+        FrameInfo& fi = frame_info_for(swap.display);
+        std::lock_guard<std::mutex> hold(fi.lock);
+        fi.pace.returned(swap.id, replied_ns);
+        budget_ns = fi.pace.budget_ns();
       }
       if (trace_frames)
         logf("frame pace: swap %u asks for the refresh %lld us after it was given, its picture kept %u refreshes "
@@ -3009,7 +3300,7 @@ void* show_swaps(void*) {
              (unsigned long long)budget_ns / 1000);
     }
     if (swap.held) iosurface::unhold(swap.surface);
-    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
+    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000, swap.display);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -3040,21 +3331,22 @@ void release_swaps(std::vector<Swap>& swaps) {
   swaps.clear();
 }
 
-// The panel is turned off: queued eventless swaps are dropped (nothing would see them),
-// evented ones still run, then it shows no surface.
-void swaps_blank() {
+// Display `display` is turned off: its queued eventless swaps are dropped (nothing would see
+// them), evented ones still run, then it shows no surface. The other display's are left.
+void swaps_blank(int display) {
   std::vector<Swap> dropped;
   bool pushed = false;
   {
     std::lock_guard<std::mutex> hold(g_swaps_lock);
     if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back())) {
+    while (!g_swaps.empty() && g_swaps.back().display == display && is_eventless_swap(g_swaps.back())) {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
     }
-    if (g_swaps.empty() || !g_swaps.back().blank) {
+    if (g_swaps.empty() || !g_swaps.back().blank || g_swaps.back().display != display) {
       Swap blank;
       blank.blank = true;
+      blank.display = display;
       g_swaps.push_back(std::move(blank));
       pushed = true;
     }
@@ -3062,6 +3354,48 @@ void swaps_blank() {
   if (pushed) g_swaps_changed.notify_one();
   release_swaps(dropped);
 }
+
+// Which display a framebuffer service is: the second one's sits on the device tree's dispsec
+// (fwprep's registry names it so), the main one's on disp0.
+int display_of(int node) { return g_nodes[node].name == "dispsec" ? 1 : 0; }
+
+}  // namespace
+
+// Display `d` is switched on or off. The link moves to the display to show once it draws
+// (present: a panel switched on that iOS leaves dark is not shown), and to the other one where
+// the one it shows goes off and that one is on and has drawn: its last picture at once, but
+// the hinge's display's (a fold's transition left it dimmed), from its next.
+void display_power(int d, bool on) {
+  int want, hinged;
+  bool moved;
+  {
+    shm::Hold hold(g_displays->lock);
+    g_displays->fresh[d].store(on && d != g_displays->shown.load(std::memory_order_acquire));
+    g_displays->on[d].store(on, std::memory_order_release);
+    const int shown = g_displays->shown.load(std::memory_order_acquire);
+    hinged = g_displays->hinged.load(std::memory_order_acquire);
+    want = shown;
+    // The one shown going off, the other on and drawn: the other, but where the hinge says this.
+    if (!on && d == shown && d != hinged && g_displays->on[1 - d].load(std::memory_order_acquire) &&
+        g_display_surface[1 - d].load())
+      want = 1 - d;
+    moved = want != shown;
+    if (moved) {
+      g_displays->shown.store(want, std::memory_order_release);
+      hostlink::power(g_displays->on[want].load(std::memory_order_acquire));
+    } else if (d == shown) {
+      hostlink::power(on);
+    }
+  }
+  if (moved) {
+    logf("framebuffer: the panel link shows display %d (%ux%u)", want, panel_width(want), panel_height(want));
+    // Its last picture at once, but the hinge's display's: a fold's transition left that dimmed.
+    if (uint32_t surface = g_display_surface[want].load(); surface && want != hinged) present_on(want, 0, surface);
+  }
+  if (!on) swaps_blank(d);
+}
+
+namespace {
 
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
 uint64_t swap_event_name(uint32_t port) {
@@ -3071,7 +3405,7 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
-  frame_info_asked(swap.id, swap.requested);
+  frame_info_asked(swap.display, swap.id, swap.requested);
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
@@ -3081,7 +3415,7 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present_on(swap.display, swap.id, shown);
       return;
     }
     g_swaps.clear();
@@ -3089,7 +3423,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present_on(swap.display, swap.id, shown);
       return;
     }
     pthread_detach(thread);
@@ -3119,7 +3453,8 @@ void swap_end(Swap swap) {
   std::vector<Swap> dropped;
   if (is_eventless_swap(swap)) {
     const bool replaces_frame = presentable_surface || Composer::composes(swap);
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+    // (A display's own: an iPhone Duo's other panel keeps its queued frame.)
+    while (!g_swaps.empty() && g_swaps.back().display == swap.display && is_eventless_swap(g_swaps.back()) &&
            (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
@@ -3219,7 +3554,10 @@ void reset_after_fork() {
     g_dt_root = g_battery = -1;
   }
   // The frame info's client is the parent: its queue, its port, its thread.
-  new (&g_frame_info) FrameInfo();
+  for (FrameInfo& f : g_frame_info) new (&f) FrameInfo();
+  g_frame_info_carried.store(false, std::memory_order_relaxed);
+  g_frame_info_untold.store(false, std::memory_order_relaxed);
+  g_gpu_display_w = g_gpu_display_h = 0;
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_iter_lock) std::mutex();
@@ -3269,6 +3607,8 @@ constexpr uint32_t kUsageCompassMotion = 0x04, kUsageDeviceMotion = 0x05,
                    kUsageCompassMotionAccessory = 0x08, kUsageDeviceOrientation = 0x8A;
 // The AOP's ambient light sensor (tools/fwprep/registry.go lightService), on the vendor page.
 constexpr uint32_t kUsageAmbientLight = 0x04;
+constexpr uint32_t kUsageHingeAngle = 0xE4;  // the sensor page's hinge angle: an iPhone Duo's angle service
+constexpr uint32_t kUsageDeviceState = 0x1D;  // the motion page's: an iPhone Duo's device state (its pose)
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -3286,7 +3626,10 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct Finger { bool down, from_edge; int source; float x, y; };
+// `node`: the digitizer a finger went down on (an iPhone Duo has one for each panel), which
+// has it until it lifts, though the panel shown change under it. CarPlay's fingers keep to its
+// own digitizer and do not note it.
+struct Finger { bool down, from_edge; int source; float x, y; int node; };
 Finger g_fingers[5], g_car_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
@@ -3322,6 +3665,16 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
     if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0 &&
         !g_nodes[h.node].car_touch) return &h;
   return nullptr;
+}
+
+// The service the host's pointer moves: the first mouse slot with a device in it, as an iPhone
+// or an iPad matches a pointer only from a connected mouse (a pen standing in for one
+// included); else the first of the usage, as a Mac's built-in trackpad, which has no slots.
+// Lock held.
+HidService* pointer_service() {
+  for (const auto& m : g_mice)
+    if (m.node >= 0 && published(g_nodes[m.node])) return hid_service(m.node);
+  return hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
 }
 
 uint64_t now_ns() {
@@ -3446,7 +3799,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  const int display = g_nodes[d.node].name == "touchscreen2" ? 1 : 0;  // the panel of the digitizer
+  const float kRimX = 2.0f / 25.4f * kPanelPpi / panel_width(display),
+              kRimY = 2.0f / 25.4f * kPanelPpi / panel_height(display);
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -3482,6 +3837,9 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     auto& g = fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
+    // The contacts of this digitizer's panel alone: a finger still down on the other panel (an
+    // iPhone Duo's, the shown one changed under it) is that digitizer's.
+    if (!car && !changed && g.node != d.node) continue;
     if (g.down) {
       ++active;
       if (mac) {
@@ -3527,6 +3885,36 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 //   computes UITouch.altitudeAngle = (pi/2) - quality.
 // - density (+0x68, 0xb0010): polar azimuth in radians [0, 2*pi); UIKitCore stores it
 //   directly as UITouch._azimuthAngleInWindow.
+// The Apple Pencil's double-tap: a generic gesture event (kIOHIDEventTypeGenericGesture, 39)
+// of gesture type 0 (a tap) from the Pencil's own service. UIKit makes it a _UIPencilEvent
+// for UIPencilInteraction (observed on 24B156: -[_UIPencilEvent _setHIDEvent:] reads the
+// gesture type, field 0x270000; backboardd's BKHIDGenericGestureEventProcessor filters out
+// one with no phase, IOHIDEventGetPhase reading the options' top byte). The event's fields follow IOHIDFamily's
+// HIDEvent(HIDGenericGestureEvent) accessors: the gesture type, then the tap count.
+struct HidGenericGestureEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t gesture_type, tap_count;
+} __attribute__((packed));
+
+void pencil_tap_from_host(HidService& d, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidGenericGestureEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 39;  // kIOHIDEventTypeGenericGesture
+  // A phase, in the options' top byte: backboardd drops a generic gesture without one, and
+  // finds the app it goes to as one begins. A tap begins and ends at once (began 1 | ended 4).
+  q.e.options = (1u | 4u) << 24;
+  q.e.gesture_type = 0;  // a tap
+  q.e.tap_count = 2;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
                       float pressure, float altitude, float azimuth, uint64_t time_ns) {
   const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
@@ -3940,6 +4328,162 @@ void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns
   hid_enqueue(d, &q, sizeof q);
 }
 
+struct HidHingeAngleEventData {  // kIOHIDEventTypeHingeAngle's, 48 bytes (IOHIDEventCreateHingeAngleEvent)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double angle, mechanical_angle, velocity;  // degrees, degrees a second
+  uint8_t state, unused[7];
+};
+static_assert(sizeof(HidHingeAngleEventData) == 48);
+
+// The hinge's latest angle, for copyEvent of the angle service in any process (shared memory,
+// made before the first fork).
+struct LatestHinge {
+  shm::Lock lock;
+  bool have;
+  struct {
+    HidEventHeader h;
+    HidHingeAngleEventData e;
+    // The AOP's word on it, a child: a vendor-defined event of the motion page (usage 0x80)
+    // whose 21 bytes end in how far open the hinge is (0 shut, 1 flat) and a flag. CoreMotion
+    // takes the hinge's progress from it, and SpringBoard its pose's angle from the progress.
+    HidEventHeader child_h;
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    uint16_t usage_page, usage;
+    uint32_t version, length;
+    uint8_t unknown[16];
+    float progress;
+    uint8_t flags;
+  } __attribute__((packed)) q;
+};
+LatestHinge* g_latest_hinge;
+
+// What the motion coprocessor works out of the hinge and gravity, as CoreMotion's device state
+// notifier copies it from the device state service (and SpringBoard's magic pose, which picks
+// the panel, is made of): a vendor-defined event of the motion page whose data is the report,
+// type 2 and seven bytes, CMDeviceStateEvent's properties A (the device orientation, 1
+// portrait), A0, A1 (the cover's and the inner panel's orientation), B (the hinge: 1 closed,
+// 2 partially open, 3 open flat), C (the tabletop pose: 0 none), D (stable: 1) and one unused.
+struct DeviceStateEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  uint8_t report[8];
+} __attribute__((packed));
+
+struct LatestDeviceState {
+  shm::Lock lock;
+  bool have;
+  DeviceStateEvent q;
+};
+LatestDeviceState* g_latest_state;
+
+int hid_node_of(uint32_t page, uint32_t usage);
+
+// What the device state says now: the hinge's state (0: not told yet) and the device's
+// orientation, the way up the phone is held (UIDeviceOrientation, 1 portrait to 4).
+uint8_t g_state_hinge, g_state_orientation = 1;
+
+// Sends the device state: the device's orientation as all three of A, A0 and A1 (the cover's
+// and the inner panel's, each as the device is held: the inner panel shows its wide layout
+// with the device upright, as the phone is held open like a book), and the hinge's state.
+void send_device_state(uint64_t time_ns) {
+  HidService* d = hid_service_for(kUsagePageAppleVendorMotion, kUsageDeviceState);
+  if (!d) {
+    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceState);
+    if (node >= 0) d = hid_service(node);
+  }
+  if (!d) return;
+  DeviceStateEvent q{};
+  q.h.timestamp = mach_time_of(d->input_time, time_ns);
+  q.h.sender = g_nodes[d->node].id;
+  q.h.event_count = 1;
+  q.size = sizeof q - sizeof q.h;
+  q.type = 1;  // kIOHIDEventTypeVendorDefined
+  q.usage_page = kUsagePageAppleVendorMotion;
+  q.usage = kUsageDeviceState;
+  q.length = sizeof q.report;
+  const uint8_t o = g_state_orientation;
+  const uint8_t report[8] = {2, o, o, o, g_state_hinge, 0, 1, 0};
+  memcpy(q.report, report, sizeof report);
+  ILOG(kMissing, "device state: hinge %u, orientation %u", g_state_hinge, o);
+  if (g_latest_state) {
+    shm::Hold hold(g_latest_state->lock);
+    g_latest_state->q = q;
+    g_latest_state->have = true;
+  }
+  hid_enqueue(*d, &q, sizeof q);
+}
+
+// The hinge's state from its angle: shut below 30 degrees, flat from 150 on, as the panels
+// are used (the outer one shut, the inner one flat). Where the host says its screen in use
+// (`screen`: 1 the folded one, 2 the unfolded one), shut with the folded screen and partly
+// open or flat by the angle with the unfolded one: SpringBoard plays a fold's transition by
+// the angle alone, and the panel it ends on is the state's. Sent when it changes.
+void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
+  const uint8_t hinge = screen == 1 ? 1 : degrees >= 150 ? 3 : screen == 2 || degrees >= 30 ? 2 : 1;
+  if (hinge == g_state_hinge) return;
+  g_state_hinge = hinge;
+  // The panel the host's screen in use is (the app keeps the angle on its side): the link
+  // shows it from the compositor's next picture of either display on.
+  if (g_displays) g_displays->hinged.store(hinge == 1 ? 0 : 1, std::memory_order_release);
+  send_device_state(time_ns);
+}
+
+// The device's orientation, as the host's turns tell it: sent where it changes, once the hinge
+// is known (face up and face down keep the way up it was held last, as the panels do).
+void device_state_from_orientation(uint32_t orientation, uint64_t time_ns) {
+  if (orientation < 1 || orientation > 4 || orientation == g_state_orientation) return;
+  g_state_orientation = static_cast<uint8_t>(orientation);
+  if (g_state_hinge) send_device_state(time_ns);
+}
+
+// How far the hinge is open, in degrees (0 shut, 180 flat), as CoreMotion's angle notifier (in
+// SpringBoard) reads the angle service: a hinge angle event (type 44), the angle as both its
+// angle and its mechanical one, and how fast it moved since the last.
+void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns) {
+  static double last_degrees;
+  static uint64_t last_ns;
+  decltype(LatestHinge::q) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 2;
+  q.e.size = sizeof q.e;
+  q.e.type = 44;  // kIOHIDEventTypeHingeAngle
+  // The phase, the options' top byte (IOHIDEventGetPhase): the notifier takes an event without
+  // one for invalid. Changed: the hinge moved (or is where it was told it is).
+  q.e.options = 2u << 24;
+  q.e.angle = q.e.mechanical_angle = degrees;
+  // Its state (the notifier takes none for no update of the pose's angle): 1, the angle known.
+  q.e.state = 1;
+  q.child_h = q.h;
+  q.child_h.event_count = 1;
+  q.size = sizeof q - offsetof(decltype(q), size);
+  q.type = 1;  // kIOHIDEventTypeVendorDefined
+  q.depth = 1;
+  q.usage_page = kUsagePageAppleVendorMotion;
+  q.usage = 0x80;
+  q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
+  q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
+  if (last_ns && time_ns > last_ns) q.e.velocity = (degrees - last_degrees) * 1e9 / (time_ns - last_ns);
+  static double logged = -1000;
+  if (log_on(Log::kMissing) && std::fabs(degrees - logged) >= 30) {
+    logged = degrees;
+    logf("hinge: %.0f degrees", degrees);
+  }
+  last_degrees = degrees, last_ns = time_ns;
+  if (g_latest_hinge) {
+    shm::Hold hold(g_latest_hinge->lock);
+    g_latest_hinge->q = q;
+    g_latest_hinge->have = true;
+  }
+  hid_enqueue(d, &q, sizeof q);
+  device_state_from_hinge(degrees, screen, time_ns);
+}
+
 // Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
 // event of the motion page.
 struct DeviceMotionReport {
@@ -4166,7 +4710,8 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
     {hostlink::kAmbientLight, kUsagePageAppleVendor, kUsageAmbientLight, 12},
     {hostlink::kCompassMotion, kUsagePageAppleVendorMotion, kUsageCompassMotion, 1},
-    {hostlink::kCompassMotion, kUsagePageAppleVendorMotion, kUsageCompassMotionAccessory, 1}};
+    {hostlink::kCompassMotion, kUsagePageAppleVendorMotion, kUsageCompassMotionAccessory, 1},
+    {hostlink::kHinge, kUsagePageSensor, kUsageHingeAngle, 44}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -4192,22 +4737,79 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
+bool decode_hid_fixed(const Value& val, int64_t* out) {
+  if (val.t == Value::kNumber) {
+    if (val.is_float()) {
+      const double d = val.real();
+      if (!std::isfinite(d)) return false;
+      const double clamped = d < -1024.0 ? -1024.0 : d > 1024.0 ? 1024.0 : d;
+      *out = static_cast<int64_t>(std::llround(clamped * 65536.0));
+      return true;
+    }
+    *out = val.bits == 32 ? static_cast<int64_t>(static_cast<int32_t>(val.num))
+                          : static_cast<int64_t>(val.num);
+    return true;
+  }
+  if (val.t == Value::kData) {
+    if (val.s.size() == 4) {
+      int32_t v32 = 0;
+      memcpy(&v32, val.s.data(), 4);
+      *out = v32;
+      return true;
+    }
+    if (val.s.size() == 8) {
+      int64_t v64 = 0;
+      memcpy(&v64, val.s.data(), 8);
+      *out = v64;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool apply_hid_params(const Value& v) {
+  if (!g_inputs || v.t != Value::kDict) return false;
+  bool updated = false;
+  auto apply_dict = [&](const Value& dict) {
+    for (size_t i = 0; i < HidParams::kCount; ++i) {
+      const Value* val = dict.get(kHidAccelKeys[i]);
+      int64_t fixed = 0;
+      if (!val || !decode_hid_fixed(*val, &fixed)) continue;
+      shm::Hold hold(g_inputs->lock);
+      g_inputs->hid_params.values[i] = fixed;
+      g_inputs->hid_params.set[i] = true;
+      updated = true;
+    }
+  };
+  apply_dict(v);
+  if (const Value* nested = v.get("HIDParameters"); nested && nested->t == Value::kDict)
+    apply_dict(*nested);
+  return updated;
+}
+
 // Properties set on a HID or backlight service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
 void service_properties(int node, uint32_t generation, const Request& rq) {
+  if (!(rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) || rq.size < 24 + 4 + 16) return;
   uint32_t count = 0;
-  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
-  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
+  memcpy(&count, rq.body, 4);
+  if (!count || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
   uint64_t addr;
   uint32_t size;
   memcpy(&addr, rq.body + 4, 8);
   memcpy(&size, rq.body + 4 + 12, 4);
+  if (!size || size > (1u << 20) || !vm::range_in_guest(addr, size)) return;
+  std::string raw(size, '\0');
   Value v;
-  if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
+  if (!trap::copy_in(raw.data(), addr, size) || !parse_matching(raw, &v, true))
     return;
+  if (conforms(g_nodes[node], "IOHIDSystem")) {
+    (void)apply_hid_params(v);
+    return;
+  }
   if (int slot = g_nodes[node].gamepad; slot >= 0) {
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (!current_input(g_nodes[node], generation)) return;
@@ -4258,6 +4860,7 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
       hostlink::brightness(static_cast<uint32_t>(level->num));
     return;
   }
+  if (!g_nodes[node].hotplug()) (void)apply_hid_params(v);
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
@@ -4282,17 +4885,24 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
        m->sensor, m->usage, requested_us, effective_us);
 }
 
+// The rate a sensor's service shows: what the guest set, and 0 (off) before it set one.
+// backboardd keeps the first value it reads as the service's own, and sets it again when a client
+// goes without giving its rate back, as locationd does when it is killed. The registry's 8333
+// would then turn on a sensor nobody asked for, and leave it on.
 bool motion_sensor_rate_override(int node, uint32_t* out_us) {
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return false;
   if (m->sensor == hostlink::kCompassMotion && g_latest_compass_motion) {
     const int idx = m->usage == kUsageCompassMotionAccessory ? 1 : 0;
     shm::Hold hold(g_latest_compass_motion->lock);
-    if (!g_latest_compass_motion->rate_configured[idx]) return false;
-    if (out_us) *out_us = g_latest_compass_motion->rate_us[idx];
+    if (out_us)
+      *out_us = g_latest_compass_motion->rate_configured[idx] ? g_latest_compass_motion->rate_us[idx] : 0;
     return true;
   }
-  return hostlink::sensor_interval_of(m->sensor, out_us);
+  uint32_t us = 0;
+  hostlink::sensor_interval_of(m->sensor, &us);
+  if (out_us) *out_us = us;
+  return true;
 }
 
 bool motion_sensor_is_fastpath(int node) {
@@ -4380,7 +4990,10 @@ bool report_fits(const HidService& d) {
   return free > 3 * 560 + 4 + sizeof(HidEventHeader) + sizeof(HidScrollEventData);
 }
 
+void pointer_report(HidService& d, const hostlink::Input& in);
+
 void deliver_report(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kPointer) return pointer_report(*hid_service(g_mice[in.slot].node), in);
   if (in.kind == hostlink::Input::kTouch) {
     auto& service = *hid_service(g_car_touch.node);
     for (unsigned i = 0; i < 2; ++i) {
@@ -4465,13 +5078,19 @@ void submit_report(InputSlot& slot, const hostlink::Input& in) {
     auto it = std::find_if(pending.begin() + burst, pending.end(), [&](const auto& old) { return old.kind == in.kind; });
     if (it != pending.end()) pending.erase(it);
     pending.push_back(in);
-  } else if (pending.back().a != in.a && pending.size() < 2 * burst) {
+  } else if ((pending.back().kind != in.kind || pending.back().a != in.a) && pending.size() < 2 * burst) {
     pending.push_back(in);  // do not move a drag across a button transition
   } else {
-    auto& last = pending.back();
-    last.time_ns = in.time_ns;
-    last.a = in.a;
-    for (int i = 0; i < 4; ++i) last.motion[i] += in.motion[i];
+    // A host pointer's absolute report (kPointer) shares a mouse slot's queue: the mouse's own
+    // travel and buttons go into its own last report, never into one of those.
+    auto own = std::find_if(pending.rbegin(), pending.rend(), [&](const hostlink::Input& p) { return p.kind == in.kind; });
+    if (own == pending.rend()) {
+      pending.push_back(in);
+    } else {
+      own->time_ns = in.time_ns;
+      own->a = in.a;
+      for (int i = 0; i < 4; ++i) own->motion[i] += in.motion[i];
+    }
   }
   if (d.queue && d.notify_port) schedule_drain();
 }
@@ -4598,7 +5217,16 @@ bool set_pointer_buttons(int source, uint32_t mask) {
 }
 
 void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute = false,
-                       uint32_t tap = 0) {
+                       uint32_t tap = 0);
+
+// The host's pointer report (kPointer): its connection's buttons, and a move.
+void pointer_report(HidService& d, const hostlink::Input& in) {
+  set_pointer_buttons(in.source, in.a & kPointerButtonMask);
+  pointer_from_host(d, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+}
+
+void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute,
+                       uint32_t tap) {
   uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
   for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
   struct Child {
@@ -4611,7 +5239,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     Child children[kPointerButtonCount];
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = registry_id(object_data(d.node));  // a mouse slot's: its current attachment
   q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -4675,6 +5303,17 @@ void panel_key(uint32_t key, bool down) {
   if (d) enqueue_key(*d, page, usage, down);
 }
 
+// The touch sensor of the panel the link shows: an iPhone Duo's second panel has its own
+// (the registry's touchscreen2), which backboardd ties to that panel.
+HidService* panel_touchscreen() {
+  const bool second = g_displays && g_displays->shown.load(std::memory_order_acquire) == 1;
+  for (auto& h : g_hid)
+    if (h.usage_page == kUsagePageDigitizer && h.usage == kUsageTouchScreen && !g_nodes[h.node].car_touch &&
+        (g_nodes[h.node].name == "touchscreen2") == second)
+      return &h;
+  return hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kKeyboard) return hotplug_device(g_keyboards[in.slot], in.source, in.device);
@@ -4724,20 +5363,24 @@ void input_from_host(const hostlink::Input& in) {
     for (auto& k : g_keyboards) hotplug_device(k, in.source, nullptr);
     for (auto& m : g_mice) hotplug_device(m, in.source, nullptr);
     for (auto& pad : g_gamepads) hotplug_device(pad, in.source, nullptr);
-    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
-      for (uint32_t i = 0; i < 5; ++i) {
-        auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
-      }
+    // Each finger lifts on the digitizer it went down on (an iPhone Duo has one for each panel).
+    for (uint32_t i = 0; i < 5; ++i) {
+      auto& f = g_fingers[i];
+      if (!f.down || f.source != in.source) continue;
+      if (HidService* d = hid_service(f.node)) touch_from_host(*d, i, 3, f.x, f.y, 0);
     }
     bool release = false;
     if (g_trackpad.source == in.source) {
       release = g_trackpad.dragging;
       g_trackpad = {};
     }
+    // Its pointer reports still waiting (kPointer) would press again after this release.
+    for (auto& m : g_mice)
+      std::erase_if(m.pending, [&](const hostlink::Input& p) {
+        return p.kind == hostlink::Input::kPointer && p.source == in.source;
+      });
     if (set_pointer_buttons(in.source, 0) || release) {
-      if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
-        pointer_from_host(*p, 0.0, 0.0, 0);
+      if (HidService* p = pointer_service()) pointer_from_host(*p, 0.0, 0.0, 0);
     }
     return;
   }
@@ -4745,6 +5388,10 @@ void input_from_host(const hostlink::Input& in) {
     HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
     if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
     if (!s || !s->queue || !s->notify_port) return;
+    if (in.a == 7) {  // PENCIL_TAP: the Pencil's double-tap, no contact
+      pencil_tap_from_host(*s, in.time_ns);
+      return;
+    }
     if (in.a == 3) {  // STYLUS_DOWN
       if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
         stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
@@ -4762,16 +5409,21 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
-    HidService* d = in.kind == hostlink::Input::kTouch
-                        ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
+    HidService* d = in.kind == hostlink::Input::kTouch ? panel_touchscreen() : nullptr;
     if (d) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
-        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+        if (f.down)
+          if (HidService* was = hid_service(f.node)) touch_from_host(*was, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
-      } else if (f.source != in.source) return;
+        f.node = d->node;
+      } else if (f.source != in.source) {
+        return;
+      } else if (f.down && f.node != d->node) {
+        if (HidService* was = hid_service(f.node)) d = was;
+      }
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else {
       if (in.kind == hostlink::Input::kTouch) {
@@ -4938,9 +5590,35 @@ void input_from_host(const hostlink::Input& in) {
     }
     panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
-    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      set_pointer_buttons(in.source, in.a & kPointerButtonMask);
-      pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
+    if (HidService* p = pointer_service()) {
+      // A mouse slot (an iPhone's or an iPad's, a pen's own included) takes the report once its
+      // reader has opened, as its own reports do (submit_report): a pen that has just joined as
+      // a mouse loses no click to the moment backboardd takes to open it.
+      const int mouse = g_nodes[p->node].mouse;
+      auto* pending = mouse >= 0 ? &g_mice[mouse].pending : nullptr;
+      if (pending && !pending->empty()) drain_reports(*p);
+      if (pending && (!pending->empty() || !report_fits(*p))) {
+        hostlink::Input held = in;
+        held.slot = static_cast<unsigned>(mouse);
+        constexpr size_t burst = 256;
+        auto ours = [&](const hostlink::Input& p) { return p.kind == hostlink::Input::kPointer && p.source == in.source; };
+        if (pending->size() < burst) {
+          pending->push_back(held);
+        } else if (ours(pending->back()) && pending->back().a == in.a && pending->back().b == in.b) {
+          pending->back() = held;  // a move: its latest position, the buttons' edges in order
+        } else if (pending->size() < 2 * burst) {
+          pending->push_back(held);
+        } else {
+          // Full: this connection's last report takes its final position and buttons, so no
+          // release is lost; never a mouse's own report, or another connection's.
+          auto last = std::find_if(pending->rbegin(), pending->rend(), ours);
+          if (last != pending->rend()) *last = held;
+          else pending->push_back(held);
+        }
+        if (p->queue && p->notify_port) schedule_drain();
+      } else {
+        pointer_report(*p, in);
+      }
     }
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
@@ -4956,10 +5634,22 @@ void input_from_host(const hostlink::Input& in) {
         const bool seed_only = in.z != 0.f;
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
           g_buttons->orientation.store(orient, std::memory_order_release);
+        if (!synthetic) device_state_from_orientation(orient, in.time_ns);
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);
         }
+        return;
+      }
+      if (m.sensor == hostlink::kHinge) {
+        // The hinge is told once, as the link connects, maybe before the event system opens
+        // its service: kept as the latest angle all the same, for the first copy of it.
+        HidService* d = hid_service_for(m.page, m.usage);
+        if (!d) {
+          const int node = hid_node_of(m.page, m.usage);
+          if (node >= 0) d = hid_service(node);
+        }
+        if (d) hinge_from_host(*d, in.x, static_cast<int>(in.y), in.time_ns);
         return;
       }
       HidService* d = hid_service_for(m.page, m.usage);
@@ -5236,6 +5926,37 @@ void init_input() {
   std::copy_n(hostlink::boot_keyboards, hostlink::kKeyboards, g_inputs->keyboards);
 }
 
+bool has_dynamic_island() {
+  if (g_dynamic_island) return true;
+  load();
+  return g_native_island;
+}
+
+uint64_t sample_gpu_utilization(GpuBusyState& state, uint64_t now_ns, bool allow_sample,
+                                bool (*read_sample)(char* buf, size_t size, void* ctx),
+                                void* ctx) {
+  static constexpr uint64_t kMinSampleIntervalNs = 200'000'000ULL;  // 200 ms
+  if (!allow_sample) return cached_gpu_utilization(state, now_ns);
+  if (state.has_sample && now_ns >= state.last_ns &&
+      now_ns - state.last_ns < kMinSampleIntervalNs) {
+    return cached_gpu_utilization(state, now_ns);
+  }
+  char buf[64] = {};
+  if (read_sample && read_sample(buf, sizeof(buf), ctx)) {
+    unsigned long long busy = 0, total = 0;
+    if (sscanf(buf, "%llu %llu", &busy, &total) == 2 && total > 0) {
+      uint64_t util = static_cast<uint64_t>((busy * 100ULL + total / 2ULL) / total);
+      if (util > 100) util = 100;
+      state.last_util = util;
+      state.last_valid_ns = now_ns;
+      state.has_valid = 1;
+    }
+  }
+  state.last_ns = now_ns;
+  state.has_sample = 1;
+  return cached_gpu_utilization(state, now_ns);
+}
+
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   *raw = name[0] == 'r';
   if (*raw) ++name;
@@ -5372,6 +6093,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<uint64_t> found = match_all(m);
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured")) {
+        static std::atomic<unsigned> matches_logged{0};
+        const auto* cls = m.get("IOProviderClass");
+        if (matches_logged.fetch_add(1, std::memory_order_relaxed) < 80)
+          logf("ikernel: camera IOKit lookup %.80s found %zu", cls ? cls->s.c_str() : "-", found.size());
+      }
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
       else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
@@ -5392,6 +6119,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::lock_guard<std::mutex> hold(g_iter_lock);
       std::vector<uint64_t> found;
       if (header.type != 102) found = match_all(m);
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured")) {
+        static std::atomic<unsigned> noted{0};
+        const auto* cls = m.get("IOProviderClass");
+        if (noted.fetch_add(1, std::memory_order_relaxed) < 48)
+          logf("ikernel: camera IOKit %.48s %.80s found %zu", type.c_str(), cls ? cls->s.c_str() : "-", found.size());
+      }
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       size_t index = g_iters.add(std::move(found));
       const Value* provider = m.get("IOProviderClass");
@@ -5602,8 +6335,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          if (!vm::range_in_guest(buf, bytes.size())) { out.ret = kIOReturnBadArgument; return true; }
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!vm::range_in_guest(buf, bytes.size()) ||
+              (!bytes.empty() && !trap::copy_out(buf, bytes.data(), bytes.size()))) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -5635,8 +6371,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          if (!vm::range_in_guest(buf, bytes.size())) { out.ret = kIOReturnBadArgument; return true; }
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (!vm::range_in_guest(buf, bytes.size()) ||
+              (!bytes.empty() && !trap::copy_out(buf, bytes.data(), bytes.size()))) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -5689,21 +6428,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (n.cls == "IOMobileFramebufferShim" && mtype == kFrameInfoType) {
         // The frame info's queue, where there is any to tell.
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        FrameInfo& fi = frame_info_for(display_of(c.node));
+        std::lock_guard<std::mutex> hold(fi.lock);
         if (!frame_info_told()) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
-        if (!g_frame_info.queue) {
+        if (!fi.queue) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFrameInfoQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
             out.ret = kIOReturnNoMemory;
             return true;
           }
-          g_frame_info.queue = reinterpret_cast<uint32_t*>(addr);
-          g_frame_info.queue[0] = kFrameInfoQueueSize;
+          fi.queue = reinterpret_cast<uint32_t*>(addr);
+          fi.queue[0] = kFrameInfoQueueSize;
         }
-        out.u64(reinterpret_cast<uint64_t>(g_frame_info.queue));
+        out.u64(reinterpret_cast<uint64_t>(fi.queue));
         out.u64(kFrameInfoQueueBytes);
         return true;
       }
@@ -5778,8 +6518,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         d.notify_port = rq.nports ? rq.ports[0] : 0;
         if (opening) open_input(d);
       } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
-        std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.notify_port = rq.nports ? rq.ports[0] : 0;
+        FrameInfo& fi = frame_info_for(display_of(conn->node));
+        std::lock_guard<std::mutex> hold(fi.lock);
+        fi.notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -5812,7 +6553,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService"))) {
+        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" ||
+                       conforms(g_nodes[n], "IOHIDEventService") ||
+                       conforms(g_nodes[n], "IOHIDSystem"))) {
           uint32_t generation = rq.id == 2828 ? rq.kobj_data >> 32 : conn->generation;
           service_properties(n, generation, rq);
         }
@@ -5831,6 +6574,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (g_nodes[node].cls == "IOMobileFramebufferShim" || g_nodes[node].name == "angle")
+        ILOG(kMissing, "iokit: %s opened (type %u) by pid %d", g_nodes[node].name.c_str(), type, getpid());
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -5868,7 +6613,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       g_conns.at(opened)->package_fd = package_fd;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
-        if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion)) {
+        if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion &&
+                   m->sensor != hostlink::kHinge)) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
@@ -5906,6 +6652,57 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const auto& c = *conn;
         out.ports.push_back(ipc::io_object_port(uint64_t(c.generation) << 32 | c.node));
       } else out.ret = kIOReturnBadArgument;
+      return true;
+    }
+    case 2872: {  // io_connect_method_var_output: the struct output a buffer the kernel allocates
+      if (!conn) { out.ret = kIOReturnBadArgument; return true; }
+      const uint32_t selector = rd.u32();
+      std::vector<uint64_t> scalars(std::min(rd.u32(), 16u));  // io_scalar_inband64_t: 16 at most
+      rd.scalars(scalars);
+      const Node& n = g_nodes[conn->node];
+      // APFSExtendedSpaceInfo: AppleAPFSContainer's selector 8 answers a dictionary of the
+      // container (by its disk's BSD name) and of each volume, as APFS.framework reads it on a
+      // Mac. One host file system holds every volume: its use is all the Data volume's.
+      if (n.cls != "AppleAPFSContainer" || selector != 8 || n.parent < 0) {
+        ILOG(kMissing, "io_connect_method_var_output %s selector %u", n.cls.c_str(), selector);
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      const Value* disk = g_nodes[n.parent].props.get("BSD Name");
+      char hp[path::kMax];
+      path::resolve("/private/var", true, hp);
+      struct statfs hs{};
+      statfs(hp, &hs);
+      const uint64_t size = uint64_t{hs.f_blocks} * hs.f_bsize, free = uint64_t{hs.f_bavail} * hs.f_bsize;
+      Value info, cont;
+      info.t = cont.t = Value::kDict;
+      uint64_t volumes = 0;
+      for (int c : n.children) {
+        const Node& v = g_nodes[c];
+        const Value* bsd = v.props.get("BSD Name");
+        const Value* role = v.props.get("RoleValue");
+        if (v.cls != "AppleAPFSVolume" || !bsd) continue;
+        ++volumes;
+        const bool data = role && role->num == 0x40;
+        Value d;
+        d.t = Value::kDict;
+        d.dict = {{"Role", make_num(role ? role->num : 0, 32)}, {"fs_free", make_num(free)},
+                  {"fs_quota", make_num(0)}, {"fs_reserve", make_num(0)}, {"fs_size", make_num(size)},
+                  {"fs_used", make_num(data ? size - free : 0)}};
+        info.dict.push_back({bsd->s, std::move(d)});
+      }
+      cont.dict = {{"Max volume count", make_num(100, 32)}, {"Volume count", make_num(volumes, 32)},
+                   {"blksize", make_num(4096, 32)}, {"free", make_num(free)}, {"reserve", make_num(0)},
+                   {"size", make_num(size)}, {"used", make_num(size - free)}};
+      info.dict.insert(info.dict.begin(), {disk ? disk->s : std::string(), std::move(cont)});
+      std::string x;  // read with IOCFUnserialize: XML text, NUL-terminated
+      xml(x, info);
+      std::vector<uint8_t> bytes(x.begin(), x.end());
+      bytes.push_back(0);
+      ool_reply(out, bytes);
+      out.inband(nullptr, 0);
+      out.u32(0);  // scalar outputs
+      out.u32(static_cast<uint32_t>(g_ool.size()));
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
@@ -6011,11 +6808,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size()) ||
+              (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size()))) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -6049,11 +6846,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (out.ret) return true;
         oscal.resize(scalar_out);
         if (ool) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size()) ||
+              (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size()))) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -6088,9 +6885,64 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         memcpy(obytes.data(), &kRoles[idx], 2);
+      } else if (cls == "AppleAPFSContainer" && selector == 44) {
+        // APFS volume-group membership lookup (APFS.framework -> DiskManagement / StorageKit):
+        // 17-byte input is a 16-byte raw VolGroupUUID + u8 max_count (capped at 100);
+        // 108-byte output is u8 count at +0, 7 padding bytes, and up to 100 u8 0-based volume
+        // indices at +8 (matching selector 9's ordering; APFS.framework adds 1 for the slice).
+        if (inband.size() < 17 || inband_out < 108) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        auto parse_uuid = [](const std::string& s, uint8_t out_uuid[16]) -> bool {
+          if (s.size() != 36) return false;
+          auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+          };
+          size_t bi = 0;
+          for (size_t i = 0; i < 36;) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+              if (s[i++] != '-') return false;
+              continue;
+            }
+            const int hi = hex(s[i++]);
+            const int lo = hex(s[i++]);
+            if (hi < 0 || lo < 0) return false;
+            out_uuid[bi++] = static_cast<uint8_t>((hi << 4) | lo);
+          }
+          return bi == 16;
+        };
+        const uint8_t limit = std::min<uint8_t>(static_cast<uint8_t>(inband[16]), 100);
+        uint8_t count = 0;
+        bool matched = false;
+        uint32_t vol_idx = 0;
+        for (int c : g_nodes[cn.node].children) {
+          if (c < 0 || static_cast<size_t>(c) >= g_nodes.size()) continue;
+          const Node& v = g_nodes[c];
+          if (v.cls != "AppleAPFSVolume") continue;
+          uint8_t raw[16];
+          const Value* vg = v.props.get("VolGroupUUID");
+          if (vg && vg->t == Value::kString && parse_uuid(vg->s, raw) &&
+              memcmp(raw, inband.data(), 16) == 0) {
+            matched = true;
+            if (count < limit && vol_idx <= 0xff) obytes[8 + count++] = static_cast<uint8_t>(vol_idx);
+          }
+          ++vol_idx;
+        }
+        if (!matched) {
+          out.ret = kIOReturnNotFound;
+          return true;
+        }
+        obytes[0] = count;
+        inband_out = 108;
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's motion sensor is not reporting within its active window.
+        // The hinge's (CoreMotion's angle notifier): its latest angle, however old (it is
+        // sent as it changes).
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
         if (selector == 2 && cn.fast_path) {
           const MotionSensor* m = motion_sensor_of(cn.node);
@@ -6115,7 +6967,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
             }
           };
-          if (m && m->sensor == hostlink::kCompassMotion) {
+          if (m && m->sensor == hostlink::kHinge) {
+            shm::Hold hold(g_latest_hinge->lock);
+            if (g_latest_hinge->have) {
+              memcpy(cn.fast_path + 1, &g_latest_hinge->q, sizeof g_latest_hinge->q);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_hinge->q), __ATOMIC_RELEASE);
+            } else {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            }
+          } else if (m && m->sensor == hostlink::kCompassMotion) {
             if (!g_latest_compass_motion) {
               __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
             } else {
@@ -6215,26 +7075,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        // The panel geometry (CLI --panel override or identity::get(); the second display's
+        // --panel2 or the identity's panel2). Everything else answers success with zeros.
+        const int display = display_of(cn.node);
+        const uint32_t pw = panel_width(display), ph = panel_height(display);
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = pw;
+          oscal[1] = ph;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
           oscal[0] = kPanelPpi;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
           const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
-                              static_cast<float>(kPanelWidth) / ppi};
+          float area_in[2] = {static_cast<float>(ph) / ppi, static_cast<float>(pw) / ppi};
           memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) {
-            swaps_blank();
-            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
-          }
+          ILOG(kMissing, "framebuffer: display %d power %d (pid %d)", display, on, getpid());
+          display_power(display, on);
+          if (!on && identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
         } else if (selector == 55 && scalars.size() == 1 && scalars[0] == 9 && inband.size() == 72) {
           // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
           // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
@@ -6246,10 +7104,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           hostlink::color_matrix(m);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
-          oscal[0] = 1;
+          // disp0's: the main display (the only one but on an iPhone Duo).
+          oscal[0] = display == 0;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = g_displays->on[display].load(std::memory_order_acquire);
         } else if (selector == 74 && !scalars.empty() && scalar_out >= 2) {  // frame info: a name
           // None where nothing tells when a swap was on the glass: the compositor's timer
           // then runs free, as it does on a display that reports no timing.
@@ -6263,10 +7121,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
         } else if (selector == 73 && scalars.size() >= 2 && scalars[0] == kFrameInfoType) {  // frame info: the values wanted
-          std::lock_guard<std::mutex> hold(g_frame_info.lock);
-          g_frame_info.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
+          FrameInfo& fi = frame_info_for(display);
+          std::lock_guard<std::mutex> hold(fi.lock);
+          fi.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
-          frame_info_enable(scalars[0] != 0);
+          frame_info_enable(display, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
@@ -6339,6 +7198,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           Swap swap;
           swap.id = ids[0];
           swap.requested = delta ? 0 : stamps[0];
+          swap.display = display;
+          if (log_on(Log::kMissing) && !said_before(0xD15900000ull | (static_cast<uint64_t>(display) << 4)))
+            logf("framebuffer: first swap on display %d (%ux%u), surfaces %u %u %u %u", display, pw, ph, ids[1], ids[2],
+                 ids[3], ids[4]);
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -6347,7 +7210,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              const bool full = lay.width >= pw / 2 && lay.height >= ph / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -6530,7 +7393,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
+          const bool angle = page && page->num == kUsagePageSensor && usage && usage->num == kUsageHingeAngle;
+          const bool state = page && page->num == kUsagePageAppleVendorMotion && usage && usage->num == kUsageDeviceState;
+          if (angle || state) {
+            // The angle service's copyEvent: the hinge's latest angle; the device state's, its
+            // latest state (none yet: none).
+            uint8_t q[std::max(sizeof(LatestHinge::q), sizeof(DeviceStateEvent))];
+            size_t qsize = 0;
+            if (angle && g_latest_hinge) {
+              shm::Hold hold(g_latest_hinge->lock);
+              if (g_latest_hinge->have) memcpy(q, &g_latest_hinge->q, qsize = sizeof g_latest_hinge->q);
+            } else if (state && g_latest_state) {
+              shm::Hold hold(g_latest_state->lock);
+              if (g_latest_state->have) memcpy(q, &g_latest_state->q, qsize = sizeof g_latest_state->q);
+            }
+            if (!qsize) { out.ret = kIOReturnNotFound; return true; }
+            if (ool_addr && ool_out) {
+              if (ool_out < qsize || !vm::range_in_guest(ool_addr, qsize)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), q, qsize);
+              ool_written = qsize;
+              inband_out = 0;
+            } else {
+              if (inband_out < qsize) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = static_cast<uint32_t>(qsize);
+              memcpy(obytes.data(), q, qsize);
+            }
+          } else if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
               !scalars.empty() && scalars[0] == 10) {
             struct {
               HidEventHeader h;
@@ -6547,8 +7435,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
             oq.e.usage = 100 + cur_orient;
             if (ool_addr && ool_out) {
-              if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
+              if (ool_out < sizeof oq || !trap::copy_out(ool_addr, &oq, sizeof oq)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof oq;
               inband_out = 0;
             } else {
@@ -6583,8 +7473,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               q.e.down = g_ringer_on;
             }
             if (ool_addr && ool_out) {
-              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              if (ool_out < sizeof q || !trap::copy_out(ool_addr, &q, sizeof q)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof q;
               inband_out = 0;
             } else {
@@ -6750,6 +7642,8 @@ void set_serial(const char* serial) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
+  g_latest_hinge = shm::make<LatestHinge>();
+  g_latest_state = shm::make<LatestDeviceState>();
 }
 
 }  // namespace idroid::iokit

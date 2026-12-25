@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -192,14 +193,18 @@ uint32_t net_ipv4_source() {
   return route_addr;
 }
 bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
-  memcpy(dst, reinterpret_cast<void*>(src), n);
-  return true;
+  iovec local{dst, n};
+  iovec remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
   if (!vm::range_in_guest(dst, n)) return false;
-  memcpy(reinterpret_cast<void*>(dst), src, n);
-  return true;
+  iovec local{const_cast<void*>(src), n};
+  iovec remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 }
 
@@ -554,7 +559,7 @@ static void necp_monitor() {
   auto add = [](int fd) {
     return !call(B_necp_client_action, {uint64_t(fd), 1, G(kAddr), 16, G(kData), 9}).err;
   };
-  auto consume = [](int fd, bool up, uint32_t* generation = nullptr) {
+  auto consume = [](int fd, bool up, uint32_t* generation = nullptr, uint8_t* agent_uuid = nullptr) {
     // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
     memset(gmem + kPeer, 0, 16);
     auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
@@ -564,9 +569,38 @@ static void necp_monitor() {
       if (result.v0 < 13 || gmem[2048 + result.v0 - 13] != 8) return false;
       memcpy(generation, gmem + 2048 + result.v0 - 8, 4);
     }
+    bool saw_agent = false;
+    uint32_t agent_gen = 0;
+    for (size_t at = 0; at + 5 <= result.v0;) {
+      uint32_t len = 0;
+      memcpy(&len, gmem + 2048 + at + 1, 4);
+      if (at + 5 + len > result.v0) return false;
+      if (gmem[2048 + at] == 6 && len == 20) {
+        saw_agent = true;
+        memcpy(&agent_gen, gmem + 2048 + at + 5, 4);
+        if (agent_uuid) memcpy(agent_uuid, gmem + 2048 + at + 9, 16);
+      }
+      at += 5 + len;
+    }
+    if (saw_agent != up) return false;
+    if (generation && saw_agent && agent_gen != *generation) return false;
     // SATISFIED with IS_GLOBAL_INTERNET: a default route, not a local-only path.
     return !result.err && result.v0 >= 9 && gmem[2048] == 7 &&
            !!(flags & 0x20) == up && !!(flags & 0x100000) == up;
+  };
+  auto copy_agent = [](int fd, const uint8_t uuid[16], size_t cap, uint32_t* flags_out,
+                       std::string* plist_out) {
+    memcpy(gmem + kPeer, uuid, 16);
+    memset(gmem + 2048, 0, cap);
+    auto res = call(B_necp_client_action, {uint64_t(fd), 8, G(kPeer), 16, G(2048), cap});
+    if (res.err) return res;
+    if (flags_out) memcpy(flags_out, gmem + 2048 + 208, 4);
+    if (plist_out) {
+      uint32_t dlen = 0;
+      memcpy(&dlen, gmem + 2048 + 212, 4);
+      if (216u + dlen <= cap) plist_out->assign(reinterpret_cast<char*>(gmem + 2048 + 216), dlen);
+    }
+    return res;
   };
   auto details = [](int fd, uint32_t type, uint32_t flags, uint32_t generation = 0) {
     *P<uint32_t>(kPeer) = 4;
@@ -581,10 +615,59 @@ static void necp_monitor() {
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
   check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));
+  {
+    const uint8_t dns_uuid[16] = {
+        0x69, 0x64, 0x72, 0x6f, 0x69, 0x64, 0x44, 0x4e,
+        0x93, 0x41, 0x67, 0x65, 0x6e, 0x74, 0x00, 0x01,
+    };
+    check("NECP COPY_AGENT returns ENOENT while offline",
+          copy_agent(first, dns_uuid, 2048, nullptr, nullptr).err == darwin::ENOENT_);
+  }
   check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
   check("NECP legacy record has a route but no transport", details(first, 0, 0x1400));
-  check("NECP all clients get the new route", consume(first, true) && readable(first) &&
+  uint8_t dns_uuid[16] = {};
+  uint32_t dns_gen = 0;
+  check("NECP all clients get the new route", consume(first, true, &dns_gen, dns_uuid) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  {
+    uint32_t aflags = 0;
+    std::string plist;
+    auto ok = copy_agent(first, dns_uuid, 2048, &aflags, &plist);
+    const bool hdr_ok = !ok.err && !memcmp(gmem + 2048, dns_uuid, 16) &&
+                        !strcmp(reinterpret_cast<char*>(gmem + 2048 + 16), "SystemConfig") &&
+                        !strcmp(reinterpret_cast<char*>(gmem + 2048 + 48), "DNSAgent") && aflags == 3;
+    const bool body_ok = plist.find("<key>InterfaceName</key><string>en0</string>") != std::string::npos &&
+                         plist.find("<string>127.0.0.1</string>") != std::string::npos;
+    check("NECP COPY_AGENT returns en0 DNSAgent plist with fallback resolver", hdr_ok && body_ok);
+    uint8_t bogus[16] = {1, 2, 3};
+    check("NECP COPY_AGENT rejects unknown UUID with ENOENT",
+          copy_agent(first, bogus, 2048, nullptr, nullptr).err == darwin::ENOENT_);
+    check("NECP COPY_AGENT rejects short buffer with EINVAL",
+          copy_agent(first, dns_uuid, 216, nullptr, nullptr).err == darwin::EINVAL_);
+    memcpy(gmem + kPeer, dns_uuid, 16);
+    check("NECP COPY_AGENT rejects non-16-byte UUID with EINVAL",
+          call(B_necp_client_action, {uint64_t(first), 8, G(kPeer), 8, G(2048), 2048}).err == darwin::EINVAL_);
+  }
+  {
+    // Published host IPv4 DNS servers appear in the DNSAgent plist and advance the generation.
+    std::string dns_file = std::string(dir) + "/network-dns";
+    FILE* df = fopen(dns_file.c_str(), "w");
+    bool wrote = df && fputs("8.8.8.8\n8.8.4.4\n", df) >= 0 && fclose(df) == 0;
+    trap::necp_route_tick();
+    uint32_t next_gen = 0;
+    uint8_t next_uuid[16] = {};
+    std::string plist;
+    auto ok = copy_agent(first, dns_uuid, 2048, nullptr, &plist);
+    check("NECP DNSAgent updates generation and NameServers from network-dns",
+          wrote && readable(first) && consume(first, true, &next_gen, next_uuid) &&
+          consume(first, true) && consume(second, true) && next_gen > dns_gen &&
+          !memcmp(next_uuid, dns_uuid, 16) && !ok.err &&
+          plist.find("<string>8.8.8.8</string><string>8.8.4.4</string>") != std::string::npos);
+    unlink(dns_file.c_str());
+    trap::necp_route_tick();
+    check("NECP clearing network-dns drains update",
+          consume(first, true) && consume(first, true) && consume(second, true));
+  }
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
   check("NECP a new source on the same route wakes clients",
         publish_route(true, 0x0a000002) && readable(first) && readable(second));
@@ -2649,6 +2732,269 @@ int main() {
         close(native_pair[0]);
         close(native_pair[1]);
       }
+    }
+  }
+
+  {
+    auto count_open_fds = []() -> int {
+      int n = 0;
+      for (int fd = 0; fd < 1024; ++fd) {
+        if (fcntl(fd, F_GETFD) >= 0) ++n;
+      }
+      return n;
+    };
+    const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    uint8_t* noacc = nullptr;
+    uint8_t* ro = nullptr;
+    const uint64_t hints[] = {vm::kGuestLo + (4ull << 20), vm::kGuestLo + (1ull << 32) + (4ull << 20),
+                              vm::kGuestLo + (1ull << 33) + (4ull << 20)};
+    for (uint64_t hint : hints) {
+      void* p = mmap(reinterpret_cast<void*>(hint), 2 * pg, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (p != MAP_FAILED) {
+        noacc = static_cast<uint8_t*>(p);
+        ro = noacc + pg;
+        break;
+      }
+    }
+    check("bad guest pointer test pages mapped", noacc != nullptr && ro != nullptr);
+    if (noacc && ro) {
+      // Seed valid lengths/headers into the page before protecting it read-only.
+      struct MsgHeader {
+        uint64_t name;
+        uint32_t name_len;
+        iovec* iov;
+        int32_t count;
+        uint64_t control;
+        uint32_t control_len, flags;
+      };
+      // ro+0: socklen_t/uint32_t = 128
+      uint32_t seed_len = 128;
+      memcpy(ro + 0, &seed_len, sizeof seed_len);
+      // ro+16: valid sockaddr_in for 127.0.0.1:0 (16 bytes)
+      ro[16] = 16;
+      ro[17] = 2;
+      ro[20] = 127;
+      ro[23] = 1;
+      // ro+64: valid MsgHeader pointing to ro+16 (name) and ro+128 (iov)
+      // ro+128: 1 iovec pointing to writable gmem+kData
+      auto* ro_iov = reinterpret_cast<iovec*>(ro + 128);
+      ro_iov[0].iov_base = gmem + kData;
+      ro_iov[0].iov_len = 16;
+      MsgHeader ro_hdr{};
+      ro_hdr.name = reinterpret_cast<uint64_t>(ro + 16);
+      ro_hdr.name_len = 16;
+      ro_hdr.iov = ro_iov;
+      ro_hdr.count = 1;
+      memcpy(ro + 64, &ro_hdr, sizeof ro_hdr);
+      // ro+192: socklen_t = 16 (for uuid_policy / timeval)
+      uint32_t seed16 = 16;
+      memcpy(ro + 192, &seed16, sizeof seed16);
+      // ro+256: uint32_t = 4 (for necp COPY_INTERFACE id)
+      uint32_t seed_if4 = 4;
+      memcpy(ro + 256, &seed_if4, sizeof seed_if4);
+      // ro+320: valid non-zero Endpoints for connectx (127.0.0.1:9)
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      };
+      // ro+384: sockaddr_in 127.0.0.1:9
+      ro[384] = 16;
+      ro[385] = 2;
+      ro[386] = 0;
+      ro[387] = 9;
+      ro[388] = 127;
+      ro[391] = 1;
+      Endpoints ep{};
+      ep.dst = reinterpret_cast<uint64_t>(ro + 384);
+      ep.dst_len = 16;
+      memcpy(ro + 320, &ep, sizeof ep);
+
+      check("mprotect bad guest pages",
+            mprotect(noacc, pg, PROT_NONE) == 0 && mprotect(ro, pg, PROT_READ) == 0);
+
+      const uint64_t kNoAcc = reinterpret_cast<uint64_t>(noacc);
+      const uint64_t kRo = reinterpret_cast<uint64_t>(ro);
+
+      // 1. socketpair: PROT_NONE / PROT_READ output pair returns EFAULT and leaks no fds.
+      const int fds_before_sp = count_open_fds();
+      check("socketpair PROT_NONE returns EFAULT",
+            call(B_socketpair, {1, SOCK_STREAM, 0, kNoAcc}).err == darwin::EFAULT_);
+      check("socketpair PROT_READ returns EFAULT",
+            call(B_socketpair, {1, SOCK_STREAM, 0, kRo}).err == darwin::EFAULT_);
+      check("socketpair EFAULT leaks no fds", count_open_fds() == fds_before_sp);
+
+      // 2. bind / connect with PROT_NONE sockaddr.
+      auto s_tcp = call(B_socket, {2, SOCK_STREAM, 0});
+      if (!s_tcp.err) {
+        int fd = static_cast<int>(s_tcp.v0);
+        check("bind PROT_NONE returns EFAULT",
+              call(B_bind, {uint64_t(fd), kNoAcc, 16}).err == darwin::EFAULT_);
+        check("connect PROT_NONE returns EFAULT",
+              call(B_connect, {uint64_t(fd), kNoAcc, 16}).err == darwin::EFAULT_);
+        check("connectx PROT_NONE endpoints returns EFAULT",
+              call(B_connectx, {uint64_t(fd), kNoAcc, 0, 0, 0, 0, 0, 0}).err == darwin::EFAULT_);
+
+        // 3. getsockname / getpeername with PROT_NONE / PROT_READ.
+        check("getsockname PROT_NONE len returns EFAULT",
+              call(B_getsockname, {uint64_t(fd), G(kPeer), kNoAcc}).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = 16;
+        check("getsockname PROT_READ dst returns EFAULT",
+              call(B_getsockname, {uint64_t(fd), kRo + 16, G(kLen)}).err == darwin::EFAULT_);
+        check("getsockname PROT_READ len returns EFAULT",
+              call(B_getsockname, {uint64_t(fd), G(kPeer), kRo}).err == darwin::EFAULT_);
+
+        // 4. setsockopt / getsockopt paths (SO_RCVTIMEO, SO_REUSEADDR, SO_NOSIGPIPE, SO_NECP_CLIENTUUID, IP_MULTICAST_TTL, MCAST_JOIN_GROUP).
+        check("setsockopt SO_RCVTIMEO PROT_NONE returns EFAULT",
+              call(B_setsockopt, {uint64_t(fd), 0xffff, 0x1006, kNoAcc, 16}).err == darwin::EFAULT_);
+        check("getsockopt SO_RCVTIMEO PROT_READ len returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1006, G(kData), kRo + 192}).err == darwin::EFAULT_);
+        check("getsockopt SO_RCVTIMEO PROT_READ val returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1006, kRo, G(kLen)}).err == darwin::EFAULT_);
+        check("setsockopt SO_REUSEADDR PROT_NONE returns EFAULT",
+              call(B_setsockopt, {uint64_t(fd), 0xffff, 0x0004, kNoAcc, 4}).err == darwin::EFAULT_);
+        check("getsockopt SO_REUSEADDR PROT_READ len returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x0004, G(kData), kRo}).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = 4;
+        check("getsockopt SO_REUSEADDR PROT_READ val returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x0004, kRo, G(kLen)}).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = 16;
+        check("getsockopt SO_NOSIGPIPE PROT_READ val returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1022, kRo, G(kLen)}).err == darwin::EFAULT_);
+        check("setsockopt SO_NECP_CLIENTUUID PROT_NONE returns EFAULT",
+              call(B_setsockopt, {uint64_t(fd), 0xffff, 0x1111, kNoAcc, 16}).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = 16;
+        check("getsockopt SO_NECP_CLIENTUUID PROT_READ val returns EFAULT",
+              call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1111, kRo, G(kLen)}).err == darwin::EFAULT_);
+        check("setsockopt IP_MULTICAST_TTL PROT_NONE returns EFAULT",
+              call(B_setsockopt, {uint64_t(fd), IPPROTO_IP, 10, kNoAcc, 1}).err == darwin::EFAULT_);
+        check("setsockopt MCAST_JOIN_GROUP PROT_NONE returns EFAULT",
+              call(B_setsockopt, {uint64_t(fd), IPPROTO_IP, 80, kNoAcc, 132}).err == darwin::EFAULT_);
+
+        // 5. sendmsg / recvmsg with PROT_NONE Header / iov / control.
+        check("sendmsg PROT_NONE header returns EFAULT",
+              call(B_sendmsg, {uint64_t(fd), kNoAcc, 0}).err == darwin::EFAULT_);
+        check("recvmsg PROT_NONE header returns EFAULT",
+              call(B_recvmsg, {uint64_t(fd), kNoAcc, 0}).err == darwin::EFAULT_);
+        MsgHeader bad_iov{};
+        bad_iov.iov = reinterpret_cast<iovec*>(noacc);
+        bad_iov.count = 1;
+        memcpy(gmem + kData, &bad_iov, sizeof bad_iov);
+        check("sendmsg PROT_NONE iov returns EFAULT",
+              call(B_sendmsg, {uint64_t(fd), G(kData), 0}).err == darwin::EFAULT_);
+        MsgHeader bad_ctl{};
+        bad_ctl.control = kNoAcc;
+        bad_ctl.control_len = 16;
+        memcpy(gmem + kData, &bad_ctl, sizeof bad_ctl);
+        check("sendmsg PROT_NONE control returns EFAULT",
+              call(B_sendmsg, {uint64_t(fd), G(kData), 0}).err == darwin::EFAULT_);
+
+        // 6. recvmsg with PROT_READ header / name on a real loopback UDP socket (peer address populated).
+        auto u_rx_s = call(B_socket, {2, SOCK_DGRAM, 0});
+        auto u_tx_s = call(B_socket, {2, SOCK_DGRAM, 0});
+        if (!u_rx_s.err && !u_tx_s.err) {
+          int urx = static_cast<int>(u_rx_s.v0);
+          int utx = static_cast<int>(u_tx_s.v0);
+          darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+          if (!call(B_bind, {uint64_t(urx), G(kAddr), 16}).err) {
+            *P<uint32_t>(kLen) = 16;
+            if (!call(B_getsockname, {uint64_t(urx), G(kPeer), G(kLen)}).err) {
+              uint16_t uport = 0;
+              memcpy(&uport, gmem + kPeer + 2, 2);
+              sockaddr_in dst_in{};
+              dst_in.sin_family = AF_INET;
+              dst_in.sin_port = uport;
+              dst_in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              const char msg_byte = 'x';
+              (void)sendto(utx, &msg_byte, 1, 0, reinterpret_cast<sockaddr*>(&dst_in), sizeof dst_in);
+              check("recvmsg PROT_READ header returns EFAULT",
+                    call(B_recvmsg, {uint64_t(urx), kRo + 64, MSG_DONTWAIT}).err == darwin::EFAULT_);
+              (void)sendto(utx, &msg_byte, 1, 0, reinterpret_cast<sockaddr*>(&dst_in), sizeof dst_in);
+              iovec wi{gmem + kData + 256, 16};
+              memcpy(gmem + kData + 128, &wi, sizeof wi);
+              MsgHeader ro_name_hdr{};
+              ro_name_hdr.name = kRo + 16;
+              ro_name_hdr.name_len = 16;
+              ro_name_hdr.iov = reinterpret_cast<iovec*>(gmem + kData + 128);
+              ro_name_hdr.count = 1;
+              memcpy(gmem + kData, &ro_name_hdr, sizeof ro_name_hdr);
+              check("recvmsg PROT_READ msg_name returns EFAULT",
+                    call(B_recvmsg, {uint64_t(urx), G(kData), MSG_DONTWAIT}).err == darwin::EFAULT_);
+            }
+          }
+          trap::net_fd_closed(utx);
+          trap::net_fd_closed(urx);
+          close(utx);
+          close(urx);
+        }
+
+        trap::net_fd_closed(fd);
+        close(fd);
+      }
+
+      // 7. accept with PROT_READ peer dst returns EFAULT and closes accepted fd.
+      auto s_srv = call(B_socket, {2, SOCK_STREAM, 0});
+      auto s_cli = call(B_socket, {2, SOCK_STREAM, 0});
+      if (!s_srv.err && !s_cli.err) {
+        int srv = static_cast<int>(s_srv.v0);
+        int cli = static_cast<int>(s_cli.v0);
+        darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+        if (!call(B_bind, {uint64_t(srv), G(kAddr), 16}).err &&
+            !call(B_listen, {uint64_t(srv), 4}).err) {
+          *P<uint32_t>(kLen) = 16;
+          if (!call(B_getsockname, {uint64_t(srv), G(kPeer), G(kLen)}).err) {
+            uint16_t port = 0;
+            memcpy(&port, gmem + kPeer + 2, 2);
+            darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
+            // connectx with PROT_READ bytes_sent returns EFAULT.
+            Endpoints cep{};
+            cep.dst = G(kAddr);
+            cep.dst_len = 16;
+            memcpy(gmem + kData, &cep, sizeof cep);
+            check("connectx PROT_READ bytes_sent returns EFAULT",
+                  call(B_connectx, {uint64_t(cli), G(kData), 0, 0, 0, 0, kRo, 0}).err == darwin::EFAULT_);
+            const int fds_before_acc = count_open_fds();
+            *P<uint32_t>(kLen) = 16;
+            check("accept PROT_READ peer returns EFAULT",
+                  call(B_accept, {uint64_t(srv), kRo + 16, G(kLen)}).err == darwin::EFAULT_);
+            check("accept EFAULT closes accepted fd", count_open_fds() == fds_before_acc);
+          }
+        }
+        trap::net_fd_closed(cli);
+        trap::net_fd_closed(srv);
+        close(cli);
+        close(srv);
+      }
+
+      // 8. NECP client action: PROT_NONE / PROT_READ id and buf return EFAULT without leaking state.
+      auto necp = call(B_necp_open, {});
+      if (!necp.err) {
+        int nfd = static_cast<int>(necp.v0);
+        check("necp COPY_INTERFACE PROT_NONE id returns EFAULT",
+              call(B_necp_client_action, {uint64_t(nfd), 9, kNoAcc, 4, G(2048), 48}).err == darwin::EFAULT_);
+        check("necp COPY_INTERFACE PROT_READ buf returns EFAULT",
+              call(B_necp_client_action, {uint64_t(nfd), 9, kRo + 256, 4, kRo, 48}).err == darwin::EFAULT_);
+        memset(gmem + kData, 0, 16);
+        check("necp ADD PROT_READ id_out returns EFAULT",
+              call(B_necp_client_action, {uint64_t(nfd), 1, kRo, 16, G(kData), 9}).err == darwin::EFAULT_);
+        // No leaked client from failed ADD: wildcard COPY_RESULT must return ENOENT.
+        check("necp ADD EFAULT does not commit client",
+              call(B_necp_client_action, {uint64_t(nfd), 4, 0, 0, G(2048), 256}).err == darwin::ENOENT_);
+        // Real ADD succeeds, then COPY_RESULT to PROT_READ fails without consuming unread result.
+        if (!call(B_necp_client_action, {uint64_t(nfd), 1, G(kAddr), 16, G(kData), 9}).err) {
+          check("necp COPY_RESULT PROT_READ buf returns EFAULT",
+                call(B_necp_client_action, {uint64_t(nfd), 4, G(kAddr), 16, kRo, 256}).err == darwin::EFAULT_);
+          auto ok_res = call(B_necp_client_action, {uint64_t(nfd), 16, G(kAddr), 16, G(2048), 256});
+          check("necp COPY_RESULT EFAULT preserves unread result", !ok_res.err && ok_res.v0 > 0);
+        }
+        trap::net_fd_closed(nfd);
+        close(nfd);
+      }
+
+      munmap(noacc, 2 * pg);
     }
   }
 

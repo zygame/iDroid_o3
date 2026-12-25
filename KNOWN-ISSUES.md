@@ -67,7 +67,9 @@ in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
 Still open in v0.5 and on `main`:
 
 - **No cellular service.** iOS has no cellular modem. It can still use Android's
-  Internet connection (#96). Try loading a page in Safari.
+  Internet connection (#96). Try loading a page in Safari. **Mobile signal** in the app's
+  Settings → Hardware and permissions (off at first) shows the phone's own signal in iOS's
+  status bar, for display only.
 - **No network in some apps, or in all of iOS**: #210.
 - **Photos draws a photo black at full size** (its thumbnail draws): #193.
 - **A large Unity game (星布谷地, `PetitPlanet`) opens, shows its notice and logs in, then cannot
@@ -79,7 +81,8 @@ Still open in v0.5 and on `main`:
 - **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its
   swipes down from the top: #87. For the Home Screen, v0.5 takes a Back gesture from the right
   edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
-  (Safari's forward) does not reach it for that.
+  (Safari's forward) does not reach it for that; since v0.12, turning off **Settings → Navigation
+  and input → Right-edge back gesture goes Home** gives those swipes to the iPhone.
 
 ## How long it takes
 

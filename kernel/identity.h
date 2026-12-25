@@ -19,8 +19,24 @@ struct Identity {
   char kern_version[192] =
       "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110";
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
+  // The second built-in panel, at the same density (an iPhone Duo's inner one); 0: none.
+  uint32_t panel2_width = 0, panel2_height = 0;
+  // hw.cpusubtype and the host's: arm64e (2), or arm64e_x1 (12) where the firmware is built for
+  // it (an iPhone Duo's). LaunchServices takes an app whose slices the CPU cannot run for one
+  // that "needs to be updated", and every app of such a firmware is arm64e_x1.
+  uint32_t cpu_subtype = 2;
+  // kern.bootargs: what iBoot passes the kernel. An iPhone Duo's SpringBoard uses its inner
+  // panel only with display-support=3 there (SBFBootArgs displaySupportEquals3).
+  char boot_args[64] = "";
 };
 
+// Optional iOS device model identifier override (e.g. "iPhone16,2", "iPad16,6") for this boot.
+bool configure_device_model(const char* model);
+bool model_overridden();
+// Drops MobileGestalt's cache when display geometry, Dynamic Island, or an active --device-model
+// override changes from the previous boot. Unmodified iPad boots are left untouched unless an
+// earlier override marker must be cleared. Returns true when the cache/marker was updated.
+bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, bool dynamic_island);
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();

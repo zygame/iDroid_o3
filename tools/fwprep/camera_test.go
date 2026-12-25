@@ -529,3 +529,472 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		}
 	}
 }
+
+// An iPhone Duo's root carries its own board's profile (V68) and no D27 one: the
+// camera command configures that profile and copies it to the D27 path the provider
+// reads, and a second boot still starts from the board profile's original, not from
+// the D27 copy the first boot made.
+func TestCameraBoardProfile(t *testing.T) {
+	root := t.TempDir()
+	profilePath := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/V68/AVCaptureSession.plist")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var devices []any
+	for _, name := range []string{"Back Camera", "Front Camera"} {
+		devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}})
+	}
+	if err := writePlist(profilePath, map[string]any{"AVCaptureDevices": devices}); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatalf("boot %d: %v", boot, err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")); err != nil || string(got) != "provider" {
+		t.Fatalf("provider = %q, error %v", got, err)
+	}
+	configured, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := os.ReadFile(filepath.Join(root, cameraProfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(configured, copied) {
+		t.Fatal("the D27 copy differs from the board profile")
+	}
+	if saved, err := os.ReadFile(profilePath + ".idroid-original"); err != nil || !bytes.Equal(original, saved) {
+		t.Fatalf("original board profile not kept: error %v", err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(configured, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got["AVCaptureDevices"].([]any)) != 2 {
+		t.Fatal("configured board profile lost a camera")
+	}
+}
+
+// Where CMCapture.framework carries several boards' profiles, the root's own
+// board (the identity's target_type, else its board V68AP, else the machine's
+// known board) is the one configured, never the first directory in name
+// order; without an identity naming a board, several candidates are an error.
+func TestCameraProfileSelectionBoardIdentity(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	for _, board := range []string{"A00", "V68"} {
+		if err := os.MkdirAll(filepath.Join(framework, board), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(framework, board, "AVCaptureSession.plist"), []byte(board), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := selectCameraProfile(root); err == nil ||
+		!strings.Contains(err.Error(), "A00") || !strings.Contains(err.Error(), "V68") {
+		t.Fatalf("without an identity, selection error = %v, want the candidates named", err)
+	}
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, identity := range []string{
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n",
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=\n",
+		"machine=iPhone19,4\nboard=\ntarget_type=\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(identity), 0644); err != nil {
+			t.Fatal(err)
+		}
+		choice, err := selectCameraProfile(root)
+		if err != nil || choice.board != "V68" || !strings.Contains(choice.path, "/V68/") {
+			t.Fatalf("identity %q: choice = %+v, error %v, want V68's profile", identity, choice, err)
+		}
+	}
+	// An identity naming a board the framework does not carry is an error
+	// naming the candidates, not a fall back to another board.
+	if err := os.WriteFile(filepath.Join(dir, identityFile),
+		[]byte("machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(framework, "V68")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selectCameraProfile(root); err == nil || !strings.Contains(err.Error(), "A00") {
+		t.Fatalf("with the V68 profile missing, selection error = %v, want the candidates named", err)
+	}
+}
+
+// A Duo root whose framework also carries an iPad's J310 profile and the D27
+// copy an earlier boot made: both boots configure the V68 profile from its
+// .idroid-original, refresh the D27 copy from it, and leave J310 alone. The
+// D27 copy is poisoned between boots: a boot that read it as its source, or
+// settled on J310, would fail or leave it poisoned.
+func TestCameraDuoProfileAmongCandidates(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	profile := func(board string, names ...string) string {
+		path := filepath.Join(framework, board, "AVCaptureSession.plist")
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		var devices []any
+		for _, name := range names {
+			devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}})
+		}
+		if err := writePlist(path, map[string]any{"AVCaptureDevices": devices}); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	v68 := profile("V68", "Back Camera", "Front Camera")
+	j310 := profile("J310", "Back Camera", "Front Ultra Wide Camera")
+	d27 := filepath.Join(root, cameraProfile)
+	if err := os.MkdirAll(filepath.Dir(d27), 0755); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) []byte {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	v68Original, j310Original := read(v68), read(j310)
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, registryDir, identityFile),
+		[]byte("machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps,
+		[]byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := os.WriteFile(d27, []byte("old D27 copy, not a plist"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatalf("boot %d: %v", boot, err)
+		}
+		if !bytes.Equal(read(v68+".idroid-original"), v68Original) {
+			t.Fatalf("boot %d: the V68 original was not kept", boot)
+		}
+		if !bytes.Equal(read(d27), read(v68)) {
+			t.Fatalf("boot %d: the D27 copy is not the configured V68 profile", boot)
+		}
+		if !bytes.Equal(read(j310), j310Original) {
+			t.Fatalf("boot %d: the J310 profile was overwritten", boot)
+		}
+		if _, err := os.Stat(j310 + ".idroid-original"); !os.IsNotExist(err) {
+			t.Fatalf("boot %d: a J310 original was made, so J310 was the source", boot)
+		}
+	}
+}
+
+// Several board profiles and no identity naming one (or an identity naming a
+// board that is not there): the command fails naming the candidates and
+// overwrites nothing, so the previous boot's camera files stay usable.
+func TestCameraAmbiguousProfileOverwritesNothing(t *testing.T) {
+	for _, identity := range []string{"", "machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n"} {
+		root := t.TempDir()
+		framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+		var paths []string
+		for _, board := range []string{"J310", "V68"} {
+			path := filepath.Join(framework, board, "AVCaptureSession.plist")
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(board+" profile"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, path)
+		}
+		if identity != "" {
+			// The identity names V68; take its profile away so only J310 (and
+			// no D27 copy) remains for it to wrongly fall back to.
+			if err := os.RemoveAll(filepath.Join(framework, "V68")); err != nil {
+				t.Fatal(err)
+			}
+			paths = paths[:1]
+			dir := filepath.Join(root, registryDir)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(identity), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		module := filepath.Join(t.TempDir(), "provider")
+		caps := filepath.Join(t.TempDir(), "caps.json")
+		if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072}}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		err := cameraCmd([]string{root, module, caps})
+		if err == nil || !strings.Contains(err.Error(), "J310") {
+			t.Fatalf("identity %q: error = %v, want the candidates named", identity, err)
+		}
+		for _, path := range paths {
+			b, err := os.ReadFile(path)
+			if err != nil || !strings.HasSuffix(string(b), " profile") {
+				t.Fatalf("identity %q: %s = %q, error %v: overwritten", identity, path, b, err)
+			}
+			if _, err := os.Stat(path + ".idroid-original"); !os.IsNotExist(err) {
+				t.Fatalf("identity %q: an original was made beside %s", identity, path)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")); !os.IsNotExist(err) {
+			t.Fatalf("identity %q: the provider was installed despite the ambiguity", identity)
+		}
+	}
+}
+
+// A Duo's V68 profile as the 1502 boot logged it: 12 devices, no
+// "Front Camera" (only front metadata devices), against a 3-lens
+// inventory. The two back lenses must configure and the front lens be
+// skipped, not fail the whole profile and leave the provider uninstalled.
+func TestCameraPartialMatchV68(t *testing.T) {
+	names := []string{"Back Camera", "Back Ultra Wide Camera", "Back Dual Wide Camera",
+		"Inner Ultra Wide Camera", "Outer Ultra Wide Camera", "Omaha Ultra Wide Camera",
+		"Inner Wide Camera", "Outer Wide Camera", "Omaha Wide Camera",
+		"Front Ultra Wide Metadata Camera", "Reno Front Ultra Wide Metadata Camera", "Microphone"}
+	var devices []any
+	for _, name := range names {
+		device := map[string]any{"uniqueName": name}
+		if name != "Microphone" {
+			device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": map[string]any{
+				"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}
+		}
+		devices = append(devices, device)
+	}
+	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lenses := map[string]cameraLens{
+		"Back Camera":   {Width: 4096, Height: 3072},
+		ultraWideCamera: {Width: 4096, Height: 3072},
+		"Front Camera":  {Width: 2304, Height: 1728},
+	}
+	out, err := configureCameraProfile(source, lenses, true)
+	if err != nil {
+		t.Fatalf("2 of 3 matched must configure, got %v", err)
+	}
+	var got struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AVCaptureDevices) != 3 {
+		t.Fatalf("%d devices, want the 2 back lenses and the microphone: %v",
+			len(got.AVCaptureDevices), got.AVCaptureDevices)
+	}
+	want := []struct {
+		name   string
+		stream uint64
+		port   string
+	}{
+		{"Back Camera", 5, "PortTypeBack"},
+		{ultraWideCamera, 6, "PortTypeBackSuperWide"},
+	}
+	for i, w := range want {
+		d := got.AVCaptureDevices[i]
+		if d["uniqueName"] != w.name || d["iDroidStream"] != w.stream || d["iDroidPortType"] != w.port {
+			t.Fatalf("device %d = %v, want %s stream %d %s", i, d, w.name, w.stream, w.port)
+		}
+		fig := d["MultiStream"].(map[string]any)["FigCaptureStreamFormats"].(map[string]any)
+		if len(fig) != 1 {
+			t.Fatalf("%s carries %d FigCaptureStreamFormats, want exactly 1", w.name, len(fig))
+		}
+	}
+	if got.AVCaptureDevices[2]["uniqueName"] != "Microphone" {
+		t.Fatalf("third device = %v, want the microphone, not a renamed metadata camera",
+			got.AVCaptureDevices[2]["uniqueName"])
+	}
+	for _, d := range got.AVCaptureDevices {
+		if strings.Contains(d["uniqueName"].(string), "Metadata") {
+			t.Fatalf("metadata device was mapped onto a lens: %v", d["uniqueName"])
+		}
+	}
+}
+
+// Zero usable streams still fails, naming each skipped lens and why; a
+// lens whose device has no presets is skipped while the others configure.
+func TestCameraPartialMatchZeroAndNoPresets(t *testing.T) {
+	profile := func(devices ...any) []byte {
+		b, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	withPresets := func(name string) map[string]any {
+		return map[string]any{"uniqueName": name, "MultiStream": map[string]any{
+			"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}}}}
+	}
+	lens := cameraLens{Width: 1280, Height: 720}
+	// Only metadata/virtual devices and a microphone: nothing usable.
+	_, err := configureCameraProfile(profile(
+		map[string]any{"uniqueName": "Front Ultra Wide Metadata Camera"},
+		map[string]any{"uniqueName": "Back Dual Wide Camera"},
+		map[string]any{"uniqueName": "Microphone"},
+	), map[string]cameraLens{"Back Camera": lens, "Front Camera": lens}, true)
+	if err == nil || !strings.Contains(err.Error(), "0 of 2 matched") ||
+		!strings.Contains(err.Error(), `"Back Camera" (no profile device maps to this lens)`) ||
+		!strings.Contains(err.Error(), `"Front Camera" (no profile device maps to this lens)`) {
+		t.Fatalf("zero match error = %v, want both lenses named with reasons", err)
+	}
+	// The back device has no presets; the front lens still configures.
+	out, err := configureCameraProfile(profile(
+		map[string]any{"uniqueName": "Back Camera"},
+		withPresets("Front Camera"),
+	), map[string]cameraLens{"Back Camera": lens, "Front Camera": lens}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AVCaptureDevices) != 1 || got.AVCaptureDevices[0]["uniqueName"] != "Front Camera" {
+		t.Fatalf("devices = %v, want only the front camera", got.AVCaptureDevices)
+	}
+}
+
+// A configure failure (zero match) writes nothing: the previous boot's
+// board profile, its D27 copy and the installed provider stay as they were.
+func TestCameraZeroMatchKeepsPreviousConfig(t *testing.T) {
+	root := t.TempDir()
+	framework := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework")
+	board := filepath.Join(framework, "V68", "AVCaptureSession.plist")
+	if err := os.MkdirAll(filepath.Dir(board), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The board profile's original matches no inventory lens.
+	if err := writePlist(board+".idroid-original", map[string]any{"AVCaptureDevices": []any{
+		map[string]any{"uniqueName": "Front Ultra Wide Metadata Camera"},
+		map[string]any{"uniqueName": "Microphone"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	previous := map[string]string{
+		board:                              "previous configured V68 profile",
+		filepath.Join(root, cameraProfile): "previous D27 copy",
+		filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"): "previous provider",
+	}
+	for path, contents := range previous {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("new provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Front Camera":{"width":2304,"height":1728}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, module, caps, "-microphone"}); err == nil ||
+		!strings.Contains(err.Error(), "0 of 1 matched") {
+		t.Fatalf("cameraCmd error = %v, want a zero-match failure", err)
+	}
+	for path, contents := range previous {
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != contents {
+			t.Fatalf("%s = %q, error %v: the previous configuration was overwritten", path, b, err)
+		}
+	}
+}
+
+func TestProviderSlices(t *testing.T) {
+	thin := func(subtype uint32) []byte {
+		b := make([]byte, 32)
+		b[0], b[1], b[2], b[3] = 0xCF, 0xFA, 0xED, 0xFE
+		b[4], b[7] = 0x0C, 0x01 // CPU_TYPE_ARM64, little-endian
+		b[8] = byte(subtype)
+		b[11] = 0x80 // CPU_SUBTYPE_MASK capability bit, as arm64e carries
+		return b
+	}
+	if got := providerSlices(thin(2)); !reflect.DeepEqual(got, []string{"arm64e"}) {
+		t.Fatalf("thin arm64e = %v", got)
+	}
+	if got := providerSlices(thin(12)); !reflect.DeepEqual(got, []string{"arm64e_x1"}) {
+		t.Fatalf("thin arm64e_x1 = %v", got)
+	}
+	fat := []byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2}
+	for _, subtype := range []uint32{2, 12} {
+		entry := make([]byte, 20)
+		entry[0], entry[3] = 0x01, 0x0C // CPU_TYPE_ARM64, big-endian
+		entry[7] = byte(subtype)
+		fat = append(fat, entry...)
+	}
+	if got := providerSlices(fat); !reflect.DeepEqual(got, []string{"arm64e", "arm64e_x1"}) {
+		t.Fatalf("fat = %v", got)
+	}
+	if got := providerSlices([]byte("new provider")); len(got) != 1 ||
+		!strings.Contains(got[0], "not a Mach-O") {
+		t.Fatalf("not Mach-O = %v", got)
+	}
+}
+
+func TestProviderLogLines(t *testing.T) {
+	// The shipped pre-1502 binary's strings: create/open/stopped only, so a
+	// guest log without module-loaded says nothing about the load.
+	old := []byte("camera-provider create %d\x00camera-provider open\x00" +
+		"camera-provider stopped after %d frames\x00")
+	if got := providerLogLines(old); !reflect.DeepEqual(got,
+		[]string{"create", "open", "stopped"}) {
+		t.Fatalf("old provider = %v", got)
+	}
+	rebuilt := []byte("camera-provider module loaded\x00" +
+		"camera-provider ISPCaptureDeviceCreate entered\x00" +
+		"camera-provider open %s ok (fd %d)\x00" +
+		"camera-provider stopped after %d frames\x00")
+	if got := providerLogLines(rebuilt); !reflect.DeepEqual(got,
+		[]string{"open", "stopped", "module-loaded", "create-entered"}) {
+		t.Fatalf("rebuilt provider = %v", got)
+	}
+	if got := providerLogLines([]byte("new provider")); len(got) != 0 {
+		t.Fatalf("unknown provider = %v", got)
+	}
+}

@@ -109,6 +109,8 @@ void event_signal(uint64_t name, uint64_t value);
 // (kernel/frame_pace.h).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
                      uint32_t swap = 0, uint64_t not_before_ns = 0);
+// Resizes the host's zero-copy display window to width x height pixels (no-op if unchanged).
+bool set_display_mode(uint32_t width, uint32_t height);
 // A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
 // picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
 // compositor took it (0: not known).
@@ -144,6 +146,8 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling = nullptr);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
+// A writer exported the surface before unlocking it. Refresh a cached GPU read.
+void surface_publish(uint32_t id);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

@@ -28,6 +28,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -47,6 +48,7 @@ struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
   uint32_t width, height;
+  uint64_t used;
 };
 
 // The layer, held by the surface it lies on and by each transaction whose end is yet to come
@@ -101,6 +103,7 @@ static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
+static uint64_t g_buffer_use;
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
@@ -590,9 +593,61 @@ static int64_t fence_time(int fd) {
   return t;
 }
 
+// Two distinct clocks: buffers applied to the layer vs. measured presentations.
+// Each counter has one writer. Export through JNI even when Android drops logcat.
+struct Intervals {
+  uint32_t generation;
+  int64_t last, max;
+  unsigned intervals, over33, over50, over100, idle, missing;
+};
+static struct Intervals applied, presented;
+static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
+  pthread_mutex_lock(&interval_lock);
+  if (generation != s->generation) *s = (struct Intervals){.generation = generation};
+  if (ns <= 0) ++s->missing;
+  else if (ns > s->last) {
+    int64_t delta = ns - s->last;
+    if (s->last && delta > 1000000000LL) ++s->idle;
+    else if (s->last) {
+      ++s->intervals;
+      s->over33 += delta > 33333333;
+      s->over50 += delta > 50000000;
+      s->over100 += delta > 100000000;
+      if (delta > s->max) s->max = delta;
+    }
+    s->last = ns;
+  }
+  pthread_mutex_unlock(&interval_lock);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_idroid_panel_DisplayLink_frameSummary(JNIEnv* env, jclass cls) {
+  (void)cls;
+  pthread_mutex_lock(&interval_lock);
+  struct Intervals samples[] = {applied, presented};
+  pthread_mutex_unlock(&interval_lock);
+  char report[512];
+  size_t pos = 0;
+  for (int i = 0; i < 2; ++i) {
+    struct Intervals s = samples[i];
+    int n = snprintf(report + pos, sizeof report - pos,
+        "\n- %s gen=%u intervals=%u over33=%u over50=%u over100=%u max_us=%lld gaps_over_1s_excluded=%u missing=%u",
+        i ? "Present fence" : "Layer submit", s.generation, s.intervals, s.over33, s.over50,
+        s.over100, (long long)(s.max / 1000), s.idle, s.missing);
+    if (n < 0 || (size_t)n >= sizeof report - pos) break;
+    pos += n;
+  }
+  report[pos] = 0;
+  return (*env)->NewStringUTF(env, report);
+}
+
 static void* glass_main(void* arg) {
   (void)arg;
   pthread_setname_np(pthread_self(), "display-glass");
+  int64_t last = 0, start = 0, longest = 0;
+  uint32_t generation = 0;
+  unsigned gaps = 0, over33 = 0, over50 = 0, over100 = 0, missing = 0;
   for (;;) {
     pthread_mutex_lock(&g_glass_lock);
     while (!g_glass_count) pthread_cond_wait(&g_glass_changed, &g_glass_lock);
@@ -642,6 +697,38 @@ static void* glass_main(void* arg) {
       if (sent != (ssize_t)sizeof packet && !(sent < 0 && errno == EAGAIN)) shutdown(g_client, SHUT_RDWR);
     }
     pthread_mutex_unlock(&g_client_lock);
+    // Only measured, distinct present fences. Gaps can include an idle UI.
+    // Keep reporting outside the client lock, on this single consumer.
+    if (generation != frame.generation) {
+      generation = frame.generation;
+      last = start = longest = 0;
+      gaps = over33 = over50 = over100 = missing = 0;
+    }
+    interval(&presented, frame.generation, glass_ns);
+    if (glass_ns <= 0) {
+      if (++missing == 1) LOGI("present: fence timestamp unavailable gen=%u", generation);
+      continue;
+    }
+    if (glass_ns <= last) continue;
+    if (!last) {
+      start = last = glass_ns;
+      continue;
+    }
+    int64_t gap = glass_ns - last;
+    last = glass_ns;
+    if (gap > longest) longest = gap;
+    ++gaps;
+    over33 += gap > 33333333;
+    over50 += gap > 50000000;
+    over100 += gap > 100000000;
+    if (last - start >= 2000000000LL) {
+      LOGI("present: gen=%u end_ms=%lld span_ms=%lld intervals=%u over33=%u over50=%u over100=%u max_us=%lld missing=%u",
+           generation, (long long)(last / 1000000), (long long)((last - start) / 1000000),
+           gaps, over33, over50, over100, (long long)(longest / 1000), missing);
+      start = last;
+      longest = 0;
+      gaps = over33 = over50 = over100 = missing = 0;
+    }
   }
   return NULL;
 }
@@ -1116,7 +1203,18 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
       for (int i = 0; slot < 0 && i < kBuffers; ++i)
         if (!g_buffers[i].buffer) slot = i;
-      if (slot < 0) slot = (int)(id % kBuffers);
+      if (slot < 0) {
+        // When all slots are full (e.g. after dynamic display resizes on a multi-panel device),
+        // evict the least-recently-used buffer, preferring stale dimensions over active ones.
+        int stale = -1, oldest = 0;
+        for (int i = 0; i < kBuffers; ++i) {
+          if (g_buffers[i].used < g_buffers[oldest].used) oldest = i;
+          if ((g_buffers[i].width != p.c || g_buffers[i].height != p.d) &&
+              (stale < 0 || g_buffers[i].used < g_buffers[stale].used))
+            stale = i;
+        }
+        slot = stale >= 0 ? stale : oldest;
+      }
       if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
         // The same buffer again (the host forgets what this end knows while the panel has no
         // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger
@@ -1124,9 +1222,10 @@ static void serve(int fd) {
         // new handle is sent as cached, and each frame in it would be lost ("invalid buffer id").
         AHardwareBuffer_release(buffer);
         g_buffers[slot].width = p.c, g_buffers[slot].height = p.d;
+        g_buffers[slot].used = ++g_buffer_use;
       } else {
         if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
-        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d, ++g_buffer_use};
       }
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrameTime) {
@@ -1161,11 +1260,16 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
-        if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
+        if (g_buffers[i].buffer && g_buffers[i].id == id) {
+          b = &g_buffers[i];
+          b->used = ++g_buffer_use;
+          break;
+        }
       int resized = 0;
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
+        interval(&applied, g_generation, t0);
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -1300,7 +1404,7 @@ static void pin_to_perf_cores(void) {
 }
 
 static void* listen_main(void* arg) {
-  (void)arg;
+  const char* name = arg;
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
@@ -1308,8 +1412,8 @@ static void* listen_main(void* arg) {
   pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  const size_t n = strlen(name);
+  memcpy(sa.sun_path + 1, name, n);
   int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
       listen(ls, 1) != 0) {
@@ -1323,6 +1427,15 @@ static void* listen_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
+    // The companion channel only carries frames from this application's GPU host.
+    if (strcmp(name, IDROID_COMPANION_DISPLAY_NAME) == 0) {
+      struct ucred peer;
+      socklen_t len = sizeof peer;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || len != sizeof peer || peer.uid != getuid()) {
+        close(fd);
+        continue;
+      }
+    }
     serve(fd);
   }
   close(ls);
@@ -1331,7 +1444,7 @@ static void* listen_main(void* arg) {
 
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
-                                                                   jobject parent) {
+                                                                   jobject parent, jboolean companion) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -1462,7 +1575,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
+    pthread_create(&t, &attr, listen_main,
+                   companion ? IDROID_COMPANION_DISPLAY_NAME : IDROID_DISPLAY_LINK_NAME);
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);

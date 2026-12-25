@@ -46,9 +46,6 @@ namespace {
 namespace d = idroid::darwin;
 using trap::Sys;
 
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-
 // ---- Darwin kernel event constants (sys/kern_event.h, net/if_var.h, netinet/in_var.h) ----
 
 constexpr uint32_t kKevVendorApple = 1;
@@ -220,7 +217,7 @@ struct ScopedSocket {
 };
 std::vector<ScopedSocket> g_scoped;
 bool g_scoped_watching = false;
-uint32_t g_kev_id_counter = 1;
+std::atomic<uint32_t> g_kev_id_counter{1};
 
 uint32_t freq_to_channel(uint32_t freq) {
   if (freq == 2484) return 14;
@@ -243,11 +240,20 @@ A80211Channel make_channel(uint32_t freq) {
 
 bool give_guest(const A80211Req& req, const void* src, size_t n) {
   if (!req.req_data || req.req_len == 0) return true;
-  size_t copy = std::min<size_t>(req.req_len, n);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return false;
-  memset(gp<void>(req.req_data), 0, req.req_len);
-  memcpy(gp<void>(req.req_data), src, copy);
+  size_t copy = std::min<size_t>(req.req_len, n);
+  if (copy && !trap::copy_out(req.req_data, src, copy)) return false;
+  static constexpr uint8_t kZeros[4096]{};
+  for (size_t off = copy; off < req.req_len;) {
+    size_t chunk = std::min<size_t>(req.req_len - off, sizeof kZeros);
+    if (!trap::copy_out(req.req_data + off, kZeros, chunk)) return false;
+    off += chunk;
+  }
   return true;
+}
+
+Sys put_req(uint64_t arg, const A80211Req& req) {
+  return trap::copy_out(arg, &req, sizeof req) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 Report default_fallback_report() {
@@ -379,7 +385,7 @@ void deliver_event_to_local_sockets(const SharedEvent& ev) {
   hdr.vendor_code = kKevVendorApple;
   hdr.kev_class = ev.kev_class;
   hdr.kev_subclass = ev.kev_subclass;
-  hdr.id = g_kev_id_counter++;
+  hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
   hdr.event_code = ev.event_code;
   memcpy(pkt, &hdr, sizeof hdr);
   if (ev.data_len) memcpy(pkt + sizeof hdr, ev.data, ev.data_len);
@@ -504,9 +510,10 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
-  std::vector<uint8_t> buf(req.req_len, 0);
+  uint8_t buf[0x8c + 1024]{};
   uint16_t caller_ie_room = 0;
-  memcpy(&caller_ie_room, gp<uint8_t>(req.req_data) + 0x8a, 2);
+  if (!trap::copy_in(&caller_ie_room, req.req_data + 0x8a, sizeof caller_ie_room))
+    return Sys::fail(d::EFAULT_);
   size_t max_ie = req.req_len > 0x8c ? std::min<size_t>(req.req_len - 0x8c, 1024) : 0;
   if (caller_ie_room > 0 && caller_ie_room < max_ie) max_ie = caller_ie_room;
 
@@ -526,26 +533,25 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   static constexpr uint32_t kRates[12] = {1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54};
   uint8_t slen = std::min<uint8_t>(e.ssid_len, 32);
 
-  memcpy(buf.data() + 0x00, &ver, 4);
-  memcpy(buf.data() + 0x04, &ch, sizeof ch);
-  memcpy(buf.data() + 0x10, &noise_known, 2);
-  memcpy(buf.data() + 0x12, &noise, 2);
-  memcpy(buf.data() + 0x14, &snr, 2);
-  memcpy(buf.data() + 0x16, &rssi, 2);
-  memcpy(buf.data() + 0x18, &beacon_iv, 2);
-  memcpy(buf.data() + 0x1a, &cap, 2);
-  memcpy(buf.data() + 0x1c, e.bssid, 6);
+  memcpy(buf + 0x00, &ver, 4);
+  memcpy(buf + 0x04, &ch, sizeof ch);
+  memcpy(buf + 0x10, &noise_known, 2);
+  memcpy(buf + 0x12, &noise, 2);
+  memcpy(buf + 0x14, &snr, 2);
+  memcpy(buf + 0x16, &rssi, 2);
+  memcpy(buf + 0x18, &beacon_iv, 2);
+  memcpy(buf + 0x1a, &cap, 2);
+  memcpy(buf + 0x1c, e.bssid, 6);
   buf[0x22] = rate_count;
-  memcpy(buf.data() + 0x24, kRates, sizeof kRates);
+  memcpy(buf + 0x24, kRates, sizeof kRates);
   buf[0x60] = slen;
-  if (slen) memcpy(buf.data() + 0x61, e.ssid, slen);
+  if (slen) memcpy(buf + 0x61, e.ssid, slen);
   // age_ms = 0 at 0x84, flags = 0 at 0x88
-  size_t ie_len = max_ie ? copy_raw_ies(e, buf.data() + 0x8c, max_ie) : 0;
+  size_t ie_len = max_ie ? copy_raw_ies(e, buf + 0x8c, max_ie) : 0;
   uint16_t ie_len16 = static_cast<uint16_t>(ie_len);
-  memcpy(buf.data() + 0x8a, &ie_len16, 2);
+  memcpy(buf + 0x8a, &ie_len16, 2);
 
-  memcpy(gp<void>(req.req_data), buf.data(), buf.size());
-  return Sys::ok();
+  return give_guest(req, buf, sizeof buf) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 Sys fill_scan_result_from_report(const A80211Req& req, const Report& r) {
@@ -640,14 +646,12 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 15:  // OP_MODE: station (APPLE80211_M_STA = 1)
       req.req_val = 1;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 5:   // POWERSAVE
     case 18:  // INT_MIT
     case 96:  // VIRTUAL_IF_ROLE (0 = primary infrastructure interface)
       req.req_val = 0;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 97: {  // VIRTUAL_IF_PARENT
       char parent[16] = "en0";
       if (!give_guest(req, parent, sizeof parent)) return Sys::fail(d::EFAULT_);
@@ -655,16 +659,14 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 7:  // TXPOWER (dBm)
       req.req_val = 20;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 8:  // RATE (Mbps)
       req.req_val = assoc ? static_cast<int32_t>(r.link_speed ? r.link_speed : 866) : 0;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 13: {  // STATE: 4=RUN, 0=INIT; also fill {version=1, state} when req_data is given
       int32_t st = assoc ? 4 : 0;
       req.req_val = st;
-      memcpy(gp<void>(arg), &req, sizeof req);
+      if (!trap::copy_out(arg, &req, sizeof req)) return Sys::fail(d::EFAULT_);
       if (req.req_data && req.req_len >= 8) {
         int32_t ans[2] = {1, st};
         if (!give_guest(req, ans, sizeof ans)) return Sys::fail(d::EFAULT_);
@@ -679,16 +681,13 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 21:  // ASSOCIATE_RESULT: 1=success, 2=failure
       req.req_val = assoc ? 1 : 2;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 28:  // LOCALE (1 = FCC/US)
       req.req_val = 1;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 39:  // TX_NSS
       req.req_val = 2;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 43:  // DRIVER_VERSION
     case 44: {  // HARDWARE_VERSION
       char ver[256] = "iDroid Android Wi-Fi Bridge";
@@ -700,13 +699,11 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       char cc[4] = "US";
       if (!give_guest(req, cc, 3)) return Sys::fail(d::EFAULT_);
       req.req_len = 2;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     }
     case 57:  // WOW_PARAMETERS / WoW state
       req.req_val = 0;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     case 106: {  // RSSI_BOUNDS: {version=1, min, max, threshold}
       int32_t ans[4] = {1, -100, -20, -80};
       if (!give_guest(req, ans, sizeof ans)) return Sys::fail(d::EFAULT_);
@@ -728,16 +725,16 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 27:    // SUPPORTED_CHANNELS
     case 254: { // SUPPORTED_CHANNELS_EXT
-      std::vector<uint8_t> buf(std::max<size_t>(req.req_len, 8 + kNumSupportedFreqs * sizeof(A80211Channel)), 0);
+      uint8_t buf[8 + kNumSupportedFreqs * sizeof(A80211Channel)] = {};
       uint32_t ver = 1;
       uint32_t count = static_cast<uint32_t>(kNumSupportedFreqs);
-      memcpy(buf.data() + 0, &ver, 4);
-      memcpy(buf.data() + 4, &count, 4);
+      memcpy(buf + 0, &ver, 4);
+      memcpy(buf + 4, &count, 4);
       for (size_t i = 0; i < kNumSupportedFreqs; ++i) {
         A80211Channel ch = make_channel(kSupportedFreqs[i]);
-        memcpy(buf.data() + 8 + i * sizeof(A80211Channel), &ch, sizeof ch);
+        memcpy(buf + 8 + i * sizeof(A80211Channel), &ch, sizeof ch);
       }
-      if (!give_guest(req, buf.data(), buf.size())) return Sys::fail(d::EFAULT_);
+      if (!give_guest(req, buf, sizeof buf)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 1: {  // SSID
@@ -745,8 +742,7 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       uint32_t slen = std::min<uint32_t>(r.ssid_len, 32);
       if (!give_guest(req, r.ssid, slen)) return Sys::fail(d::EFAULT_);
       req.req_len = slen;
-      memcpy(gp<void>(arg), &req, sizeof req);
-      return Sys::ok();
+      return put_req(arg, req);
     }
     case 2: {  // AUTH_TYPE: lower OPEN (1), upper matched to host-reported security
       if (!assoc) return Sys::fail(d::ENXIO_);
@@ -907,15 +903,16 @@ Sys handle_set_a80211(const A80211Req& req) {
       uint32_t ch_count = 0;
       uint32_t ch_list[kMaxScanChannels]{};
       // SCAN_REQ (10) carries the channel count at +0x44 and 12-byte A80211Channel entries from +0x48.
-      if (req.req_type == 10 && req.req_data && req.req_len >= 0x48 &&
-          vm::range_in_guest(req.req_data, req.req_len)) {
+      if (req.req_type == 10 && req.req_data && req.req_len >= 0x48) {
+        if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
         uint32_t n = 0;
-        memcpy(&n, gp<uint8_t>(req.req_data) + 0x44, 4);
+        if (!trap::copy_in(&n, req.req_data + 0x44, sizeof n)) return Sys::fail(d::EFAULT_);
         uint32_t avail = (req.req_len - 0x48) / sizeof(A80211Channel);
         ch_count = std::min<uint32_t>({n, avail, static_cast<uint32_t>(kMaxScanChannels)});
         for (uint32_t i = 0; i < ch_count; ++i) {
           A80211Channel ch{};
-          memcpy(&ch, gp<uint8_t>(req.req_data) + 0x48 + i * sizeof(A80211Channel), sizeof ch);
+          if (!trap::copy_in(&ch, req.req_data + 0x48 + i * sizeof(A80211Channel), sizeof ch))
+            return Sys::fail(d::EFAULT_);
           ch_list[i] = ch.channel;
         }
       }
@@ -1373,12 +1370,11 @@ int open_kev_socket() {
 }
 
 bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
-  if (!arg || !vm::range_in_guest(arg, 12)) {
+  uint32_t req[3];
+  if (!trap::copy_in(req, arg, sizeof req)) {
     *out = Sys::fail(d::EFAULT_);
     return true;
   }
-  uint32_t req[3];
-  memcpy(req, gp<void>(arg), sizeof req);
   int notify_fd = -1;
   {
     std::lock_guard<std::mutex> hold(g_kev_lock);
@@ -1388,7 +1384,11 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
         s.kev_class = req[1];
         s.kev_subclass = req[2];
         s.filtered = true;
-        if (s.kev_class == kKevClassIeee80211) notify_fd = s.write_fd;
+        if ((s.vendor == 0 || s.vendor == kKevVendorApple) &&
+            s.kev_class == kKevClassIeee80211 &&
+            (s.kev_subclass == 0 || s.kev_subclass == kKevSubclass80211)) {
+          notify_fd = s.write_fd;
+        }
         break;
       }
     }
@@ -1410,12 +1410,21 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
       hdr.vendor_code = kKevVendorApple;
       hdr.kev_class = kKevClassIeee80211;
       hdr.kev_subclass = kKevSubclass80211;
-      hdr.id = g_kev_id_counter++;
+      hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
       hdr.event_code = kEvtLinkChanged;
       memcpy(pkt, &hdr, sizeof hdr);
       memcpy(pkt + sizeof hdr, "en0", 4);
       memcpy(pkt + sizeof hdr + 16, &lc, sizeof lc);
-      send(notify_fd, pkt, sizeof pkt, MSG_DONTWAIT | MSG_NOSIGNAL);
+      std::lock_guard<std::mutex> hold(g_kev_lock);
+      for (const auto& s : g_kev_sockets) {
+        if (s.guest_fd == fd && s.write_fd == notify_fd && s.filtered &&
+            (s.vendor == 0 || s.vendor == hdr.vendor_code) &&
+            (s.kev_class == 0 || s.kev_class == hdr.kev_class) &&
+            (s.kev_subclass == 0 || s.kev_subclass == hdr.kev_subclass)) {
+          send(s.write_fd, pkt, sizeof pkt, MSG_DONTWAIT | MSG_NOSIGNAL);
+          break;
+        }
+      }
     }
   }
   *out = Sys::ok();
@@ -1445,12 +1454,11 @@ bool is_internal_fd(int fd) {
 bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
   if (!enabled()) return false;
   if (cmd == 0xc02869c9u || cmd == 0x802869c8u) {  // SIOCGA80211 / SIOCSA80211
-    if (!arg || !vm::range_in_guest(arg, sizeof(A80211Req))) {
+    A80211Req req{};
+    if (!trap::copy_in(&req, arg, sizeof req)) {
       *out = Sys::fail(d::EFAULT_);
       return true;
     }
-    A80211Req req{};
-    memcpy(&req, gp<void>(arg), sizeof req);
     req.if_name[15] = 0;
     if (strcmp(req.if_name, "en0") != 0) {
       *out = Sys::fail(d::ENXIO_);

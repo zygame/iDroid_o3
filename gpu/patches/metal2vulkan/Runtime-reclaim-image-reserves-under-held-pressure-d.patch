@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Wed, 23 Dec 2026 14:17:17 +0000
+Subject: [PATCH] Runtime: reclaim image reserves under held pressure, drain
+ loose blocks first, probe import usage
+
+P2, from the 1498 device log (idle_short=0, idle_quiet=105, freeidle
+140 MiB total, loose queue peak 671 MiB in 37 blocks, held peak
+2.45 GiB almost all live Large, idle reserves never past 10 MiB):
+
+- places: past 1.5 GiB of image-only held bytes, an allocation slow
+  path (place_image under image_alloc, place with no places lock held)
+  frees the idle reserves before allocating instead of waiting for a
+  Quiet/Short pass, and release keeps no new warm reserve. Lock order
+  stays image_alloc -> image_blocks; the reclaim reads held/idle under
+  image_blocks alone, drops it, and free_idle_image_blocks rechecks
+  live==0 under the lock, so a reserve retaken concurrently is left.
+  Tier sizes are unchanged. Counted as the new diag1498
+  freeidle_pressure_* fields; every existing diag1498 field is kept.
+- memory: a loose image-block queue of 64 MiB or more drains ahead of
+  make-ahead allocations and the idle rule (held/owned releases keep
+  priority), largest block first, since each paced free waits out the
+  submissions its predecessor met. Ordinary depths keep FIFO order.
+  Synchronous freeing on the release thread was rejected: it would
+  bypass the paced-free and await_frees accounting the loose queue
+  exists for.
+
+P0 is not fixed here and no type is bound against its listed bits:
+the host pointer offers type 1 (host-visible/cached, non-coherent)
+while a floor-usage HOST_ALLOCATION_EXT buffer lists types 8/14, and
+which usage bit excludes type 1 is not knowable statically. The
+import buffer also needs the floor usage (device address included),
+so a reduced-usage import is not safe to attempt blind. diag1498 now
+prints the memory type/heap table and the listed bits of eight usage
+subsets for no handle, HOST_ALLOCATION_EXT and DMA_BUF_EXT once at
+device creation, which settles that question on the next device run.
+
+Verified: cargo check -p metal2vulkan-runtime --target
+aarch64-linux-android; host unit tests loose_pick/image_tier/
+idle_reclaim/warm_reserves/select_image_block (6 passed) and
+host_type/dma_buf_type (4 passed). one_path still fails on the
+pre-existing driver-identity lines noted in the diag1498 commit;
+none of its findings is a line this change adds. Clippy on the
+runtime for aarch64 shows only the two pre-existing warnings.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/metal2vulkan-runtime/src/device.rs   |  18 +++
+ crates/metal2vulkan-runtime/src/diag1498.rs | 144 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/import.rs   |   2 +-
+ crates/metal2vulkan-runtime/src/memory.rs   |  94 ++++++++++++-
+ crates/metal2vulkan-runtime/src/places.rs   |  90 +++++++++++-
+ 5 files changed, 334 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 062a6c7e68414c4c8afd20cf4a7c0a829e0e2445..dc08c429c8920ea31c24e5e8dffdd7110428925a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1521,6 +1521,24 @@ impl Device {
+             imports.host_visible,
+             imports.host_cached,
+         );
++        // diag1498: the memory types and the listed bits of each usage subset, once, so a log
++        // shows whether any reduced usage would list the type a host pointer offers.
++        #[cfg(unix)]
++        let dma_buf_taken = imports.dma_buf.is_some();
++        #[cfg(not(unix))]
++        let dma_buf_taken = false;
++        // SAFETY: `device` was made from `raw` of `vk_instance` with the floor's features, and
++        // each handle is named only where `imports` holds its extension's loader.
++        unsafe {
++            crate::diag1498::import_usage_probe(
++                vk_instance,
++                raw,
++                &device,
++                &capabilities.memory,
++                imports.host.is_some(),
++                dma_buf_taken,
++            )
++        };
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+diff --git a/crates/metal2vulkan-runtime/src/diag1498.rs b/crates/metal2vulkan-runtime/src/diag1498.rs
+index 9ed5f9fa0a28bdc2ac93cab83928a2d3b44548f9..76a15848775e2fc8869c83f0758f44edd7b4663d 100644
+--- a/crates/metal2vulkan-runtime/src/diag1498.rs
++++ b/crates/metal2vulkan-runtime/src/diag1498.rs
+@@ -23,11 +23,11 @@ static MAPPING_REJECTED: AtomicU64 = AtomicU64::new(0);
+ static IDLE_AT: AtomicU64 = AtomicU64::new(0);
+ static IDLE_SHORT: AtomicU64 = AtomicU64::new(0);
+ static IDLE_QUIET: AtomicU64 = AtomicU64::new(0);
+-/// Per `free_idle_image_blocks` call site (idle step, inline pressure pass): calls, blocks
+-/// freed, bytes freed.
+-static FREE_IDLE_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+-static FREE_IDLE_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+-static FREE_IDLE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++/// Per `free_idle_image_blocks` call site (idle step, inline pressure pass, held-pressure
++/// reclaim on an allocation slow path): calls, blocks freed, bytes freed.
++static FREE_IDLE_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++static FREE_IDLE_BLOCKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++static FREE_IDLE_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ /// `Loose::ImageBlock` entries waiting for the block-maker thread, and their peaks.
+ static LOOSE_QUEUED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+ static LOOSE_QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+@@ -49,6 +49,9 @@ pub(crate) enum FreeIdleSite {
+     IdleStep,
+     /// The pressure pass of an allocation that failed (`memory::free_idle_inline`).
+     Inline,
++    /// The held-pressure reclaim of an allocation slow path
++    /// (`Places::reclaim_idle_under_pressure`).
++    Pressure,
+ }
+ 
+ impl FreeIdleSite {
+@@ -56,6 +59,7 @@ impl FreeIdleSite {
+         match self {
+             FreeIdleSite::IdleStep => 0,
+             FreeIdleSite::Inline => 1,
++            FreeIdleSite::Pressure => 2,
+         }
+     }
+ }
+@@ -180,6 +184,7 @@ pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
+          idle_at={} idle_short={} idle_quiet={} \
+          freeidle_idle_calls={} freeidle_idle_blocks={} freeidle_idle_bytes={} \
+          freeidle_inline_calls={} freeidle_inline_blocks={} freeidle_inline_bytes={} \
++         freeidle_pressure_calls={} freeidle_pressure_blocks={} freeidle_pressure_bytes={} \
+          loose_image_queued_blocks={} loose_image_queued_bytes={} \
+          loose_image_peak_blocks={} loose_image_peak_bytes={} \
+          release_missing_pool={} release_missing_pool_bytes={} \
+@@ -195,6 +200,9 @@ pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
+         FREE_IDLE_CALLS[1].load(Relaxed),
+         FREE_IDLE_BLOCKS[1].load(Relaxed),
+         FREE_IDLE_BYTES[1].load(Relaxed),
++        FREE_IDLE_CALLS[2].load(Relaxed),
++        FREE_IDLE_BLOCKS[2].load(Relaxed),
++        FREE_IDLE_BYTES[2].load(Relaxed),
+         LOOSE_QUEUED_BLOCKS.load(Relaxed),
+         LOOSE_QUEUED_BYTES.load(Relaxed),
+         LOOSE_PEAK_BLOCKS.load(Relaxed),
+@@ -206,3 +214,129 @@ pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
+         snapshot.describe(),
+     );
+ }
++
++/// diag1498: the device's memory types and heaps, and the `memoryTypeBits` a buffer lists for
++/// the floor's usage and subsets of it, with no external handle and with each import handle the
++/// device takes (`host`, `dma_buf`). On the XRing O3 the host-pointer query offers type 1 alone
++/// while a buffer of the floor's usage for `HOST_ALLOCATION_EXT` lists types 8 and 14 alone, so
++/// every host import is refused before any allocation; which usage bit, if any, excludes the
++/// offered type, and what flags and heap each type carries, decides whether a reduced-usage
++/// import buffer could ever be legal. Queries only: nothing is allocated or bound.
++///
++/// # Safety
++///
++/// `physical` is `instance`'s, `device` was made from it with the floor's features, and `host`
++/// and `dma_buf` hold only where their extensions are enabled on `device`.
++pub(crate) unsafe fn import_usage_probe(
++    instance: &ash::Instance,
++    physical: ash::vk::PhysicalDevice,
++    device: &ash::Device,
++    memory: &ash::vk::PhysicalDeviceMemoryProperties,
++    host: bool,
++    dma_buf: bool,
++) {
++    use ash::vk;
++    for (index, heap) in memory.memory_heaps_as_slice().iter().enumerate() {
++        eprintln!(
++            "diag1498 memheap index={index} size={} flags=0x{:x}",
++            heap.size,
++            heap.flags.as_raw(),
++        );
++    }
++    for (index, kind) in memory.memory_types_as_slice().iter().enumerate() {
++        eprintln!(
++            "diag1498 memtype index={index} flags=0x{:x} heap={}",
++            kind.property_flags.as_raw(),
++            kind.heap_index,
++        );
++    }
++    let full = crate::floor::BUFFER_USAGE;
++    let without =
++        |bits: vk::BufferUsageFlags| vk::BufferUsageFlags::from_raw(full.as_raw() & !bits.as_raw());
++    let texel =
++        vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
++    let usages: [(&str, vk::BufferUsageFlags); 8] = [
++        ("full", full),
++        (
++            "no_sda",
++            without(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
++        ),
++        ("no_texel", without(texel)),
++        (
++            "no_sda_texel",
++            without(texel | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
++        ),
++        (
++            "transfer",
++            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
++        ),
++        (
++            "uniform_storage",
++            vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER,
++        ),
++        ("storage", vk::BufferUsageFlags::STORAGE_BUFFER),
++        ("sda", vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
++    ];
++    let handles: [(&str, Option<vk::ExternalMemoryHandleTypeFlags>); 3] = [
++        ("none", None),
++        (
++            "host",
++            host.then_some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
++        ),
++        (
++            "dma_buf",
++            dma_buf.then_some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
++        ),
++    ];
++    for (handle_name, handle) in handles {
++        if handle_name != "none" && handle.is_none() {
++            eprintln!("diag1498 import-usage handle={handle_name} taken=false");
++            continue;
++        }
++        for (usage_name, usage) in usages {
++            let mut external = vk::ExternalMemoryBufferCreateInfo::default();
++            if let Some(handle) = handle {
++                external = external.handle_types(handle);
++            }
++            let mut buffer = vk::BufferCreateInfo::default()
++                .size(65_536)
++                .usage(usage)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            if handle.is_some() {
++                buffer = buffer.push_next(&mut external);
++            }
++            let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
++            let mut needs = vk::MemoryRequirements2::default();
++            // SAFETY: the caller's contract, as for the import requirements query.
++            unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
++            let needs = needs.memory_requirements;
++            // The external features of the same usage, where a handle is named.
++            let features = handle.map(|handle| {
++                let info = vk::PhysicalDeviceExternalBufferInfo::default()
++                    .usage(usage)
++                    .handle_type(handle);
++                let mut properties = vk::ExternalBufferProperties::default();
++                // SAFETY: the caller's contract.
++                unsafe {
++                    instance.get_physical_device_external_buffer_properties(
++                        physical,
++                        &info,
++                        &mut properties,
++                    )
++                };
++                properties
++                    .external_memory_properties
++                    .external_memory_features
++                    .as_raw()
++            });
++            eprintln!(
++                "diag1498 import-usage handle={handle_name} usage={usage_name} \
++                 usage_bits=0x{:x} listed=0x{:08x} size={} alignment={} features={features:?}",
++                usage.as_raw(),
++                needs.memory_type_bits,
++                needs.size,
++                needs.alignment,
++            );
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ee938e5887738fc5fa04c285bf2535e2a6dabf0f..d2394a01df65202dda9730856278289d8808202a 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -928,7 +928,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+         eprintln!("diag1498 import-probe result=false reason=host-pointer-properties-error");
+         return false;
+     }
+-    let needs = requirements(device, probe_len, handle, false);
++    let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
+     if needs.size > probe_len {
+         eprintln!(
+             "diag1498 import-probe result=false reason=requirements-size needs_size={} probe_len={probe_len}",
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index da34d321320f5648cad99646f273b0c8b28bec3a..ffd4cec2144b918d4fd8041d6e6d145525370592 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1460,6 +1460,54 @@ pub(crate) enum Loose {
+     },
+ }
+ 
++/// The queued [`Loose::ImageBlock`] bytes past which the block-maker thread drains them ahead
++/// of its make-ahead allocations and idle rule, largest first ([`loose_pick`]). The XRing O3
++/// log of 2026-12-23 peaked at 671 MiB queued in 37 blocks: each paced free waits out the
++/// submissions its predecessor met, so the queue's bytes fall fastest per free when the
++/// largest block goes first, and a make ahead of need or an idle free between two queued
++/// blocks is one more paced memory call the queue waits behind.
++const LOOSE_IMAGE_PRESSURE_BYTES: u64 = 64 * 1024 * 1024;
++
++/// Which entry of the loose queue the block-maker thread frees next, of entries as
++/// `(is_image_block, bytes)` in queue order: the oldest, unless the queued image blocks hold
++/// at least [`LOOSE_IMAGE_PRESSURE_BYTES`], where the largest image block goes first. Other
++/// loose memory keeps its place behind a pressured image queue only until the queue falls
++/// below the bound; nothing is reordered at ordinary depths.
++fn loose_pick(entries: &[(bool, u64)]) -> usize {
++    let queued: u64 = entries
++        .iter()
++        .filter(|(image, _)| *image)
++        .map(|(_, bytes)| bytes)
++        .sum();
++    if queued < LOOSE_IMAGE_PRESSURE_BYTES {
++        return 0;
++    }
++    // The first of the largest, so equal blocks keep their queue order.
++    entries
++        .iter()
++        .enumerate()
++        .filter(|(_, (image, _))| *image)
++        .fold(
++            None,
++            |best: Option<(usize, u64)>, (index, (_, bytes))| match best {
++                Some((_, largest)) if largest >= *bytes => best,
++                _ => Some((index, *bytes)),
++            },
++        )
++        .map_or(0, |(index, _)| index)
++}
++
++/// The [`Loose::ImageBlock`] bytes waiting in `loose`.
++fn loose_image_bytes(loose: &VecDeque<Loose>) -> u64 {
++    loose
++        .iter()
++        .filter_map(|entry| match entry {
++            Loose::ImageBlock { bytes, .. } => Some(*bytes),
++            _ => None,
++        })
++        .sum()
++}
++
+ impl Loose {
+     /// Its memory's bytes, which count in
+     /// [`Gauges::unfreed_bytes`](crate::Gauges::unfreed_bytes) from its give-back to its free.
+@@ -3926,7 +3974,15 @@ pub(crate) fn run(core: Arc<Core>) {
+                 state = pool.lock();
+                 break 'given true;
+             }
+-            if let Some(loose) = state.loose.pop_front() {
++            let loose_at = {
++                let entries: Vec<(bool, u64)> = state
++                    .loose
++                    .iter()
++                    .map(|entry| (matches!(entry, Loose::ImageBlock { .. }), entry.bytes()))
++                    .collect();
++                (!entries.is_empty()).then(|| loose_pick(&entries))
++            };
++            if let Some(loose) = loose_at.and_then(|at| state.loose.remove(at)) {
+                 if let Loose::ImageBlock { bytes, .. } = loose {
+                     crate::diag1498::loose_taken(bytes);
+                 }
+@@ -3943,6 +3999,13 @@ pub(crate) fn run(core: Arc<Core>) {
+             }
+             false
+         };
++        // A pressured image-block queue drains before anything made ahead of need or freed by
++        // the idle rule: both are paced memory calls the queued bytes would wait behind, and
++        // neither returns memory the queue is holding. The held and owned queues above keep
++        // their priority each pass, so releases are still handed on first.
++        if gave && loose_image_bytes(&state.loose) >= LOOSE_IMAGE_PRESSURE_BYTES {
++            continue;
++        }
+         // Quiet, the device keeps nothing ahead of need until its next event; and while its
+         // consumer replays it makes nothing, which could land at the addresses a replay asks for. A
+         // class whose last make the consumer's host-memory limit refused waits for the charge to
+@@ -5800,3 +5863,32 @@ pub(crate) fn free_all(core: &mut Core) {
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ #[path = "tests/retirement.rs"]
+ mod retirement_tests;
++
++#[cfg(test)]
++mod loose_pick_tests {
++    use super::*;
++
++    #[test]
++    fn loose_pick_is_oldest_first_below_the_pressure_bound() {
++        let mib = 1024 * 1024;
++        assert_eq!(loose_pick(&[(true, 8 * mib), (true, 32 * mib)]), 0);
++        assert_eq!(loose_pick(&[(false, 512 * mib), (true, 8 * mib)]), 0);
++        assert_eq!(loose_pick(&[(true, 63 * mib)]), 0);
++    }
++
++    #[test]
++    fn loose_pick_takes_the_largest_image_block_under_pressure() {
++        let mib = 1024 * 1024;
++        // 96 MiB of image blocks queued: the 64 MiB one goes before the older texture and
++        // the smaller image blocks, so the queued bytes fall fastest per paced free.
++        let entries = [
++            (false, 512 * mib),
++            (true, 16 * mib),
++            (true, 64 * mib),
++            (true, 16 * mib),
++        ];
++        assert_eq!(loose_pick(&entries), 2);
++        // Exactly at the bound the queue is pressured.
++        assert_eq!(loose_pick(&[(true, 32 * mib), (true, 32 * mib)]), 0);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 94c07ad40c8c5c07b90ba2481fd298d4f3908299..4aa7c2bf40224c208cae262dbb2f4c4c6b3af32e 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -43,6 +43,27 @@ pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
+ pub(crate) const IMAGE_MEDIUM_MAX: u64 = 4 * 1024 * 1024;
+ pub(crate) const IMAGE_MEDIUM_BLOCK_LEN: u64 = 8 * 1024 * 1024;
+ 
++/// The image-only blocks' held bytes past which idle reserves are reclaimed on an allocation
++/// slow path instead of waiting for a Quiet or Short idle pass, and no new warm reserve is
++/// kept. On the XRing O3 device log of 2026-12-23 the held bytes peaked at 2.45 GiB, almost
++/// all of it live Large blocks, while the idle reserves never passed 10 MiB (one Small and
++/// one Medium warm block): the reclaim is a bound on reserve residency under pressure, not a
++/// cure for a live working set, and 1.5 GiB leaves ordinary scenes' reserves alone.
++pub(crate) const IMAGE_PRESSURE_HELD_BYTES: u64 = 1536 * 1024 * 1024;
++
++/// Whether the idle image-only reserves are due a reclaim under held pressure: the held bytes
++/// past [`IMAGE_PRESSURE_HELD_BYTES`] and an idle reserve to give back.
++pub(crate) fn idle_reclaim_due(held: u64, idle_bytes: u64) -> bool {
++    held > IMAGE_PRESSURE_HELD_BYTES && idle_bytes > 0
++}
++
++/// Whether an emptied image-only block stays as its tier's warm reserve: a Small or Medium
++/// block with no idle reserve of its memory type and tier beside it, while the held bytes are
++/// not past [`IMAGE_PRESSURE_HELD_BYTES`]. A Large block never stays.
++pub(crate) fn keep_warm_reserve(tier: ImageTier, other_idle: bool, held: u64) -> bool {
++    tier != ImageTier::Large && !other_idle && held <= IMAGE_PRESSURE_HELD_BYTES
++}
++
+ /// Picks the size tier and block length for an image-only allocation of `len` bytes.
+ /// Large allocations get single-tenant exact-fit blocks so small persistent textures cannot pin
+ /// them, and large freed surfaces return memory immediately.
+@@ -330,6 +351,9 @@ impl Places {
+         if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
+             return Ok(placed);
+         }
++        // No places lock is held here, so the reclaim's `image_blocks` lock cannot cycle
++        // with this set's.
++        self.reclaim_idle_under_pressure(core);
+         let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+         let memory = match taken {
+             Ok(memory) => memory,
+@@ -412,6 +436,9 @@ impl Places {
+                 return Ok(found);
+             }
+         }
++        // `image_alloc` is held and `image_blocks` is not: the reclaim takes `image_blocks`
++        // alone, in the `image_alloc` -> `image_blocks` order, and frees with no lock held.
++        self.reclaim_idle_under_pressure(core);
+         let allocate = vk::MemoryAllocateInfo::default()
+             .allocation_size(block_len)
+             .memory_type_index(memory_type);
+@@ -508,13 +535,14 @@ impl Places {
+                 if block.live == 0 {
+                     let mem_type = block.memory_type;
+                     let tier = block.tier;
+-                    let keep_warm = tier != ImageTier::Large
+-                        && !state.blocks.iter().enumerate().any(|(i, other)| {
+-                            i != index
+-                                && other.memory_type == mem_type
+-                                && other.tier == tier
+-                                && other.live == 0
+-                        });
++                    let other_idle = state.blocks.iter().enumerate().any(|(i, other)| {
++                        i != index
++                            && other.memory_type == mem_type
++                            && other.tier == tier
++                            && other.live == 0
++                    });
++                    let held: u64 = state.blocks.iter().map(|block| block.len).sum();
++                    let keep_warm = keep_warm_reserve(tier, other_idle, held);
+                     if keep_warm {
+                         return;
+                     }
+@@ -534,6 +562,35 @@ impl Places {
+         }
+     }
+ 
++    /// Frees the idle image-only reserves where the held bytes are past
++    /// [`IMAGE_PRESSURE_HELD_BYTES`] ([`idle_reclaim_due`]), on an allocation slow path: the
++    /// Quiet and Short idle passes that otherwise reclaim them may not run for minutes while
++    /// the device is busy (the XRing O3 log of 2026-12-23 saw no Short pass at all), so a
++    /// scene that grows past the bound gives its reserves back before it grows further
++    /// instead of at the next quiet moment. The held and idle bytes are read under
++    /// `image_blocks` alone and the lock dropped before any free; a reserve taken by a
++    /// concurrent placement in between is live again and the free leaves it, and one freed
++    /// after the pressure passed is only a warm reserve lost. Returns how many blocks were
++    /// freed. The caller holds no `image_blocks` lock; holding `image_alloc` is the slow
++    /// path's order (`image_alloc` -> `image_blocks`).
++    pub(crate) fn reclaim_idle_under_pressure(&self, core: &Core) -> usize {
++        let (held, idle_bytes) = {
++            let state = lock(&self.image_blocks);
++            let held = state.blocks.iter().map(|block| block.len).sum();
++            let idle_bytes = state
++                .blocks
++                .iter()
++                .filter(|block| block.live == 0)
++                .map(|block| block.len)
++                .sum();
++            (held, idle_bytes)
++        };
++        match idle_reclaim_due(held, idle_bytes) {
++            true => self.free_idle_image_blocks(core, crate::diag1498::FreeIdleSite::Pressure),
++            false => 0,
++        }
++    }
++
+     /// Frees every idle image-only reserve block under memory pressure, without holding
+     /// `core.pool`'s lock, returning how many blocks were freed.
+     pub(crate) fn free_idle_image_blocks(
+@@ -793,4 +850,23 @@ mod image_tier_tests {
+             Vec::<usize>::new()
+         );
+     }
++
++    #[test]
++    fn idle_reclaim_is_due_only_past_the_pressure_bound_with_a_reserve_to_free() {
++        let bound = IMAGE_PRESSURE_HELD_BYTES;
++        assert!(!idle_reclaim_due(bound, IMAGE_MEDIUM_BLOCK_LEN));
++        assert!(!idle_reclaim_due(bound + 1, 0));
++        assert!(idle_reclaim_due(bound + 1, IMAGE_SMALL_BLOCK_LEN));
++        assert!(!idle_reclaim_due(0, IMAGE_SMALL_BLOCK_LEN));
++    }
++
++    #[test]
++    fn warm_reserves_are_kept_only_below_the_pressure_bound() {
++        let bound = IMAGE_PRESSURE_HELD_BYTES;
++        assert!(keep_warm_reserve(ImageTier::Small, false, bound));
++        assert!(keep_warm_reserve(ImageTier::Medium, false, 0));
++        assert!(!keep_warm_reserve(ImageTier::Medium, false, bound + 1));
++        assert!(!keep_warm_reserve(ImageTier::Small, true, 0));
++        assert!(!keep_warm_reserve(ImageTier::Large, false, 0));
++    }
+ }

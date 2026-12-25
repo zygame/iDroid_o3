@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Wed, 23 Dec 2026 14:32:42 +0000
+Subject: [PATCH] decode: defer whole-out across fence waits, narrow blockers
+ by block
+
+The 1498 device run deferred nothing: of the whole-out lookaheads,
+12943 stopped at a render waitForFence (0x1019; updateFence 0x1018
+only 3), 6773 at a SIGNAL_EVENT (0x0005) between encoders, and
+reconcile counted 14946 encoders with an unshaped write.
+
+A waitForFence publishes nothing: it orders the waiting encoder's own
+later work after another encoder's fence update, and the deferred
+copy neither updates that fence nor is read by the waiting encoder,
+which the lookahead still requires to name no object over a deferred
+shape's cache buffer, heap or indirect command buffer. The copy
+stays in the same command buffer's stream and is flushed at the
+first non-exempt encoder's end reconcile, before a split commits,
+or at the walk's end, so it lands before any later encoder, event
+signal or completion can publish the buffer. An updateFence does
+publish to whoever waits on it, who could then read the buffer
+before the copy lands, so it still blocks; so does SIGNAL_EVENT,
+whose shared-event signal is posted to the guest.
+
+The blocked-object predicate and the unshaped-write gate are
+narrowed to the blocks a deferred copy lands in. An object over
+another block's cache buffer cannot observe a deferred copy stale;
+an object whose block is unknown, and heaps and indirect command
+buffers, still block. An unshaped write blocks only on a held
+shape's block, where the held copy must land before the shapes take
+the buffer's bytes; on another block it is reconciled now while the
+eligible whole-outs stay held, as the caches already reconcile per
+block. A held shape rewritten and copied out in such an encoder is
+dropped from the held set so no later flush copies it over the
+buffer bytes since reconciled.
+
+The diag1498 counts are kept, at the same points, so the next run
+compares against 1498: fence now counts updateFence alone, and
+over-blocked still counts every encoder with an unshaped write.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  92 +++++++++++++---
+ .../src/graphics/decode/surface_shapes.rs     | 101 ++++++++++++++++++
+ 2 files changed, 176 insertions(+), 17 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index fb4fcbebbb25cee04992b0e5481afa1974ee5878..3484bc82e752bc6634cc97225ddbb39736a49b39 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4501,7 +4501,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+         if !over.is_empty() {
+             diag1498_reconcile_count(2, 1);
+         }
+-        let defer = over.is_empty() && self.can_defer_whole_out(rest);
++        // An unshaped write (`over`) blocks deferring only where it could be
++        // overwritten by, or must be ordered against, a held whole-out: a
++        // held shape's copy into its block's buffer must land before that
++        // block's shapes take the buffer's bytes, so an `over` on a held
++        // shape's block flushes. An `over` on another block, or on a block
++        // only this encoder wrote (whose copy the caches order before the
++        // take, and do not defer), does not block the other blocks'
++        // whole-outs: the caches already reconcile per block.
++        let held_blocks: Vec<u64> = (self.deferred_whole_out.borrow().iter())
++            .map(|(block, _)| *block)
++            .collect();
++        let over_held = over.iter().any(|(block, _)| held_blocks.contains(block));
++        let defer = (has_deferred || !written.is_empty())
++            && !over_held
++            && self.can_defer_whole_out(rest, &written);
+         diag1498_reconcile_count(if defer { 3 } else { 4 }, 1);
+         if !defer {
+             let prior = std::mem::take(&mut *self.deferred_whole_out.borrow_mut());
+@@ -4515,15 +4529,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 .reconcile_shapes(cb, &combined, &over, false)?;
+             self.fail(failure);
+             self.record_whole_out(whole_out);
+-        } else if !written.is_empty() {
+-            let (failure, whole_out, deferred) =
+-                self.surface_caches
+-                    .reconcile_shapes(cb, &written, &[], true)?;
++        } else {
++            // `over` is reconciled now even where nothing is written: only
++            // the eligible whole-outs are held, per block.
++            let (failure, whole_out, deferred) = self
++                .surface_caches
++                .reconcile_shapes(cb, &written, &over, true)?;
+             self.fail(failure);
+-            self.record_whole_out(whole_out);
+             diag1498_reconcile_count(6, deferred.len() as u64);
+-            if !deferred.is_empty() {
++            {
+                 let mut held = self.deferred_whole_out.borrow_mut();
++                // A held shape this encoder rewrote and copied out now
++                // (its block took an `over` write, or another shape of its
++                // plane took it) is no longer held: a later flush would
++                // copy it over the buffer bytes since reconciled.
++                held.retain(|(b, s)| !whole_out.contains(&(*b, s.id())));
+                 for entry in deferred {
+                     let key = (entry.0, entry.1.id());
+                     if !held.iter().any(|(b, s)| (*b, s.id()) == key) {
+@@ -4531,6 +4551,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                 }
+             }
++            self.record_whole_out(whole_out);
+         }
+         Ok(())
+     }
+@@ -4562,14 +4583,40 @@ impl<P: Platform> GraphicsDecoder<P> {
+         Ok(())
+     }
+ 
+-    fn can_defer_whole_out(&self, rest: &[u8]) -> bool {
++    /// Whether the whole-outs of `written` and of the shapes already held
++    /// may stay deferred across the next encoder in `rest`
++    /// ([`next_render_exempt_from_whole_out`]). An object over a cache's
++    /// buffer blocks only where its block is one of those shapes' blocks:
++    /// the deferred copies land in those blocks' buffers alone, so an
++    /// encoder reading another block's buffer cannot observe one stale.
++    /// Where an object's block is not known, and for heaps and indirect
++    /// command buffers, whose contents may name any block unseen, it
++    /// blocks as before.
++    fn can_defer_whole_out(&self, rest: &[u8], written: &[(u64, ShapeRef)]) -> bool {
++        let mut blocks: Vec<u64> = written.iter().map(|(block, _)| *block).collect();
++        blocks.extend(
++            self.deferred_whole_out
++                .borrow()
++                .iter()
++                .map(|(block, _)| *block),
++        );
+         next_render_exempt_from_whole_out(rest, |id| {
+             let Some(e) = self.entry(id) else {
+                 return true;
+             };
+-            e.over_cache
+-                || e.unshaped.is_some()
+-                || matches!(e.handle, ObjHandle::Heap(_) | ObjHandle::Icb(_))
++            if matches!(e.handle, ObjHandle::Heap(_) | ObjHandle::Icb(_)) {
++                return true;
++            }
++            if !e.over_cache && e.unshaped.is_none() {
++                return false;
++            }
++            let block = e
++                .unshaped
++                .as_ref()
++                .map(|u| u.block)
++                .or_else(|| self.surface_block_of(id))
++                .or_else(|| e.span.map(|(block, _)| block));
++            block.is_none_or(|block| blocks.contains(&block))
+         })
+     }
+ 
+@@ -5610,8 +5657,17 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+ }
+ 
+ /// Conservatively checks whether the next encoder in `rest` is a render encoder that cannot
+-/// observe any cache buffer, unshaped texture, heap, indirect command buffer, fence, or
+-/// conflicting shape on the same block, allowing a prior shape's whole-out copy to be deferred.
++/// observe a deferred whole-out's cache buffer (an object `is_blocked_obj` names), a heap, an
++/// indirect command buffer, or a conflicting shape on the same block, allowing a prior shape's
++/// whole-out copy to be deferred across it. The copy stays in this command buffer's stream,
++/// flushed at the first non-exempt encoder's end reconcile, before a split commits, or at the
++/// walk's end, so it lands before any later encoder, event signal, or completion can publish
++/// the buffer. A `waitForFence:` in the next encoder publishes nothing: it only orders that
++/// encoder's own later work after another encoder's fence update, and the deferred copy
++/// neither updates that fence nor is read by the waiting encoder (which names no blocked
++/// object), so deferring across it changes no guest-visible order. An `updateFence:` does
++/// publish: an encoder or queue waiting on it could read the buffer before the copy lands,
++/// so it still blocks, as does a `SIGNAL_EVENT` between encoders.
+ fn next_render_exempt_from_whole_out(
+     mut rest: &[u8],
+     mut is_blocked_obj: impl FnMut(u64) -> bool,
+@@ -5747,10 +5803,12 @@ fn next_render_exempt_from_whole_out(
+         ) {
+             return diag1498_exempt(14, Some(tag));
+         }
+-        if matches!(
+-            tag,
+-            RGFX_OP_RENDER_UPDATE_FENCE | RGFX_OP_RENDER_WAIT_FOR_FENCE
+-        ) {
++        if tag == RGFX_OP_RENDER_WAIT_FOR_FENCE {
++            // A wait publishes nothing (see above); the fence object itself
++            // is not a cache buffer, so it needs no blocked-object check.
++            continue;
++        }
++        if tag == RGFX_OP_RENDER_UPDATE_FENCE {
+             return diag1498_exempt(15, Some(tag));
+         }
+         match render::names(tag, body, &mut |id| !is_blocked_obj(id)) {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index e7ab3f165bf6bc904fdae541b73b6670d61f9c81..5d1aa0545a459e087bc12a352b324d86e0cfa6b2 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -3958,6 +3958,107 @@ mod tests {
+         assert_eq!(r.dec.caches().counts().shapes.written_back, 0);
+     }
+ 
++    /// A render encoder that only waits for a fence (`waitForFence:`) does not force the
++    /// prior deferred whole-out to flush: the wait publishes nothing and the encoder names
++    /// no texture over the cache's buffer, so three encoders writing the same shape, the
++    /// later two waiting first, still coalesce into one whole-out. An `updateFence:` does
++    /// publish, so an encoder updating a fence flushes the prior whole-out before it begins.
++    #[test]
++    fn wait_for_fence_coalesces_whole_out_but_update_fence_flushes_it() {
++        use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_END;
++        use reims_vgpu_graphics::ops::render::{
++            RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpUpdateFence,
++            RgfxOpWaitForFence,
++        };
++        use reims_vgpu_graphics::wire::{RGFX_CMD_FENCE_CREATE, RgfxMsgHeader, RgfxObjectCreate};
++        use zerocopy::IntoBytes as _;
++        let mut r = shaped();
++        let a = texture_image(&mut r, 21, 80, (32, 8));
++        over_buffer(&mut r, 30, (32, 8));
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++        let fence_create = RgfxObjectCreate {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_FENCE_CREATE,
++                size: size_of::<RgfxObjectCreate>() as u32,
++                seqno: 0,
++            },
++            obj_id: 50,
++        };
++        assert_eq!(
++            r.dec.decode(&r.device, fence_create.as_bytes()).unwrap(),
++            Ok(())
++        );
++        let wait = raw_op(
++            RGFX_OP_RENDER_WAIT_FOR_FENCE,
++            RgfxOpWaitForFence {
++                fence_obj_id: 50,
++                stages: 1,
++            }
++            .as_bytes(),
++        );
++        let update = raw_op(
++            RGFX_OP_RENDER_UPDATE_FENCE,
++            RgfxOpUpdateFence {
++                fence_obj_id: 50,
++                stages: 1,
++            }
++            .as_bytes(),
++        );
++
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        for _ in 0..2 {
++            ops.extend_from_slice(&render_begin_color(21));
++            ops.extend_from_slice(&wait);
++            ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        }
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x101, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(
++            calls
++                .iter()
++                .filter(|c| c.sel == "waitForFence:beforeStages:")
++                .count(),
++            2,
++            "both guest fence waits were encoded"
++        );
++        assert_eq!(
++            overlaps(&calls, &[a]).0,
++            [(a, texels(32, 8))],
++            "single coalesced whole-out across the fence waits"
++        );
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
++        r.p.world().complete_all(CompleteOn::Caller);
++
++        let mut ops = Vec::new();
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&update);
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
++        let mark = r.p.call_log().mark();
++        send_ops_cb(&mut r, 0x102, &ops);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 3);
++        let render_begins: Vec<usize> = calls
++            .iter()
++            .enumerate()
++            .filter_map(|(i, c)| (c.sel == "renderCommandEncoderWithDescriptor:").then_some(i))
++            .collect();
++        assert_eq!(render_begins.len(), 3);
++        assert!(
++            first(&calls, TO_BUFFER) < render_begins[1],
++            "whole-out must precede the render pass updating the fence"
++        );
++        r.p.world().complete_all(CompleteOn::Caller);
++    }
++
+     /// A render encoder that binds the unshaped texture forces the prior deferred whole-out to
+     /// flush before that encoder begins.
+     #[test]

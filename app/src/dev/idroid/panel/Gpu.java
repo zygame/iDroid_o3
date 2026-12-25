@@ -86,7 +86,7 @@ final class Gpu {
         }
 
         static DriverMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            String saved = WatchSettings.string(c, PREF, AUTO.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
@@ -132,7 +132,7 @@ final class Gpu {
         }
 
         static TurnipMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            String saved = WatchSettings.string(c, PREF, SAFE.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return SAFE; }
         }
@@ -169,7 +169,7 @@ final class Gpu {
     private static final String CPU_PREF = "cpu_rendering";
 
     static boolean cpuChosen(Context c) {
-        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
+        return WatchSettings.flag(c, CPU_PREF, false);
     }
 
     static void chooseCpu(Context c, boolean on) {
@@ -217,9 +217,8 @@ final class Gpu {
             Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
-            if (device.importOnly()) {
-                // The one-time import supplies the tvOS build of the guest driver.
-                if (!new File(bundleDst, "reims-graphics").isFile()) return Collections.emptyList();
+            if (device.tvos()) {
+                if (!installTvBundle(c, new File(dir, "watch.bundle"), bundleDst)) return Collections.emptyList();
             } else if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
@@ -252,12 +251,16 @@ final class Gpu {
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
+                } else if (device == Device.DUO) {
+                    int[] panel = DuoDisplay.shown(c);
+                    Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                if (a.probe != Probe.SERVICES)
+                    Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 String socket = newSocket(false);
                 cmd.add(socket);
                 long from = log.length();
@@ -271,10 +274,10 @@ final class Gpu {
                         beforeOptions.run();
                         prepDone = true;
                     }
-                    if (device == Device.PHONE || device == Device.PAD) {
+                    if (device.iphone() || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
-                            if (device == Device.PHONE && (probe == Probe.SERVICES || probe == Probe.APPS))
+                            if (device.iphone() && (probe == Probe.SERVICES || probe == Probe.APPS))
                                 PosterCache.refresh(root);
                             else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
@@ -282,7 +285,7 @@ final class Gpu {
                         }
                     }
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, socket, true, device == Device.PHONE && enableCamera);
+                        return serviceOptions(home, socket, true, device.iphone() && enableCamera);
                     List<String> o = options(c, home, socket, device, a, enableCamera);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -313,13 +316,29 @@ final class Gpu {
         Collections.addAll(options, "--gpu", socket);
         // An earlier boot may have installed the ISP. Leave its files intact.
         // IOKit omits the camera if cameracaptured cannot use the GPU.
-        boolean capture = enableCamera && hasCameraProvider(home);
+        boolean provider = hasCameraProvider(home);
+        boolean capture = enableCamera && provider;
+        String cameraOption;
         if (restricted) {
             Collections.addAll(options, "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
             if (capture) Collections.addAll(options, "--gpu-only", "cameracaptured");
+            cameraOption = capture ? "--gpu-only cameracaptured"
+                    : "none (restricted: cameracaptured gets no GPU)";
         } else if (!capture) {
             Collections.addAll(options, "--gpu-not", "cameracaptured");
+            cameraOption = "--gpu-not cameracaptured";
+        } else {
+            cameraOption = "none (cameracaptured unrestricted)";
         }
+        // The camera's GPU gate in one line: whether the setting asked for a
+        // camera, whether an ISP file is in the root (a file's presence only:
+        // it does not say this boot's preparation succeeded or the guest
+        // service started), and the parameter ikernel finally got. A black
+        // guest camera otherwise leaves a gated-out cameracaptured looking
+        // like a guest that never connected.
+        Log.i(TAG, "camera GPU gate: enableCamera=" + enableCamera
+                + " hasCameraProvider=" + provider + " restricted=" + restricted
+                + " capture=" + capture + " option=" + cameraOption);
         return options;
     }
 
@@ -729,6 +748,7 @@ final class Gpu {
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+        if (WatchActivity.companion) b.environment().put("IDROID_COMPANION_DISPLAY", "1");
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
@@ -863,9 +883,8 @@ final class Gpu {
         }
 
         static RefreshMode current(Context c) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-            String saved = prefs.getString(PREF, null);
-            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
+            String saved = WatchSettings.string(c, PREF, null);
+            if (saved == null) return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
@@ -887,7 +906,7 @@ final class Gpu {
     }
 
     /**
-     * The rate the active macOS or default display may refresh at: for macOS with a
+     * The rate the guest's or default display may refresh at: for macOS or tvOS with a
      * connected presentation display, uses that external display's active mode rate
      * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
      * mode at its current resolution at or under the peak the system allows (`saver`:
@@ -898,7 +917,7 @@ final class Gpu {
     }
 
     private static float allowedRate(Context c, Device device, boolean saver) {
-        Display d = device == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
+        Display d = device == Device.MAC || device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
             DisplayManager dm = c.getSystemService(DisplayManager.class);
@@ -1002,6 +1021,22 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    /** tvOS's bundle, which fwprep makes of the watch's (unpacked into `watch`); false where it cannot. */
+    private static boolean installTvBundle(Context c, File watch, File to) throws IOException, InterruptedException {
+        if (!installBundle(c, WATCH_BUNDLE, watch)) return false;
+        File output = new File(watch.getParentFile(), "tv-graphics.log");
+        Process p = new ProcessBuilder(Pin.wrap(
+                c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so", "tv-graphics",
+                watch.getPath(), to.getPath()))
+                .redirectErrorStream(true)
+                .redirectOutput(output)
+                .start();
+        if (BootWait.exited(p, 30) && p.exitValue() == 0) return true;
+        p.destroy();
+        Log.w(TAG, "cannot make tvOS's Metal bundle (see " + output + ")");
+        return false;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */

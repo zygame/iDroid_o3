@@ -21,6 +21,10 @@ void release_process(int32_t pid);
 extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
+// The second built-in panel (an iPhone Duo's inner one, the device tree's dispsec), where the
+// registry has a framebuffer for it: --panel2 WxH, or the identity's panel2 (0: its own).
+extern uint32_t g_panel2_width;
+extern uint32_t g_panel2_height;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
 // --glass-lead US: how long before a frame is on the glass the display's frame info says it was
 // shown, in microseconds, in place of the lead the screen's compositor is measured to take
@@ -34,6 +38,15 @@ extern bool g_adaptive_phase;
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.
 extern bool g_dynamic_island;
+// Includes the firmware's native island even without --dynamic-island.
+bool has_dynamic_island();
+
+// The display the panel link shows, of an iPhone Duo's two (a phone's one is always shown):
+// whether a picture for `display` is one it shows, moving to it where it is to be (a swap's),
+// and `display` switched on or off (a framebuffer client's). Each says the panel's power to
+// the link as it chooses.
+bool shows(int display);
+void display_power(int display, bool on);
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
@@ -67,5 +80,23 @@ void init_panel_power();
 // Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
 // reported by IOKit. Empty or null keeps the registry's default.
 void set_serial(const char* serial);
+
+// Cached Qualcomm KGSL gpubusy utilization state shared across guest processes.
+struct GpuBusyState {
+  uint64_t last_ns;        // monotonic timestamp of last attempted sample
+  uint64_t last_valid_ns;  // monotonic timestamp of last valid (total > 0) sample
+  uint64_t last_util;      // rounded, clamped 0..100 percentage from last valid sample
+  uint8_t has_sample;      // nonzero once at least one sample has been attempted
+  uint8_t has_valid;       // nonzero once at least one valid sample has been parsed
+};
+
+// Samples or returns cached GPU utilization for `now_ns` (CLOCK_MONOTONIC).
+// When `allow_sample` is true and at least 200 ms have elapsed since the last attempt, invokes
+// `read_sample` to obtain a "busy total" string (returning true on a readable sample). A valid
+// sample (total > 0) refreshes `last_util` and `last_valid_ns`; empty/malformed/failed reads
+// preserve the previous valid sample for a 1-second grace period before expiring to 0.
+uint64_t sample_gpu_utilization(GpuBusyState& state, uint64_t now_ns, bool allow_sample,
+                                bool (*read_sample)(char* buf, size_t size, void* ctx),
+                                void* ctx);
 
 }  // namespace idroid::iokit
