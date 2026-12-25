@@ -2,6 +2,16 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
 
+## O3 1510 · 代码审查修复与包名清理
+
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1510-o3` / `1510`），使用同一签名可直接覆盖升级 `1509`。
+- `tools/fwprep`：修正 dyld export trie `exportFlagReexport` 位掩码（`0x2` → `0x8`）与 terminal 边界校验，拒绝 re-export / absolute / stub+resolver 非普通符号；Duo 缓存 ISP 调用点改为优先探测 `retPC - 4`（必要时回退 `retPC`）；`replayDuoPrewarm` 改用 `io.ReadAll` + `LimitReader` 并跳过空内容；补丁版本升至 `duo-6`。
+- `kernel`：`provider_fd` 改为每进程 8 槽原子追踪表（溢出回退 `readlink`），消除 `cameracaptured` 每次文件 `mmap`/`close` 上的热路径 `readlink`；`log_camera_stdio` 先确认 `copy_in` 且内容非空再消耗 256 次配额；`log_crash_images` 的帧名缓冲区改为栈局部数组并增加 `uint64_t` 回绕检查。
+- Android 日志统计：[`NetworkSummary.daemonEvidence`](app/src/dev/idroid/panel/NetworkSummary.java) 修正 `] idroid-dns:` 截取偏移并跳过截断首行；[`LogShare.cameraDaemonCounts`](app/src/dev/idroid/panel/LogShare.java) 跳过截断首行；[`CameraEvidence.summarize`](app/src/dev/idroid/panel/CameraEvidence.java) 去除行尾 `\r`。
+- 包名隔离遗漏修复：[`scripts/demo.sh`](scripts/demo.sh) `am start` 显式指定 `$PKG/dev.idroid.panel.MainActivity`，[`gpu/perf/app-drag.sh`](gpu/perf/app-drag.sh) 焦点正则与 [`tests/host/test_ipa_preflight.py`](tests/host/test_ipa_preflight.py) mock `run-as` 同步改为 `dev.idroid.o3`。
+- GPU 补丁：`metal2vulkan` 3 个与 `reims-vgpu` 4 个新增补丁补齐 `Upstream-Status: Pending`；`places.rs` 的 `take_from` 不可达失败分支改为归还块后回退到新分配，并重新构建 `gpu-host` / `libreims_vgpu.so`。
+- 已知限制：相机黑屏/预览仍待真机验证（`duo-6` 将在真机记录 `retPC - 4` 的实际 ISP `BL` 调用目标）。
+
 ## O3 1509 · 独立安装包
 
 - 应用名 iDroid O3，包名 `dev.idroid.o3`。与上游及 1508 并存，保留旧应用直到数据备份完成。首次启动需单独配置固件和权限，不会自动迁移旧数据。
