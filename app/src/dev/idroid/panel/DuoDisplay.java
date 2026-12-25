@@ -47,6 +47,12 @@ final class DuoDisplay {
      */
     static int pictureTurns(Context c, int screenTurns, boolean portraitLocked) {
         boolean unfolded = onUnfoldedScreen(c);
+        int book = bookTurns(c);
+        return DuoTurns.pictureTurns(screenTurns, unfolded, book, portraitLocked);
+    }
+
+    static int bookTurns(Context c) {
+        boolean unfolded = onUnfoldedScreen(c);
         float[] in = naturalInches(c);
         android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (in != null) {  // written where it changed only: this runs at every layout
@@ -56,9 +62,22 @@ final class DuoDisplay {
             else if (!unfolded && prefs.getFloat(FOLDED_LONG, 0f) != Math.max(in[0], in[1]))
                 prefs.edit().putFloat(FOLDED_LONG, Math.max(in[0], in[1])).apply();
         }
-        int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
+        return DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
-        return DuoTurns.pictureTurns(screenTurns, unfolded, book, portraitLocked);
+    }
+
+    static boolean naturalLandscape(Context c) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        return mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0
+                && mode.getPhysicalWidth() > mode.getPhysicalHeight();
+    }
+
+    static int fixedLandscapeOrientation(Context c) {
+        return DuoTurns.prefersReverseLandscape(bookTurns(c))
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
     }
 
     /** Where the screens' sizes are noted (pictureTurns). */

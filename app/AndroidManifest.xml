@@ -47,10 +47,13 @@
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
+    <!-- Exempt from Android 16/17 sw600dp+ universal orientation overrides so Device.DUO can hold a
+         fixed landscape host window while only iOS rotates from gravity. -->
     <application
         android:name="dev.idroid.panel.IdroidApp"
         android:label="iDroid O3"
         android:icon="@mipmap/ic_launcher"
+        android:appCategory="game"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"

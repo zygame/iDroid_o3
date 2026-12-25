@@ -2237,6 +2237,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /** Horizontal counterpart to {@link #atRim(float)} for a fixed-landscape Duo window where iOS sits upright sideways. */
+    private float atRimX(float px) {
+        if (mac) return px;
+        android.util.DisplayMetrics m = getResources().getDisplayMetrics();
+        float dpi = m.xdpi >= 100 && m.xdpi <= 1000 ? m.xdpi : m.densityDpi;  // some report no xdpi
+        float band = RIM_MM / 25.4f * dpi;
+        synchronized (lock) {
+            if (nativeSizeLayout) {
+                return PhoneDisplay.snapToHostRim(px, getWidth(), screen.left, screen.right, band);
+            }
+            boolean rightRim = zoomButton == null || screen.right >= getWidth() - band;
+            boolean leftRim = zoomButton == null || screen.left <= band;
+            if (rightRim && px >= screen.right - band) return screen.right;
+            if (leftRim && px <= screen.left + band) return screen.left;
+            return px;
+        }
+    }
+
     /** Maps each sample directly into this finger's portrait panel coordinates. */
     private void send(long nanos, int finger, int phase, float px, float py) {
         float u, v;
@@ -2977,8 +2995,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     sendStylusSample(timeOf(e), PanelLink.STYLUS_DOWN, true, true, e, i, -1);
                 } else {
                     int f = fingerOf(e.getPointerId(i), true);
-                    if (f >= 0) rim.begin(f, timeOf(e), e.getX(i), e.getY(i), atRim(e.getY(i)),
-                            ViewConfiguration.get(getContext()).getScaledTouchSlop(), alone(f));
+                    if (f >= 0) {
+                        float sx = e.getX(i), sy = e.getY(i);
+                        rim.begin(f, timeOf(e), sx, sy, duo ? atRimX(sx) : sx, atRim(sy),
+                                ViewConfiguration.get(getContext()).getScaledTouchSlop(), alone(f));
+                    }
                 }
                 break;
             }

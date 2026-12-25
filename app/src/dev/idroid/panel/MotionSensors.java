@@ -61,10 +61,18 @@ final class MotionSensors implements SensorEventListener {
     private final Runnable applyCompassRate = () -> applyCompassMotionRate(micros[COMPASS_MOTION]);
     // Read and written on `handler` only.
     private int cachedPortraitRotation = Surface.ROTATION_0;
+    private final boolean duoGravityOrientation;
+    private boolean cachedDuoUnfolded;
+    private boolean cachedDuoNaturalLandscape;
+    private int cachedDuoBookTurns = 3;
+    private int gravityPhysicalRot = -1;
+    private final float[] lastGravity = new float[3];
+    private boolean hasLastGravity;
 
     MotionSensors(Context context, PanelLink link) {
         this.context = context;
         this.link = link;
+        duoGravityOrientation = Device.current(context) == Device.DUO;
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
@@ -81,12 +89,12 @@ final class MotionSensors implements SensorEventListener {
         handler = new Handler(thread.getLooper());
         light = new AmbientLight(manager, link, handler);
         displayListener = new DisplayManager.DisplayListener() {
-            @Override public void onDisplayAdded(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
-            @Override public void onDisplayRemoved(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
-            @Override public void onDisplayChanged(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
+            @Override public void onDisplayAdded(int id) { refreshDisplayStateOnHandler(); }
+            @Override public void onDisplayRemoved(int id) { refreshDisplayStateOnHandler(); }
+            @Override public void onDisplayChanged(int id) { refreshDisplayStateOnHandler(); }
         };
         if (displayManager != null) displayManager.registerDisplayListener(displayListener, handler);
-        post(() -> cachedPortraitRotation = readPortraitSensorRotation());
+        post(this::refreshDisplayStateOnHandler);
     }
 
     private Sensor first(int type, int otherwise) {
@@ -119,7 +127,7 @@ final class MotionSensors implements SensorEventListener {
             return;
         }
         if (sensor < 1 || sensor >= micros.length || micros[sensor] == us) return;
-        if (us != 0) cachedPortraitRotation = readPortraitSensorRotation();
+        if (us != 0) refreshDisplayStateOnHandler();
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
             if (us == 0) {
@@ -167,9 +175,13 @@ final class MotionSensors implements SensorEventListener {
             handler.removeCallbacks(pulseFollowup);
             reportOrientation = false;
             if (us != 0) {
-                // Display turns arrive directly. Only face-up/down needs the accelerometer.
-                if (gravity != null)
-                    manager.registerListener(orientation, gravity, Math.max(us, MotionAxes.IDLE_US), handler);
+                // Display turns arrive directly except on Duo (fixed landscape window, gravity-driven).
+                if (gravity != null) {
+                    int delayUs = duoGravityOrientation
+                            ? Math.min(Math.max(us, 50_000), 60_000)
+                            : Math.max(us, MotionAxes.IDLE_US);
+                    manager.registerListener(orientation, gravity, delayUs, handler);
+                }
                 if (pendingResync && displayOrientation != 1) {
                     // A resync was requested while ORIENTATION was still off; complete it now
                     // so SpringBoard observes portrait -> displayOrientation.
@@ -220,9 +232,29 @@ final class MotionSensors implements SensorEventListener {
         compassRotationAccuracy = SensorManager.SENSOR_STATUS_NO_CONTACT;
     }
 
-    /** Refresh cached portrait sensor rotation (e.g. when the activity moves between displays). */
+    /** Refresh cached portrait sensor rotation and Duo display state. */
     void refreshDisplayRotation() {
-        post(() -> cachedPortraitRotation = readPortraitSensorRotation());
+        post(this::refreshDisplayStateOnHandler);
+    }
+
+    private void refreshDisplayStateOnHandler() {
+        cachedPortraitRotation = readPortraitSensorRotation();
+        if (!duoGravityOrientation) return;
+        boolean unfolded = DuoDisplay.onUnfoldedScreen(context);
+        boolean natLand = DuoDisplay.naturalLandscape(context);
+        int book = DuoDisplay.bookTurns(context);
+        boolean unfoldedChanged = unfolded != cachedDuoUnfolded;
+        boolean changed = unfoldedChanged || natLand != cachedDuoNaturalLandscape || book != cachedDuoBookTurns;
+        cachedDuoUnfolded = unfolded;
+        cachedDuoNaturalLandscape = natLand;
+        cachedDuoBookTurns = book;
+        if (unfoldedChanged) {
+            // Wait for a fresh post-fold/post-unfold sample rather than applying pre-fold gravity.
+            gravityPhysicalRot = -1;
+            hasLastGravity = false;
+        } else if (changed && hasLastGravity && micros[ORIENTATION] != 0) {
+            applyGravityOrientation(System.nanoTime(), lastGravity, false);
+        }
     }
 
     /** All off: the link is gone (a new one says again what it wants). */
@@ -247,6 +279,8 @@ final class MotionSensors implements SensorEventListener {
         handler.removeCallbacks(pulseFollowup);
         java.util.Arrays.fill(micros, 0);
         flatOrientation = 0;
+        gravityPhysicalRot = -1;
+        hasLastGravity = false;
         pendingResync = false;
         reportOrientation = false;
     }
@@ -594,13 +628,8 @@ final class MotionSensors implements SensorEventListener {
     }
 
     private void setDisplayQuarterTurnsOnHandler(int q) {
-        int orient;
-        switch (q & 3) {
-            case 1:  orient = 3; break;  // LandscapeLeft (90 deg CCW)
-            case 2:  orient = 2; break;  // PortraitUpsideDown (180 deg)
-            case 3:  orient = 4; break;  // LandscapeRight (90 deg CW)
-            default: orient = 1; break;  // Portrait
-        }
+        if (duoGravityOrientation && gravity != null) return;
+        int orient = MotionAxes.uiDeviceOrientation(q);
         // A rotation reaches us again at layout. Replaying the old face-up/down
         // reading then can cancel the turn before iOS has laid out the app.
         if (orient == displayOrientation) return;
@@ -650,12 +679,55 @@ final class MotionSensors implements SensorEventListener {
         postDelayed(pulseFollowup, 200);
     }
 
+    private void applyGravityOrientation(long nanos, float[] values, boolean logChanges) {
+        int nextFlat = MotionAxes.flatFromGravity(values, G, flatOrientation);
+        int nextPhys = MotionAxes.physicalRotationFromGravity(values, G, gravityPhysicalRot);
+        int nextDisplay = displayOrientation;
+        if (nextPhys >= 0) {
+            int screenTurns = cachedDuoNaturalLandscape ? (nextPhys + 1) & 3 : nextPhys;
+            int devTurns = DuoTurns.deviceTurnsForPhysical(screenTurns, cachedDuoUnfolded, cachedDuoBookTurns);
+            nextDisplay = MotionAxes.uiDeviceOrientation(devTurns);
+        }
+        boolean flatChanged = nextFlat != flatOrientation;
+        boolean displayChanged = nextDisplay != displayOrientation;
+        boolean forced = reportOrientation;
+        gravityPhysicalRot = nextPhys;
+        if (!flatChanged && !displayChanged && !forced) return;
+        reportOrientation = false;
+        flatOrientation = nextFlat;
+        displayOrientation = nextDisplay;
+        if (displayChanged && logChanges) {
+            Log.i("iDroid", "duo gravity orientation=" + nextDisplay
+                    + " physRot=" + nextPhys
+                    + " unfolded=" + cachedDuoUnfolded
+                    + " natLand=" + cachedDuoNaturalLandscape
+                    + " book=" + cachedDuoBookTurns
+                    + " g=(" + Math.round(values[0] * 10f) / 10f
+                    + "," + Math.round(values[1] * 10f) / 10f
+                    + "," + Math.round(values[2] * 10f) / 10f + ")");
+        }
+        int cur = (!flatChanged && !displayChanged && held == displayOrientation) ? held : effectiveOrientation();
+        if (micros[ORIENTATION] != 0 && (cur != held || forced)) {
+            held = cur;
+            link.sensor(nanos, ORIENTATION, cur, 0, 0);
+        } else {
+            link.sensor(0, ORIENTATION, cur, 0, 1);
+        }
+    }
+
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
+            if (micros[ORIENTATION] == 0) return;
+            if (duoGravityOrientation) {
+                System.arraycopy(e.values, 0, lastGravity, 0, 3);
+                hasLastGravity = true;
+                long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+                applyGravityOrientation(nanos, e.values, true);
+                return;
+            }
             // Preserve UIDeviceOrientationFaceUp (5) and FaceDown (6) from gravity Z while
             // returning to Android's display-derived orientation (1..4) whenever upright.
-            if (micros[ORIENTATION] == 0) return;
             int nextFlat = MotionAxes.flatFromGravity(e.values, G, flatOrientation);
             boolean unchanged = nextFlat == flatOrientation;
             boolean forced = reportOrientation;

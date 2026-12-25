@@ -200,6 +200,7 @@ public class MainActivity extends Activity {
     private boolean watch;
     private WatchTimerWake timerWake;
     private boolean mac;
+    private boolean duo;
     private android.widget.FrameLayout macRoot;
     private int lastDensityDpi;
     private MacControls macControls;
@@ -436,6 +437,7 @@ public class MainActivity extends Activity {
         tv = device == Device.TV;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        duo = device == Device.DUO;
         phone = device == Device.PHONE;
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
@@ -821,7 +823,9 @@ public class MainActivity extends Activity {
      * iPad, Watch, and Mac guests preserve their existing right-edge Back behavior.
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
-        return Device.current(c).iphone()
+        Device d = Device.current(c);
+        if (d == Device.DUO && !DuoDisplay.onUnfoldedScreen(c)) return true;
+        return d.iphone()
                 && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
     }
 
@@ -1190,9 +1194,10 @@ public class MainActivity extends Activity {
 
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        if (duo) orientation = DuoDisplay.fixedLandscapeOrientation(this);
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
-            panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            panel.setPortraitLocked(!duo && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             int previous = getRequestedOrientation();
             setRequestedOrientation(orientation);
             android.view.Display display = currentDisplay();
@@ -1249,9 +1254,12 @@ public class MainActivity extends Activity {
      * panel or the outer one by itself as the phone opens or closes.
      */
     private void followDuoFold() {
-        if (link == null || Device.current(this) != Device.DUO) return;
+        if (link == null || !duo) return;
         tellDuoHinge();
+        link.refreshDisplayRotation();
         link.retellQuarterTurns();
+        syncRequestedOrientation();
+        if (panel != null) panel.refreshGestureExclusion();
     }
 
     private void tellDuoHinge() {

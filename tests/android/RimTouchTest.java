@@ -127,6 +127,48 @@ public final class RimTouchTest extends RimTouch {
         expect("", true);
         up(2);
         expect("d2@80:100,40 ", false);
+
+        // 2D horizontal rims (fixed-landscape Duo: iOS top/bottom edges sit on left/right).
+        begin(0, 90, 40, 500, 0, 500, 24, true);
+        if (move(0, 50, 500)) throw new AssertionError("left rim within slop");
+        expect("", true);
+        if (!move(0, 100, 500)) throw new AssertionError("left rim past slop");
+        expect("d0@90:0,500 ", false);
+        up(0);
+
+        begin(1, 100, 1670, 600, 1712, 600, 24, true);
+        if (!move(1, 1600, 600)) throw new AssertionError("right rim past slop");
+        expect("d1@100:1712,600 ", false);
+        up(1);
+
+        // Tap inside left/right rim band preserves exact (x, y).
+        begin(0, 110, 35, 420, 0, 420, 24, true);
+        expect("", true);
+        up(0);
+        expect("d0@110:35,420 ", false);
+        begin(0, 111, 1680, 430, 1712, 430, 24, true);
+        timeout();
+        expect("d0@111:1680,430 ", false);
+
+        // Corner band: swipe snaps both axes; tap, timeout, and second finger keep exact (x, y).
+        begin(0, 120, 1680, 1130, 1712, 1168, 24, true);
+        if (!move(0, 1620, 1080)) throw new AssertionError("corner swipe past slop");
+        expect("d0@120:1712,1168 ", false);
+        up(0);
+
+        begin(0, 121, 1680, 1130, 1712, 1168, 24, true);
+        up(0);
+        expect("d0@121:1680,1130 ", false);
+
+        begin(0, 122, 1680, 1130, 1712, 1168, 24, true);
+        timeout();
+        expect("d0@122:1680,1130 ", false);
+
+        begin(0, 123, 1680, 1130, 1712, 1168, 24, true);
+        begin(1, 124, 500, 500, 500, 500, 24, false);
+        expect("d0@123:1680,1130 d1@124:500,500 ", false);
+        up(0);
+        up(1);
     }
 
     public static void main(String[] args) {

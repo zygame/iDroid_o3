@@ -77,4 +77,23 @@ final class DuoTurns {
         if (!unfoldedScreen) return screenTurns & 3;
         return (screenTurns - bookTurns - 1) & 3;
     }
+
+    /**
+     * Whether a Duo host window's fixed landscape orientation should prefer reverse landscape
+     * (`ROTATION_270` on Xiaomi 18 Fold where book-open `bookTurns == 3`) so the unfolded inner
+     * panel aligns upright without a 180-degree flip.
+     */
+    static boolean prefersReverseLandscape(int bookTurns) {
+        return (bookTurns & 3) == 3;
+    }
+
+    /**
+     * The guest device's quarter turns for the physical screen orientation (`physicalScreenTurns`),
+     * matching `unfoldedScreen ? (pictureTurns(physicalScreenTurns, true, bookTurns) + 1) & 3 :
+     * physicalScreenTurns & 3`.
+     */
+    static int deviceTurnsForPhysical(int physicalScreenTurns, boolean unfoldedScreen, int bookTurns) {
+        if (!unfoldedScreen) return physicalScreenTurns & 3;
+        return (physicalScreenTurns - bookTurns) & 3;
+    }
 }

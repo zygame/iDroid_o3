@@ -104,6 +104,37 @@ final class MotionAxes {
     }
 
     /**
+     * Infers the physical display rotation (`ROTATION_*`) from raw accelerometer `(x, y, z)` in
+     * Android's `ROTATION_0` frame (with 1.5:1 hysteresis around 45° diagonals when `prevRot >= 0`).
+     * Returns `prevRot` when gravity is invalid, flat, or strongly perturbed by linear acceleration.
+     */
+    static int physicalRotationFromGravity(float[] v, float g, int prevRot) {
+        if (v == null || v.length < 3 || !(g > 0f)) return prevRot;
+        float x = v[0], y = v[1], z = v[2];
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) return prevRot;
+        float xy2 = x * x + y * y;
+        float total = xy2 + z * z;
+        if (total < 0.64f * g * g || total > 1.44f * g * g || xy2 <= 0.25f * total) return prevRot;
+        float ax = Math.abs(x), ay = Math.abs(y);
+        if (prevRot >= 0) {
+            if (ax > ay && ax <= 1.5f * ay) return prevRot;
+            if (ax <= ay && ay <= 1.5f * ax) return prevRot;
+        }
+        if (ax > ay) return x > 0f ? ROTATION_90 : ROTATION_270;
+        return y >= 0f ? ROTATION_0 : ROTATION_180;
+    }
+
+    /** Maps guest device quarter-turns (0..3) to UIDeviceOrientation (1..4). */
+    static int uiDeviceOrientation(int deviceTurns) {
+        switch (deviceTurns & 3) {
+            case 1:  return 3;  // LandscapeLeft (90 deg CCW)
+            case 2:  return 2;  // PortraitUpsideDown (180 deg)
+            case 3:  return 4;  // LandscapeRight (90 deg CW)
+            default: return 1;  // Portrait
+        }
+    }
+
+    /**
      * Converts a screen-frame attitude quaternion `enu` ([x, y, z, w] in Android's ENU world
      * frame: +X East, +Y North, +Z Up) into iOS's 9-axis compass reference frame `nwu`
      * ([x, y, z, w] in NWU: +X Magnetic North, +Y West, +Z Up): q_nwu = q_z(-90°) * q_enu.

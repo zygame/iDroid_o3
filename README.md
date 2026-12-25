@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`873056e7`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1512 · Duo 固定横屏窗口与重力单次旋转
+
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1512-o3` / `1512`），使用同一签名可直接覆盖升级 `1511`。
+- Duo 固定横屏宿主窗口：无论展开还是折叠，`Device.DUO` 的 Android `MainActivity` 一律固定在横屏（按 [`DuoTurns.prefersReverseLandscape`](app/src/dev/idroid/panel/DuoTurns.java) 选择反向横屏或标准横屏，避免小米 18 Fold 展开态额外 180° 翻转），且不再在 Duo 上设置 `portraitLocked`，消除 Android 窗口/SurfaceView 旋转动画与 `ASurfaceControl` 二次/三次旋转。
+- Android 16/17 大屏方向豁免：[`app/AndroidManifest.xml`](app/AndroidManifest.xml) 在 `<application>` 上添加 `android:appCategory="game"`，豁免 `targetSdkVersion="37"` 在 `sw600dp+` 大屏上对固定 `screenOrientation`/`setRequestedOrientation()` 的强制忽略（若小米 Game Turbo 因此弹出侧边栏，可在游戏加速设置中为 iDroid O3 单独关闭）。
+- 重力单次驱动 iOS 旋转：[`MotionAxes.physicalRotationFromGravity`](app/src/dev/idroid/panel/MotionAxes.java) 结合 [`DuoTurns.deviceTurnsForPhysical`](app/src/dev/idroid/panel/DuoTurns.java) 在 [`MotionSensors`](app/src/dev/idroid/panel/MotionSensors.java) 中以 50–60 ms 采样（约 16–20 Hz、1.5:1 迟滞防抖、保留平放面朝上/面朝下）直接驱动 iOS `UIDeviceOrientation`，并忽略固定横屏窗口触发的 `setDisplayQuarterTurns`；切换时输出 `duo gravity orientation=...` 单行日志便于真机核对传感器轴向。
+- 四边边缘手势适配：[`RimTouch`](app/src/dev/idroid/panel/RimTouch.java) 支持 X/Y 二维边缘吸附（保留 7 参兼容重载），[`PanelView.atRimX`](app/src/dev/idroid/panel/PanelView.java) 为 Duo 补充左右边缘手势带，确保固定横屏下处于屏幕左右侧的 iOS 顶部控制中心/通知中心与底部主屏幕横条仍可正常滑动；[`MainActivity.rightEdgeForwardsToIos`](app/src/dev/idroid/panel/MainActivity.java) 在折叠态固定横屏下始终将 Android 右侧手势转发给 iOS，避免物理顶部下拉控制中心被系统返回误判为 Home。
+
 ## O3 1511 · 上游合并、大屏零拷贝动态分辨率与相机/崩溃修复
 
 - 包名仍为 `dev.idroid.o3`（`0.12.0-1511-o3` / `1511`），使用同一签名可直接覆盖升级 `1510`。
@@ -129,9 +137,9 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 ## 测试 APK 打包说明
 
 - 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle、守护进程与 Mesa/PanVK 驱动 `.so` 同步自上游 `beta`（`873056e7`）。
-- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1511`）：
+- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1512`）：
   ```sh
-  VERSION_NAME="0.12.0-1511-o3" VERSION_CODE=1511 scripts/build-apk.sh
+  VERSION_NAME="0.12.0-1512-o3" VERSION_CODE=1512 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 

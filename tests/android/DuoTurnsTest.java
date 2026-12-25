@@ -64,5 +64,27 @@ public final class DuoTurnsTest {
         if (DuoTurns.pictureTurns(0, true, mixFold4) != 3) throw new AssertionError("MIX Fold 4 book");
         // Turned a quarter from that (rotation 1): the device on its side, the picture upright.
         if (DuoTurns.pictureTurns(1, true, mixFold4) != 0) throw new AssertionError("MIX Fold 4 turned");
+
+        // Fixed landscape preference: reverse landscape for bookTurns==3 (Xiaomi 18 Fold), normal otherwise.
+        if (!DuoTurns.prefersReverseLandscape(xiaomi18)) throw new AssertionError("Xiaomi 18 reverse landscape");
+        for (int book : new int[]{mixFold4, pixel10, pixelFold, zFold8}) {
+            if (DuoTurns.prefersReverseLandscape(book))
+                throw new AssertionError("unexpected reverse landscape for book=" + book);
+        }
+
+        // Physical screen turns -> guest device turns match pictureTurns + 1 (unfolded) or identity (folded).
+        for (int book : new int[]{xiaomi18, mixFold4, pixel10, pixelFold, zFold8}) {
+            for (int s = 0; s < 4; s++) {
+                if (DuoTurns.deviceTurnsForPhysical(s, false, book) != (s & 3))
+                    throw new AssertionError("folded deviceTurns book=" + book + " s=" + s);
+                int expected = (DuoTurns.pictureTurns(s, true, book) + 1) & 3;
+                if (DuoTurns.deviceTurnsForPhysical(s, true, book) != expected)
+                    throw new AssertionError("unfolded deviceTurns book=" + book + " s=" + s);
+            }
+        }
+        if (DuoTurns.deviceTurnsForPhysical(3, true, xiaomi18) != 0)
+            throw new AssertionError("Xiaomi 18 unfolded book-open");
+        if (DuoTurns.deviceTurnsForPhysical(2, true, xiaomi18) != 3)
+            throw new AssertionError("Xiaomi 18 unfolded 90deg CW");
     }
 }

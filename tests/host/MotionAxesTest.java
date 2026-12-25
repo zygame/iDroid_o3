@@ -757,9 +757,39 @@ public final class MotionAxesTest {
               "early rate change before first attitude preserves pending identity filter");
     }
 
+    private static void testPhysicalRotationFromGravity() {
+        check(MotionAxes.physicalRotationFromGravity(new float[]{0, G, 0}, G, -1) == MotionAxes.ROTATION_0
+                && MotionAxes.physicalRotationFromGravity(new float[]{G, 0, 0}, G, -1) == MotionAxes.ROTATION_90
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, -G, 0}, G, -1) == MotionAxes.ROTATION_180
+                && MotionAxes.physicalRotationFromGravity(new float[]{-G, 0, 0}, G, -1) == MotionAxes.ROTATION_270,
+                "cardinal gravity vectors map to physical rotations");
+        check(MotionAxes.physicalRotationFromGravity(new float[]{0, 0, G}, G, MotionAxes.ROTATION_270) == MotionAxes.ROTATION_270
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, 0, -G}, G, MotionAxes.ROTATION_90) == MotionAxes.ROTATION_90
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, 0.5f * G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_0
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, 1.5f * G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_0
+                && MotionAxes.physicalRotationFromGravity(new float[]{Float.NaN, G, 0}, G, MotionAxes.ROTATION_180) == MotionAxes.ROTATION_180
+                && MotionAxes.physicalRotationFromGravity(new float[]{Float.POSITIVE_INFINITY, 0, 0}, G, MotionAxes.ROTATION_90) == MotionAxes.ROTATION_90
+                && MotionAxes.physicalRotationFromGravity(null, G, MotionAxes.ROTATION_270) == MotionAxes.ROTATION_270
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, G}, G, MotionAxes.ROTATION_90) == MotionAxes.ROTATION_90,
+                "flat, outlier, invalid, and short vectors preserve prevRot");
+        check(MotionAxes.physicalRotationFromGravity(new float[]{0.707f * G, 0.707f * G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_0
+                && MotionAxes.physicalRotationFromGravity(new float[]{0.8f * G, 0.6f * G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_0
+                && MotionAxes.physicalRotationFromGravity(new float[]{0.866f * G, 0.5f * G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_90
+                && MotionAxes.physicalRotationFromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_0) == MotionAxes.ROTATION_180,
+                "1.5:1 hysteresis around diagonals and immediate 180 flip");
+        check(MotionAxes.uiDeviceOrientation(0) == 1
+                && MotionAxes.uiDeviceOrientation(1) == 3
+                && MotionAxes.uiDeviceOrientation(2) == 2
+                && MotionAxes.uiDeviceOrientation(3) == 4
+                && MotionAxes.uiDeviceOrientation(4) == 1
+                && MotionAxes.uiDeviceOrientation(-1) == 4,
+                "uiDeviceOrientation maps quarter-turns with wraparound");
+    }
+
     public static void main(String[] args) {
         testVectorRemap();
         testFlatFromGravity();
+        testPhysicalRotationFromGravity();
         testIdleSampling();
         testUserAcceleration();
         testIdleFlush();
