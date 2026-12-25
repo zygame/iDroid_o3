@@ -1,6 +1,6 @@
 # iDroid_o3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
-本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`873056e7`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
 ## O3 1511 · 上游合并、大屏零拷贝动态分辨率与相机/崩溃修复
 
@@ -57,26 +57,67 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 
 复现时打开相机至少 30 秒，再从安卓端导出日志。重点检查 `fwprep-job.log` 与本次启动的 `ikernel.log`。分享前请检查日志中的个人信息。
 
-- **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）
+## O3 1505 · 相机 Provider 证据与 Duo ISP 预热尝试
 
-## 优化补丁汇总（首批 7 个，1498–1502 增补见各 series）
+分支 `fix/xring-o3-1505`（`df7916bc`）：在 `ikernel` 记录相机 provider 加载证据（`92f64ed3`）；在 Duo 缓存按符号名定位并尝试跳过 ISP shader prewarm（`54345b29`）。
+
+## O3 1504 · DNS 分层定位与崩溃模块统计
+
+分支 `fix/xring-o3-1504`（`eb38a0f8`）：证明失效的 DNS 层并解除发布者锁卡死（`f22c03b4`）；在 `ikernel` 记录 guest 崩溃所在模块名并统计 `cameracaptured` 启停（`50d8dfcd`）。
+
+## O3 1503 · 上游合并、镜头筛选与无网络分层诊断
+
+分支 `fix/xring-o3-1503-full`（`9ff144c6`）：合并上游 `tiann/iDroid` `main`（`1c8632da`）；`fwprep` 按 board profile 仅配置匹配镜头并跳过不匹配镜头（`3cc840dd`）；无网络时按 en0 / libc / TCP / HTTPS 分层输出诊断（`4d246c40`）。
+
+## O3 1502 · GPU Whole-out 归因与 DNS/相机边界收敛
+
+提交 `b542c8f8`：新增 `reims-vgpu` whole-out 字节按阻塞原因与下次访问归因补丁；收紧 DNS 迁移边界（`a2df0471`）；相机显式选择 board profile 并记录全链路日志（`dbe4af3b`）。
+
+## O3 1501 · Duo 相机切片与独立 DNS 任务
+
+提交 `cfa58f34`：Duo 相机黑屏诊断并支持 `arm64e_x1` provider 切片（`68fb0d34`）；不依赖 `mDNSResponder` 注册 DNS 任务并记录 DNS 活动（`0e329177`）。
+
+## O3 1500 · Duo iPhone 入口补全与 GPU 补丁增补
+
+分支 `fix/xring-o3-1500`（`149514a9` / `32044396`）：赋予 iPhone Duo 完整 iPhone 硬件、面板、Sileo 与安全启动入口，按 root board profile 配置相机；GPU 新增跨 fence-update 延迟 whole-out 与队列内松散 image block 复用。
+
+## O3 1498 – 1499 · 真机诊断探针与池压力回收
+
+提交 `7203d79d`、`83801aee`：`1498` 新增 `diag1498` 诊断补丁定性 XRing O3 host import 内存类型不交；`1499` 新增跨 fence-wait 延迟 whole-out、池内存压力下回收 image reserves、大块优先排空松散块队列与 import usage 探针。
+
+## O3 1497 · 首批 GPU 优化与独立 O3 架构
+
+分支 `opt/xring-o3-perf`（`79f27c02`，基于 `fix/xring-o3-disjoint-image-memory-v2` `8ff203a2` 与 `bd568cee`）：适配分离图像/缓冲区内存类型与 program-scope 纹理/采样器参数绑定，并落地首批 7 个 XRing O3 GPU 优化补丁。
+
+- **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）→ 已合并至上游 `main`（`873056e7`）
+
+## 优化补丁汇总（共 16 个：`metal2vulkan` 9 个、`reims-vgpu` 7 个）
 
 ### `metal2vulkan`（[`gpu/patches/metal2vulkan/series`](gpu/patches/metal2vulkan/series)）
 
-| 补丁 | 解决的问题与改动 |
-| --- | --- |
-| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址。注：真机定性（1498/1499 探针）显示此驱动上 region buffer 的 host import 因内存类型不交（offered `0x2` 与 listed `0x4100`）结构性不可能，`rt-imports-refused` 仍全量拒绝、走拷贝回退；探针保留作回归监测。 |
-| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
-| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
-| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
+| 补丁 | 轮次 | 解决的问题与改动 |
+| --- | --- | --- |
+| [`Runtime-support-disjoint-image-and-buffer-memory-typ.patch`](gpu/patches/metal2vulkan/Runtime-support-disjoint-image-and-buffer-memory-typ.patch) | 基线 | 支持图像与缓冲区内存类型不交：回退 `Source::HeapOwn` 并为无法使用 buffer Private 类型的 `Bind::Pooled` 图像引入纯 `VkDeviceMemory` 16 MiB image-only 块池（含热备用块与延迟释放）。 |
+| [`AIR-bind-program-scope-textures-and-samplers-as-para.patch`](gpu/patches/metal2vulkan/AIR-bind-program-scope-textures-and-samplers-as-para.patch) | 基线 | 将 program-scope 纹理与采样器作为参数绑定。 |
+| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 1497 | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址。注：真机定性（1498/1499 探针）显示此驱动上 region buffer 的 host import 因内存类型不交（offered `0x2` 与 listed `0x4100`）结构性不可能，`rt-imports-refused` 仍全量拒绝、走拷贝回退；探针保留作回归监测。 |
+| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 1497 | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
+| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | 1497 | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
+| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | 1497 | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
+| [`Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch`](gpu/patches/metal2vulkan/Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch) | 1498 | 输出 import-gate（驱动、内存类型位图、别名探测原因）、raster-order 扩展选择（EXT vs ARM）与 image pool 分档快照（每 10s 或增长 64 MiB）。 |
+| [`Runtime-reclaim-image-reserves-under-held-pressure-d.patch`](gpu/patches/metal2vulkan/Runtime-reclaim-image-reserves-under-held-pressure-d.patch) | 1499 | 在 held 内存压力下立即回收空闲 image reserves（释放时不再保留新热备用），排空 `Loose::ImageBlock` 队列时优先释放大块并探测 import usage。 |
+| [`Runtime-reuse-queued-loose-image-blocks-for-placemen.patch`](gpu/patches/metal2vulkan/Runtime-reuse-queued-loose-image-blocks-for-placemen.patch) | 1500 | 分配前优先整块复用队列内同内存类型且冗余不超过 1/16（上限 1 MiB）的 `Loose::ImageBlock`，并统计 `large_reuse_*` 与 `loose_delay_*` 指标。 |
 
 ### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)）
 
-| 补丁 | 解决的问题与改动 |
-| --- | --- |
-| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
-| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
-| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
+| 补丁 | 轮次 | 解决的问题与改动 |
+| --- | --- | --- |
+| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 1497 | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
+| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | 1497 | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
+| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 1497 | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
+| [`diag1498-count-import-refusal-paths-and-whole-out-bl.patch`](gpu/patches/reims-vgpu/diag1498-count-import-refusal-paths-and-whole-out-bl.patch) | 1498 | 统计 host-pointer 导入拒绝路径与 whole-out 阻塞原因计数。 |
+| [`decode-defer-whole-out-across-fence-waits-narrow-blo.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-waits-narrow-blo.patch) | 1499 | 跨 fence wait 延迟 whole-out 回写，并按 block 收窄阻塞范围。 |
+| [`decode-defer-whole-out-across-fence-updates.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-updates.patch) | 1500 | 跨 fence update 继续延迟 whole-out 回写，减少中间全量回传。 |
+| [`diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch`](gpu/patches/reims-vgpu/diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch) | 1502 | 按阻塞原因与下一次访问类型归因 whole-out 回写字节数。 |
 
 ## 真机验证关注指标（`gpu-host.log`）
 
@@ -87,10 +128,10 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 
 ## 测试 APK 打包说明
 
-- 本分支 7 个优化补丁均在 Android host 端（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`），未改动 `guest/` 与 iOS 端 bundle。
-- 打包时若为浅克隆仓库，请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（基于 `e52fbb82` 测试包 `1496` 顺延，如 `1497`）：
+- 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle、守护进程与 Mesa/PanVK 驱动 `.so` 同步自上游 `beta`（`873056e7`）。
+- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1511`）：
   ```sh
-  VERSION_NAME="0.11.0-236-g79f27c02" VERSION_CODE=1497 scripts/build-apk.sh
+  VERSION_NAME="0.12.0-1511-o3" VERSION_CODE=1511 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 
