@@ -366,7 +366,7 @@ index d3920e18eecd2e1f39acf55fde3ffba52a1caba6..57f90710baf2cbb24f6c57497a2e9fbb
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f3d199f2b042a71c5175544c379f5ca2962c9f22..c4c204988c5c5af9b4ea4ffdd830f8917ab84df1 100644
+index 5e9be4d13da35089b8a8489989fc16929c3daabe..ae4aecc9878d5d50790f5d8f3797aed8b5812eda 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -3203,6 +3203,7 @@ impl Device {
@@ -388,7 +388,7 @@ index f3d199f2b042a71c5175544c379f5ca2962c9f22..c4c204988c5c5af9b4ea4ffdd830f891
              .then(|| transient_plan(core, &d, usage, &shape, &plan))
              .flatten();
          // Where the linear image with the feedback usage does not lie as the texture's bytes do,
-@@ -7321,6 +7324,17 @@ pub(crate) fn pick_image_pool_memory_type(
+@@ -7336,6 +7339,17 @@ pub(crate) fn pick_image_pool_memory_type(
      (local != 0).then(|| local.trailing_zeros())
  }
  
@@ -406,7 +406,7 @@ index f3d199f2b042a71c5175544c379f5ca2962c9f22..c4c204988c5c5af9b4ea4ffdd830f891
  /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
  /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
  /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
-@@ -13570,4 +13584,18 @@ mod explicit_in_block_tests {
+@@ -13585,4 +13599,18 @@ mod explicit_in_block_tests {
              None
          );
      }

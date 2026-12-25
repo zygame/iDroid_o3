@@ -15,10 +15,10 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  3 files changed, 33 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..73a9826cc1b5122c670002ac5d6998db356ae2c7 100644
+index 89937cd5c7a2206a830d3d4496878a338ee02ee5..2bef9b7817fea945d7fb93213d3a7cd91014db4e 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -3730,9 +3730,9 @@ impl Building {
+@@ -3732,9 +3732,9 @@ impl Building {
          if copies.is_empty() {
              return Ok(());
          }
@@ -32,7 +32,7 @@ index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..73a9826cc1b5122c670002ac5d6998db
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6657cb25637d14dda163e8cd367168a96d6ba46e..cfd6ef3226deab6c386cc3a4724c7afd2b6473d0 100644
+index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..24660296e9ba231e15d8ecf93b9960b7dd0c23cf 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -3984,7 +3984,7 @@ impl RenderCommandEncoder {

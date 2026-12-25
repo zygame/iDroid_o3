@@ -363,7 +363,10 @@ Sys send_video_surface(int fd, uint64_t arg) {
   if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
       !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
     return Sys::fail(d::EINVAL_);
+  // The app writes the pages itself, and does not stop where this process is killed.
+  if (!iosurface::keep(frame.id)) return Sys::fail(d::EINVAL_);
   auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
+  iosurface::let_go(frame.id);
   if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
   return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
 }
@@ -1114,11 +1117,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return host(bluetooth::open_endpoint(commands, lflags));
   }
-  // airplayd's display encoder has its own encoder-only device. Select mode 8
-  // before returning the socket. Camera capture nodes remain camera-only.
+  // airplayd's display encoder has its own encoder-only device. Select mode 11
+  // (low-latency real-time CarPlay/AirPlay AVC: BT.709, CBR, 30 fps operating rate,
+  // dynamic PTS) before returning the socket. Camera capture nodes remain camera-only.
   if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
     if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
-    return open_bridge(lflags, "camera.sock", 8);
+    return open_bridge(lflags, "camera.sock", 11);
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_screen_encoder(lflags);
@@ -3217,11 +3221,23 @@ static int sendfile_push(SendFile& f, iovec* iov, int count) {
   }
 }
 
+// Copy and validate a guest iovec array into host storage before passing it to host I/O.
+// Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
+static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
+  if (count <= 0 || count > max_count) return d::EINVAL_;
+  if (!copy_in(out, addr, static_cast<size_t>(count) * sizeof(iovec))) return d::EFAULT_;
+  for (int i = 0; i < count; ++i) {
+    uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
+    if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
+  }
+  return 0;
+}
+
 // sendfile(2)'s headers or trailers. As XNU's writev, no vectors is an error.
 static int sendfile_vectors(SendFile& f, uint64_t addr, int count) {
   if (count <= 0 || count > 1024) return d::EINVAL_;
   std::vector<iovec> iov(count);
-  if (!copy_in(iov.data(), addr, iov.size() * sizeof(iovec))) return d::EFAULT_;
+  if (int e = copy_guest_iovecs(addr, count, iov.data(), 1024)) return e;
   return sendfile_push(f, iov.data(), count);
 }
 
@@ -3321,18 +3337,6 @@ static bool takes_fd(int n) {
       return true;
     default: return false;
   }
-}
-
-// Copy and validate a guest iovec array into host storage before passing it to host I/O.
-// Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
-static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
-  if (count <= 0 || count > max_count) return d::EINVAL_;
-  if (!copy_in(out, addr, static_cast<size_t>(count) * sizeof(iovec))) return d::EFAULT_;
-  for (int i = 0; i < count; ++i) {
-    uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
-    if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
-  }
-  return 0;
 }
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
@@ -4389,6 +4393,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!proc::set_container(static_cast<int32_t>(args[0]), cpath)) return Sys::fail(d::ESRCH_);
         return Sys::ok();
       }
+      // With a yes, a program takes its temporary directory inside its container. The argument's
+      // shape is only known from an iOS guest, so the other systems keep the answer below.
+      if (strcmp(policy, "Sandbox") == 0 && call == 0x43 && identity::ios()) {
+        const int e = sandbox::container_expected(a[2]);
+        return e ? Sys::fail(e) : Sys::ok();
+      }
       if (strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
         // process enters a sandbox.
@@ -4408,9 +4418,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
+          // "file-test-existence" is a known path-filtered operation that resolves a path
+          // against the subject's policy, with /Applications restricted for containerized
+          // non-root iOS apps in the sandbox evaluator. Callers that invoke the raw
+          // __mac_syscall("Sandbox", 2, ...) directly, such as Microsoft Authenticator's
+          // +[AZFaceAnalyzerCreateOptions load] probing /Applications/Cydia.app/Cydia, expect
+          // a denied /Applications probe to surface as an error from the mac syscall rather
+          // than result=1; other denied operations and paths keep the result-word convention.
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
-          if (is_read || is_write) {
+          const bool is_test_existence = strcmp(op, "file-test-existence") == 0;
+          if (is_read || is_write || is_test_existence) {
             uint64_t extra[2] = {};
             if (copy_in(extra, a[2] + sizeof args, sizeof extra) &&
                 (extra[0] & 0xffu) == 1 /*SANDBOX_FILTER_PATH*/ && extra[1]) {
@@ -4419,11 +4437,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                 char hp[path::kMax], canon[path::kMax];
                 const char* target = gpth;
                 if (path::resolve(gpth, true, hp, canon) == 0 && canon[0] == '/') target = canon;
-                switch (sandbox::check_path_for_pid(target_pid, target, is_write)) {
+                // The sandbox evaluator normalizes its input before applying policy. For
+                // existence probes, use the same normalized path to select the syscall
+                // response so a failed resolution (e.g. /missing/../Applications/example)
+                // cannot disagree with the evaluator. Read/write probes keep their existing
+                // path handling.
+                char norm[sandbox::kMaxSubjectLen];
+                const char* decision_path = target;
+                if (is_test_existence && sandbox::normalize_guest_path(target, norm, sizeof norm))
+                  decision_path = norm;
+                const sandbox::CheckResult sb_check = sandbox::check_path_for_pid(
+                    target_pid, decision_path, is_write, is_test_existence && identity::ios());
+                switch (sb_check) {
                   case sandbox::CheckResult::kAllow:
                     result = 0;
                     break;
                   case sandbox::CheckResult::kDeny:
+                    if (is_test_existence && sandbox::is_app_sandbox_probe_path(decision_path)) {
+                      return Sys::fail(d::EPERM_);
+                    }
                     result = 1;
                     break;
                   case sandbox::CheckResult::kNoSuchProcess:
@@ -4651,8 +4683,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         case qos_nice::kCtlSetSelf: {  // 0x100: (priority, voucher, flags)
           const auto act = qos_nice::decode_bsdthread_set_self(a[1], a[3]);
+          if (!act.err && (act.update_qos || act.clear_rt)) threads::qos_nice_set_self(act);
+          int voucher_err = 0;
+          if (a[3] & qos_nice::kSetSelfVoucherFlag) {
+            uint64_t key = 0;
+            if (c.th) {
+              key = __atomic_load_n(&c.th->thread_port_key, __ATOMIC_ACQUIRE);
+              if (!key && c.th->thread_port) {
+                key = ipc::kobject_key(c.th->thread_port, mig::Kobj::kThread);
+                if (key) __atomic_store_n(&c.th->thread_port_key, key, __ATOMIC_RELEASE);
+              }
+            }
+            if (ipc::thread_set_voucher_by_key(key, static_cast<uint32_t>(a[2])) != 0)
+              voucher_err = d::ENOENT_;
+          }
+          if (act.err && voucher_err) return Sys::fail(d::EBADMSG_);
           if (act.err) return Sys::fail(act.err);
-          if (act.update_qos || act.clear_rt) threads::qos_nice_set_self(act);
+          if (voucher_err) return Sys::fail(voucher_err);
           return Sys::ok();
         }
         default:

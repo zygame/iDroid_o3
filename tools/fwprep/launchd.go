@@ -704,8 +704,8 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
-	// without them, whatever happens after this. (They are built for the phone's system.)
-	if !watch && !tv {
+	// without them, whatever happens after this.
+	if !watch {
 		lds, ok := doc["LaunchDaemons"].(map[string]any)
 		if !ok {
 			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
@@ -722,7 +722,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeLaunchdCache(cachePath, out); err != nil {
 		return err
 	}
-	if !watch && !tv {
+	if !watch {
 		// The own stamp is written only for a cache read back from disk with the DNS
 		// job and its service ownership as ownJobs left them; a cache that cannot be
 		// verified, or a stamp that cannot be written, leaves the next run to retry
@@ -946,6 +946,7 @@ func cellularJob() map[string]any {
 }
 
 func ownJobsStamp(root string, st os.FileInfo) string {
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
 	dns, _ := dnsBinaryInstalled(root)
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
 	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
@@ -953,16 +954,16 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dns, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s inst=%t dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, instErr == nil, dns, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
-	if isWatch(root) || isTV(root) {
-		return nil // iDroid's daemons are built for the phone's system
+	if isWatch(root) {
+		return nil // watchOS has no iDroid daemons
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -1030,9 +1031,9 @@ func ensureOwnJobs(root string) error {
 }
 
 // verifyOwnJobsCache re-reads a written cache and checks the jobs the own stamp
-// vouches for: the installer as defined, and the DNS job present exactly as defined
-// with sole ownership of its service while its binary is installed, absent (with no
-// duplicate ownership left behind) while it is not.
+// vouches for: the installer as defined (optional on tvOS unless its binary is staged),
+// and the DNS job present exactly as defined with sole ownership of its service while
+// its binary is installed, absent (with no duplicate ownership left behind) while it is not.
 func verifyOwnJobsCache(root, cachePath string) error {
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -1046,8 +1047,13 @@ func verifyOwnJobsCache(root, cachePath string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist read back has no LaunchDaemons")
 	}
-	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
-		return fmt.Errorf("launchd.plist read back has no installer job as defined")
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+	if instErr == nil || !isTV(root) {
+		if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
+			return fmt.Errorf("launchd.plist read back has no installer job as defined")
+		}
+	} else if lds[installerJobKey] != nil {
+		return fmt.Errorf("launchd.plist read back has installer job without idroid-installd on tvOS")
 	}
 	installed, err := dnsBinaryInstalled(root)
 	if err != nil {
@@ -1201,9 +1207,21 @@ func ownJobs(root string, lds map[string]any) (bool, error) {
 		return false, fmt.Errorf("stat idroid-location: %w", locErr)
 	}
 
-	want := installerJob()
-	changed := !reflect.DeepEqual(lds[installerJobKey], want)
-	lds[installerJobKey] = want
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+	if instErr != nil && !os.IsNotExist(instErr) {
+		return false, fmt.Errorf("stat idroid-installd: %w", instErr)
+	}
+	changed := false
+	if instErr == nil || !isTV(root) {
+		want := installerJob()
+		if !reflect.DeepEqual(lds[installerJobKey], want) {
+			changed = true
+		}
+		lds[installerJobKey] = want
+	} else if lds[installerJobKey] != nil {
+		delete(lds, installerJobKey)
+		changed = true
+	}
 	if installed {
 		job := dnsJob()
 		_, declared := services[dnsService]
@@ -1295,13 +1313,17 @@ func jobCmd(args []string) (result error) {
 	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
 	}
-	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
+	// The TV has no phone helpers, IPA migration or phone-specific cache updates,
+	// but registers idroid-installd when GuestFiles has staged it.
 	if isTV(*root) {
 		clearSetAside(*root)
 		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), false); err != nil {
 			return err
 		}
 		if err := pruneLaunchdCache(*root); err != nil {
+			return err
+		}
+		if err := ensureOwnJobs(*root); err != nil {
 			return err
 		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
@@ -1334,8 +1356,8 @@ func jobCmd(args []string) (result error) {
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
 		}
-		if err := ensureMacPictures(*root); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
+		if err := ensureMacHomeDirectories(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS home directories: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
@@ -1346,6 +1368,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := refreshMacClickToShowDesktop(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot turn off click to show the desktop: %v\n", err)
+		}
+		if err := ensureMacLinearWindowServerSurfaces(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set the WindowServer surface default: %v\n", err)
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
@@ -1465,9 +1490,13 @@ func jobCmd(args []string) (result error) {
 	if len(restored) > 0 {
 		if err := syncRestoredJobs(*root, restored); err != nil {
 			if phone {
-				return fmt.Errorf("restore optional firmware jobs: %w", err)
+				// CarPlay is on by default: without its jobs the rest of a boot's
+				// preparation still runs, and the app leaves CarPlay out of this one.
+				restoreErr := fmt.Errorf("restore optional firmware jobs: %w", err)
+				defer func() { result = errors.Join(restoreErr, result) }()
+			} else {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 			}
-			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
 		}
 	}
 	// After the cache is whole: a package's job must not keep the system's from being made.

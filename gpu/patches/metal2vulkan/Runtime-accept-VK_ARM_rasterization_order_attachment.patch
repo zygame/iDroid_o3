@@ -14,10 +14,10 @@ Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
  2 files changed, 88 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d33b98634 100644
+index 4d021f2924f96139b81c9053fdd953e5280b1f13..b865baec2e11718492c9e70e4488f737f689b857 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -266,6 +266,23 @@ const _: () = {
+@@ -265,6 +265,23 @@ const _: () = {
  pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
      &[ash::ext::rasterization_order_attachment_access::NAME];
  
@@ -41,7 +41,7 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d
  /// The device extension of a sampler's border colour through a view's component mapping
  /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
  /// which no feature is enabled: device creation enables both, with the border swizzle's two
-@@ -415,7 +432,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+@@ -414,7 +431,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
          Some(VkExtension::KhrMaintenance8)
      } else if name == ash::ext::line_rasterization::NAME {
          Some(VkExtension::ExtLineRasterization)
@@ -52,7 +52,7 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d
          Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
      } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
          Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
-@@ -1958,7 +1977,7 @@ unsafe fn query(
+@@ -1961,7 +1980,7 @@ unsafe fn query(
          let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
          let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
              || listed(ash::ext::vertex_attribute_divisor::NAME);
@@ -61,7 +61,7 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d
          let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
          let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
          let fault_listed = listed(ash::ext::device_fault::NAME);
-@@ -2264,8 +2283,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2266,8 +2285,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
      // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
      // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
      // cannot take input usage.
@@ -72,7 +72,7 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d
          && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if raster_order {
          for feature in RASTER_ORDER {
-@@ -2360,7 +2380,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2362,7 +2382,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
                      .filter(|&&extension| listed(extension)),
              )
              .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
@@ -82,10 +82,10 @@ index 541b1c9770bd6aeb285dfd842a420615193bf8de..39514308d41bf61a5b206721634b773d
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 5066d6497c784dfef9f28c8140fc368e518c2baf..301bd6719c99f725c4085e6abcf86b3b1134cbef 100644
+index b364bede2fba4667870fe61de528b03e66357d6b..b0b2aaf78478571cc522d233bd59fed0a3dff03e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -3600,3 +3600,67 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+@@ -3606,3 +3606,67 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
          .extensions
          .contains(&ash::ext::shader_tile_image::NAME));
  }

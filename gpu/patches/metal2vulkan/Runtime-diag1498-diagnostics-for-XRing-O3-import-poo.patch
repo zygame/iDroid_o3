@@ -340,10 +340,10 @@ index 0000000000000000000000000000000000000000..9ed5f9fa0a28bdc2ac93cab83928a2d3
 +    );
 +}
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 39514308d41bf61a5b206721634b773d33b98634..edd6097b21d301993c5c35c9ebf15d5d839c1bce 100644
+index b865baec2e11718492c9e70e4488f737f689b857..4834eed890250b5e3b560e982b43e4785b05fb9c 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -2292,6 +2292,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2294,6 +2294,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -352,7 +352,7 @@ index 39514308d41bf61a5b206721634b773d33b98634..edd6097b21d301993c5c35c9ebf15d5d
 +    // `rasterizationOrder*` features, and the tile-image and feedback-loop sub-conditions.
 +    eprintln!(
 +        "diag1498 floor feedback_loop={feedback_loop} tile_image_color_read={tile_image_color_read} raster_order={raster_order} render_pass_inputs={} raster_ext_listed_ext={} raster_ext_listed_arm={} raster_ext_chosen={:?} raster_feat_raw_color={} raster_feat_raw_depth={} raster_feat_raw_stencil={} tile_ext_listed={} tile_feat_raw_color={} tile_feat_raw_depth={} tile_feat_raw_stencil={} tile_coherent_read_accelerated={} feedback_ext_listed_layout={} feedback_ext_listed_dynamic={} feedback_ext_listed_local_read={} feedback_feat_raw_layout={} feedback_feat_raw_dynamic={} feedback_feat_raw_local_read={}",
-+        !feedback_loop || (raster_order && !tile_image_color_read),
++        !tile_image_color_read && (!feedback_loop || raster_order),
 +        listed(ash::ext::rasterization_order_attachment_access::NAME),
 +        listed(RASTER_ORDER_ARM_NAME),
 +        raster_order_ext.map(|name| name.to_string_lossy().into_owned()),
