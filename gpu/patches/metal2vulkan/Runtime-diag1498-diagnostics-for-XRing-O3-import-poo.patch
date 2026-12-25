@@ -340,7 +340,7 @@ index 0000000000000000000000000000000000000000..9ed5f9fa0a28bdc2ac93cab83928a2d3
 +    );
 +}
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index c07d6e1940a9a33530c95649ea240712a7211db1..c2c8c5c5ec43c1ac0503d0359ea6aefbca9aebb5 100644
+index 39514308d41bf61a5b206721634b773d33b98634..edd6097b21d301993c5c35c9ebf15d5d839c1bce 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -2292,6 +2292,38 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
