@@ -60,3 +60,5 @@ diag1498-count-import-refusal-paths-and-whole-out-bl.patch
 decode-defer-whole-out-across-fence-waits-narrow-blo.patch
 decode-defer-whole-out-across-fence-updates.patch
 diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch
+os-graphics-c-support-direct-dma-buf-backing-for-reg.patch
+os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch

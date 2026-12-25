@@ -98,6 +98,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final boolean watch;
     private final boolean mac;
     private final boolean duo;  // an iPhone Duo's (DuoDisplay)
+    private boolean duoFixedLandscape;
     private int[] duoPanel;     // guarded by lock: the Duo's panel the screen in use shows (DuoDisplay.shown)
     private long otherPanelSince;  // guarded by lock: since when the other panel's pictures alone come; 0: not
     private Bitmap otherFrame;     // guarded by lock: the other panel's last picture, kept through the grace
@@ -394,6 +395,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
         duo = device == Device.DUO;
+        duoFixedLandscape = duo && DuoDisplay.lockLandscape(context);
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
@@ -543,6 +545,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (portraitLocked == locked) return;
         cancelTouches();
         portraitLocked = locked;
+        syncRotation();
+    }
+
+    void setDuoFixedLandscape(boolean enabled) {
+        if (duoFixedLandscape == enabled) return;
+        duoFixedLandscape = enabled;
         syncRotation();
     }
 
@@ -2969,7 +2977,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     int f = slots.fingerOf(e.getPointerId(i), true);
                     if (f >= 0) {
                         float sx = e.getX(i), sy = e.getY(i);
-                        rim.begin(f, timeOf(e), sx, sy, duo ? atRimX(sx) : sx, atRim(sy),
+                        rim.begin(f, timeOf(e), sx, sy, duoFixedLandscape ? atRimX(sx) : sx, atRim(sy),
                                 ViewConfiguration.get(getContext()).getScaledTouchSlop(), slots.alone(f));
                     }
                 }

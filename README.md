@@ -1,6 +1,29 @@
 # iDroid_o3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
-本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`873056e7`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+
+## O3 1513 · 浏览器性能优化、dma-buf 零拷贝、横屏锁定开关与相机诊断
+
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1513-o3` / `1513`），使用同一签名可直接覆盖升级 `1512`。
+- 浏览器性能与内存优化（合入上游 `61fc6a95` 及以下未合入 PR，**不含 `#4927`**）：
+  - **已合入上游的 PR**：
+    - `#4870`（作者：Arlia Étoile / [`@Arlia-Etoile`](https://github.com/Arlia-Etoile)）：启动 WebKit 时不再提前缺页调入 512 MB JIT 内存。
+    - `#4820`（作者：Xingjian Zhang / [`@THUzxj`](https://github.com/THUzxj)）：进程结束时及时归还其持有的 IOSurface 引用。
+    - `#4928`（作者：[`@MMMHT`](https://github.com/MMMHT)）：在无 `feedback_loop` 时允许使用 coherent `VK_EXT_shader_tile_image`（消除 Mali r56p0 上大量 shadow copy）。
+    - `#4797`（作者：Lancy / [`@lancy69`](https://github.com/lancy69)）：guest 区域满时回收空闲 command queue 缓冲区。
+    - `#4580`（作者：[`@TeslaZY`](https://github.com/TeslaZY)）：规避某一 Mali r56p0 驱动版本上的黑条渲染问题。
+    - `#4899`（作者：王克斌 / [`@wkbin`](https://github.com/wkbin)）：快速淘汰被取代的带事件交换帧，并将隐藏呈现节流至 100 ms。
+    - `#4816`（作者：[`@KingBright`](https://github.com/KingBright)）：修复长时间前台会话后侧边返回手势失效。
+    - `#4971`（作者：Arlia Étoile / [`@Arlia-Etoile`](https://github.com/Arlia-Etoile)）：让 iOS 画面自适应手机屏幕与挖孔区域。
+    - `#4714`（作者：未央摩卡 / [`@zzdwymk`](https://github.com/zzdwymk)）：支持 60 fps Camera2 视频采集。
+  - **移植的上游 Open PR**：
+    - `#5020`（作者：Arlia Étoile / [`@Arlia-Etoile`](https://github.com/Arlia-Etoile)）：在 Arm 驱动上回收已满 command pool 的内存。
+    - `#4871`（作者：Arlia Étoile / [`@Arlia-Etoile`](https://github.com/Arlia-Etoile)）：内存吃紧时优先回收已挂起应用，并设置 `/proc/<pid>/oom_score_adj`（保留 O3 的 `sample_camera` 诊断）。
+    - `#4001` / `#4000`（作者：hiviki / [`@burugou05-wq`](https://github.com/burugou05-wq)）：改用 `vkCreateBuffer` + `vkGetBufferMemoryRequirements` 查询外部缓冲区需求、支持对齐填充的 dma-buf 导入，并由 `/dev/dma_heap/system` 为 GPU region block 分配 dma-buf。针对玄戒 O3 Mali r56p0 适配了 non-coherent cached dma-buf 导入与启动时双向 flush/invalidate 别名一致性探测（探测失败自动回退 memfd），并增加 `has_registered_dma_buf` 快路径绕过必败的 host-pointer 导入；`RUNTIME_VERSION` 升至 `2716`。
+- Duo 固定横屏开关：在「显示」设置中新增「锁定宿主窗口为横屏」（`settings_duo_lock_landscape`，默认开启，支持实时切换），开启时维持 `1512` 的固定横屏窗口 + 重力单次旋转 + 左侧边缘手势转发；关闭时实时切回系统窗口旋转与 `displayQuarterTurns`。
+- 相机黑屏定向诊断：[`tools/fwprep/camera.go`](tools/fwprep/camera.go) 输出 `System/Library/MediaCapture` 与板级 `CMCapture` 目录清单及跳过设备的顶层键；[`kernel/bsd.cpp`](kernel/bsd.cpp) 与 [`kernel/iokit.cpp`](kernel/iokit.cpp) 增加 `cameracaptured` 对相机相关路径（限额 64 条）及 `AppleCamera` 通知/属性/打开/方法的限量追踪。
+- Guest 组件同步：iOS/macOS guest bundle 与守护进程已从上游 `beta`（`3b16fdf4`）同步。
+- 说明：上游 PR 致谢名单依据 GitHub PR 记录核对；本版**未**包含 `#4927`。
 
 ## O3 1512 · Duo 固定横屏窗口与重力单次旋转
 
@@ -114,6 +137,8 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 | [`Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch`](gpu/patches/metal2vulkan/Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch) | 1498 | 输出 import-gate（驱动、内存类型位图、别名探测原因）、raster-order 扩展选择（EXT vs ARM）与 image pool 分档快照（每 10s 或增长 64 MiB）。 |
 | [`Runtime-reclaim-image-reserves-under-held-pressure-d.patch`](gpu/patches/metal2vulkan/Runtime-reclaim-image-reserves-under-held-pressure-d.patch) | 1499 | 在 held 内存压力下立即回收空闲 image reserves（释放时不再保留新热备用），排空 `Loose::ImageBlock` 队列时优先释放大块并探测 import usage。 |
 | [`Runtime-reuse-queued-loose-image-blocks-for-placemen.patch`](gpu/patches/metal2vulkan/Runtime-reuse-queued-loose-image-blocks-for-placemen.patch) | 1500 | 分配前优先整块复用队列内同内存类型且冗余不超过 1/16（上限 1 MiB）的 `Loose::ImageBlock`，并统计 `large_reuse_*` 与 `loose_delay_*` 指标。 |
+| [`Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch`](gpu/patches/metal2vulkan/Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch) | 1513 | 上游 PR `#5020`（作者：Arlia Étoile / `@Arlia-Etoile`）：在 Arm 驱动上释放已满 command pool 的内存。 |
+| [`Runtime-query-external-buffer-requirements-via-vkCre.patch`](gpu/patches/metal2vulkan/Runtime-query-external-buffer-requirements-via-vkCre.patch) | 1513 | 改编自上游 PR `#4001` / `#4000`（作者：hiviki / `@burugou05-wq`）：改用 `vkCreateBuffer` 查询外部缓冲区需求、支持对齐填充的 dma-buf 导入，补充 O3 Mali r56p0 non-coherent cached dma-buf 导入与别名探测，`RUNTIME_VERSION` 升至 `2716`。 |
 
 ### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)）
 
@@ -126,6 +151,8 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 | [`decode-defer-whole-out-across-fence-waits-narrow-blo.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-waits-narrow-blo.patch) | 1499 | 跨 fence wait 延迟 whole-out 回写，并按 block 收窄阻塞范围。 |
 | [`decode-defer-whole-out-across-fence-updates.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-updates.patch) | 1500 | 跨 fence update 继续延迟 whole-out 回写，减少中间全量回传。 |
 | [`diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch`](gpu/patches/reims-vgpu/diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch) | 1502 | 按阻塞原因与下一次访问类型归因 whole-out 回写字节数。 |
+| [`os-graphics-c-support-direct-dma-buf-backing-for-reg.patch`](gpu/patches/reims-vgpu/os-graphics-c-support-direct-dma-buf-backing-for-reg.patch) | 1513 | 上游 PR `#4001`（作者：hiviki / `@burugou05-wq`）：支持为 region block 直接注册 dma-buf 并绕过 `/dev/udmabuf`。 |
+| [`os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch`](gpu/patches/reims-vgpu/os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch) | 1513 | 配合 O3 补充 `rvg_graphics_device_probe_dma_buf`、`has_registered_dma_buf` 快路径与 `made_import` 非一致导入追踪。 |
 
 ## 真机验证关注指标（`gpu-host.log`）
 
@@ -136,10 +163,10 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 
 ## 测试 APK 打包说明
 
-- 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle、守护进程与 Mesa/PanVK 驱动 `.so` 同步自上游 `beta`（`873056e7`）。
-- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1512`）：
+- 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle 与守护进程同步自上游 `beta`（`3b16fdf4`），Mesa/PanVK 驱动 `.so` 保持自上游 `beta`（`873056e7`）。
+- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1513`）：
   ```sh
-  VERSION_NAME="0.12.0-1512-o3" VERSION_CODE=1512 scripts/build-apk.sh
+  VERSION_NAME="0.12.0-1513-o3" VERSION_CODE=1513 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 

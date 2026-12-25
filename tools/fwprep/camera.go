@@ -243,6 +243,8 @@ func cameraCmd(args []string) error {
 	path := choice.path
 	rel := func(p string) string { return strings.TrimPrefix(p, root+"/") }
 	cameraLogf("profile selected %s (%s)", rel(path), choice.reason)
+	logCameraDir("dir System/Library/MediaCapture", filepath.Join(root, "System/Library/MediaCapture"))
+	logCameraDir("dir "+rel(filepath.Dir(path)), filepath.Dir(path))
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	fromOriginal := err == nil
@@ -363,6 +365,29 @@ func cameraCmd(args []string) error {
 	cameraLogf("profile %s configured (streams above), provider %d bytes installed, services published",
 		rel(path), len(module))
 	return nil
+}
+
+func logCameraDir(label, dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		cameraLogf("%s: unreadable (%v)", label, err)
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	note := ""
+	if len(names) > 32 {
+		note = fmt.Sprintf(", ... (+%d more)", len(names)-32)
+		names = names[:32]
+	}
+	cameraLogf("%s: [%s%s]", label, strings.Join(names, ", "), note)
 }
 
 // providerSlices names the Mach-O slices of the camera provider by CPU
@@ -578,9 +603,19 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 				multi, _ := device["MultiStream"].(map[string]any)
 				presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
 				fig, _ := multi["FigCaptureStreamFormats"].(map[string]any)
+				keys := make([]string, 0, len(device))
+				for k := range device {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				keyNote := ""
+				if len(keys) > 32 {
+					keyNote = fmt.Sprintf(", ... (+%d more)", len(keys)-32)
+					keys = keys[:32]
+				}
 				cameraLogf("device %q: skipped, no lens mapping for this uniqueName "+
-					"(%d session presets, %d FigCaptureStreamFormats in this profile)",
-					unique, len(presets), len(fig))
+					"(%d session presets, %d FigCaptureStreamFormats in this profile, keys=[%s%s])",
+					unique, len(presets), len(fig), strings.Join(keys, ", "), keyNote)
 			case seen[name]:
 				cameraLogf("device %q: skipped, %q already has a stream", unique, name)
 			default:

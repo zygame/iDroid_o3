@@ -18,7 +18,17 @@ import android.view.Display;
  */
 final class DuoDisplay {
     static final int[] OUTER = {1398, 2034}, INNER = {2007, 2853};
+    static final String LOCK_LANDSCAPE = "duo-lock-landscape";
     private DuoDisplay() {}
+
+    /** Whether the Duo host Android window stays locked to landscape (default on). */
+    static boolean lockLandscape(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(LOCK_LANDSCAPE, true);
+    }
+
+    static void setLockLandscape(Context c, boolean enabled) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(LOCK_LANDSCAPE, enabled).apply();
+    }
 
     /** Whether the screen in use is the unfolded one (DuoTurns.unfoldedScreen). */
     static boolean onUnfoldedScreen(Context c) {

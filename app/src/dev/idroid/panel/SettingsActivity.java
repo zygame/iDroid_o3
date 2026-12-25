@@ -860,6 +860,8 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
         else if (titleRes == R.string.settings_lock_screen) summaryRes = R.string.settings_lock_screen_detail;
+        else if (titleRes == R.string.settings_duo_lock_landscape)
+            summaryRes = R.string.settings_duo_lock_landscape_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
@@ -1095,6 +1097,11 @@ public final class SettingsActivity extends Activity {
         if (iphone) {
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
+        }
+        if (current == Device.DUO) {
+            indexSetting(R.string.settings_duo_lock_landscape,
+                    "duo fold landscape rotation lock gravity 横屏 锁定 旋转 重力", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
         }
         if (current == Device.MAC) {
@@ -1651,6 +1658,12 @@ public final class SettingsActivity extends Activity {
                     panelPrefs.getBoolean(LockScreen.LOCK_PREF, false),
                     (button, checked) -> panelPrefs.edit()
                             .putBoolean(LockScreen.LOCK_PREF, checked).apply());
+        }
+        if (current == Device.DUO) {
+            ui.switchRow(group(null), getString(R.string.settings_duo_lock_landscape),
+                    getString(R.string.settings_duo_lock_landscape_detail),
+                    DuoDisplay.lockLandscape(this),
+                    (button, checked) -> DuoDisplay.setLockLandscape(this, checked));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);

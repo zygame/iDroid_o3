@@ -6643,6 +6643,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const auto* cls = m.get("IOProviderClass");
         if (noted.fetch_add(1, std::memory_order_relaxed) < 48)
           logf("ikernel: camera IOKit %.48s %.80s found %zu", type.c_str(), cls ? cls->s.c_str() : "-", found.size());
+        if (cls && cls->s == "AppleCamera") {
+          static std::atomic<unsigned> apple_cam_noted{0};
+          if (apple_cam_noted.fetch_add(1, std::memory_order_relaxed) < 16)
+            logf("ikernel: camera AppleCamera notif %.48s %.200s -> %zu", type.c_str(), describe(m).c_str(), found.size());
+        }
       }
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       size_t index = g_iters.add(std::move(found));
@@ -6787,6 +6792,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Value* v = node_properties(node, snapshot, &object_generation,
                                        nm == "PerformanceStatistics")
                            .get(nm.c_str());
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[node], "AppleCamera")) {
+        static std::atomic<unsigned> cam_props{0};
+        if (cam_props.fetch_add(1, std::memory_order_relaxed) < 64)
+          logf("ikernel: camera AppleCamera prop_bytes %.80s -> %s", nm.c_str(), v ? "found" : "missing");
+      }
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -6841,6 +6851,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[node], "AppleCamera")) {
+        static std::atomic<unsigned> cam_props{0};
+        if (cam_props.fetch_add(1, std::memory_order_relaxed) < 64)
+          logf("ikernel: camera AppleCamera prop %.80s -> %s", nm.c_str(), v ? "found" : "missing");
+      }
       if (!v) { out.ret = kIOReturnNotFound; return true; }
       std::vector<uint8_t> bytes;
       if (rq.id == 2805 || rq.id == 2855) {
@@ -7093,6 +7108,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[node], "AppleCamera")) {
+        static std::atomic<unsigned> cam_opens{0};
+        if (cam_opens.fetch_add(1, std::memory_order_relaxed) < 32)
+          logf("ikernel: camera AppleCamera open %.80s type %u", g_nodes[node].cls.c_str(), type);
+      }
       if (g_nodes[node].cls == "IOMobileFramebufferShim" || g_nodes[node].name == "angle")
         ILOG(kMissing, "iokit: %s opened (type %u) by pid %d", g_nodes[node].name.c_str(), type, getpid());
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
@@ -7289,6 +7309,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Connection& cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
+      if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[cn.node], "AppleCamera")) {
+        static std::atomic<unsigned> cam_methods{0};
+        if (cam_methods.fetch_add(1, std::memory_order_relaxed) < 32)
+          logf("ikernel: camera AppleCamera method %.80s sel %u async %d in %u/%zu",
+               cls.c_str(), selector, async ? 1 : 0, input_count, inband.size());
+      }
       // The compositor queries IOSurface transaction lists four times a frame.
       // Together with the display's swaps that is 150 MB of log an hour at 120 Hz.
       const bool transaction_query = cls == "IOSurfaceRoot" &&

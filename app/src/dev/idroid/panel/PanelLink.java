@@ -225,6 +225,14 @@ final class PanelLink {
         setDisplayQuarterTurns(displayQuarterTurns);
     }
 
+    /** Switches Duo between gravity-driven orientation (fixed landscape) and display-driven turns. */
+    void setDuoGravityOrientation(boolean enabled) {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setDuoGravityOrientation(enabled);
+        if (!enabled) retellQuarterTurns();
+    }
+
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
     void resyncOrientation() {
         resyncOrientation(null);

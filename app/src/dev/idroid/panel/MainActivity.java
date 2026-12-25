@@ -851,7 +851,7 @@ public class MainActivity extends Activity {
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
         Device d = Device.current(c);
-        if (d == Device.DUO && !DuoDisplay.onUnfoldedScreen(c)) return true;
+        if (d == Device.DUO && DuoDisplay.lockLandscape(c) && !DuoDisplay.onUnfoldedScreen(c)) return true;
         return d.iphone()
                 && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
     }
@@ -1236,12 +1236,27 @@ public class MainActivity extends Activity {
         if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
     }
 
+    private boolean duoFixedLandscape() {
+        return duo && DuoDisplay.lockLandscape(this);
+    }
+
+    private void syncDuoFixedLandscape() {
+        if (!duo) return;
+        boolean fixed = duoFixedLandscape();
+        if (panel != null) panel.setDuoFixedLandscape(fixed);
+        if (link != null) link.setDuoGravityOrientation(fixed);
+        syncRequestedOrientation();
+        if (panel != null) panel.refreshGestureExclusion();
+    }
+
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
-        if (duo) orientation = DuoDisplay.fixedLandscapeOrientation(this);
+        boolean fixed = duoFixedLandscape();
+        if (fixed) orientation = DuoDisplay.fixedLandscapeOrientation(this);
+        if (panel != null)
+            panel.setPortraitLocked(!fixed && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
-            panel.setPortraitLocked(!duo && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             int previous = getRequestedOrientation();
             setRequestedOrientation(orientation);
             android.view.Display display = currentDisplay();
@@ -1302,8 +1317,7 @@ public class MainActivity extends Activity {
         tellDuoHinge();
         link.refreshDisplayRotation();
         link.retellQuarterTurns();
-        syncRequestedOrientation();
-        if (panel != null) panel.refreshGestureExclusion();
+        syncDuoFixedLandscape();
     }
 
     private void tellDuoHinge() {
@@ -1393,6 +1407,7 @@ public class MainActivity extends Activity {
         syncGuestDisplay();
         syncDisplayRefreshRate();
         followDuoFold();
+        syncDuoFixedLandscape();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();

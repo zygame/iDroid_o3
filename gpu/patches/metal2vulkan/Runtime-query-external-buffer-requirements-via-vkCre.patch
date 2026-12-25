@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:17:58 +0000
+Subject: [PATCH] Runtime: query external buffer requirements via
+ vkCreateBuffer and allow non-coherent dma-buf imports
+
+Adapted from upstream PR #4001 / #4000 by hiviki (@burugou05-wq) for XRing O3 Mali r56p0:
+- Query external buffer memory requirements via vkCreateBuffer + vkGetBufferMemoryRequirements first (falling back to vkGetDeviceBufferMemoryRequirements).
+- Allow padded dma-buf imports when lseek(SEEK_END) covers VkMemoryRequirements::size, binding a VkBuffer of the logical length.
+- Add Device::imports_host_memory(), Device::dma_buf_backing_size(), and Device::probe_dma_buf_import() (updating api_signatures.tsv).
+- Support non-coherent cached dma-buf imports on aarch64 Android Mali when non_coherent_host_import is active, probing bidirectional flush/invalidate alias coherence against a separate mmap before use.
+- Log diag1498 host-import-usable on its own line (keeping diag1498 import-gate unchanged for one_path.rs).
+- Bump RUNTIME_VERSION from 2715 to 2716.
+
+Co-authored-by: hiviki <burugou05@gmail.com>
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs    |   5 +
+ crates/metal2vulkan-runtime/src/import.rs    | 460 ++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs    | 100 ++--
+ crates/metal2vulkan/src/cache/mod.rs         |   2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv |   3 +
+ 5 files changed, 525 insertions(+), 45 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 7d988d66a547a7a8c61d0b3c6933590f5059c30a..7eabcee7340e4c5c581d83db7fedada6d71790c6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1507,6 +1507,10 @@ impl Device {
+             imports.non_coherent_host_import_alias =
+                 unsafe { crate::import::probe_non_coherent_host_import_alias(&device, &imports) };
+         }
++        // SAFETY: `device` is live with `imports` queried from it; the probe maps and unmaps its
++        // own anonymous page.
++        imports.host_import_usable =
++            unsafe { crate::import::probe_host_import_usable(&device, &imports) };
+         // diag1498: the import gate as decided, alias at its default where the gate is false.
+         eprintln!(
+             "diag1498 import-gate non_coherent_host_import={} alias={} driver_id={} coherence={} arm_proprietary={} host_ext={} min_imported_host_pointer_alignment={:?} coherent_bits=0x{:08x} host_visible_bits=0x{:08x} host_cached_bits=0x{:08x}",
+@@ -1521,6 +1525,7 @@ impl Device {
+             imports.host_visible,
+             imports.host_cached,
+         );
++        eprintln!("diag1498 host-import-usable {}", imports.host_import_usable);
+         // diag1498: the memory types and the listed bits of each usage subset, once, so a log
+         // shows whether any reduced usage would list the type a host pointer offers.
+         #[cfg(unix)]
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index d2394a01df65202dda9730856278289d8808202a..11b5d29020d39dffa11c372ee2dec36a86886798 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -104,6 +104,9 @@ pub(crate) struct Imports {
+     /// Whether `vkMapMemory` on a non-coherent `HOST_ALLOCATION_EXT` import was dynamically probed
+     /// to return a distinct virtual alias backed by the same physical pages as the caller pointer.
+     pub(crate) non_coherent_host_import_alias: bool,
++    /// Whether `HOST_ALLOCATION_EXT` imports can actually choose a usable memory type on this
++    /// device (false when the extension is absent or offered/listed bits are disjoint).
++    pub(crate) host_import_usable: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -229,6 +232,7 @@ impl Imports {
+             host_cached,
+             non_coherent_host_import,
+             non_coherent_host_import_alias: false,
++            host_import_usable: false,
+             #[cfg(unix)]
+             dma_buf_types,
+         }
+@@ -722,6 +726,15 @@ fn requirements(
+     // SAFETY: the device is live and the create info valid: its buffers import `handle`, and a
+     // sparse one is asked only of a device made with `sparseBinding`, and one for capture and
+     // replay with that feature too ([`binds_dma_bufs`], for the same flags).
++    // Query via `vkCreateBuffer` + `vkGetBufferMemoryRequirements` first because some drivers
++    // (Adreno) ignore `VkExternalMemoryBufferCreateInfo` on `vkGetDeviceBufferMemoryRequirements`.
++    if let Ok(created) = unsafe { device.create_buffer(&buffer, None) } {
++        // SAFETY: `created` is valid and just created on `device`.
++        let reqs = unsafe { device.get_buffer_memory_requirements(created) };
++        // SAFETY: `created` is unused and never bound.
++        unsafe { device.destroy_buffer(created, None) };
++        return reqs;
++    }
+     unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
+     needs.memory_requirements
+ }
+@@ -774,6 +787,45 @@ pub(crate) fn dma_buf_type(
+     (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
+ }
+ 
++/// dma-buf memory type selection returning `(memory_type_index, vk_mapped)`.
++/// On host-coherent Shared devices, delegates unchanged to [`dma_buf_type`].
++/// On aarch64 Android Mali with active `Coherence` (`allow_non_coherent == true`), Linux
++/// `/dev/dma_heap/system` mmap is CPU-cached while `COHERENCY_NONE` Mali does not snoop CPU
++/// caches, so pick a cached `HOST_VISIBLE` type first (then any `HOST_VISIBLE` type) with
++/// `vk_mapped = true` so `Coherence` flushes/invalidates it cleanly.
++#[cfg(unix)]
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn dma_buf_type_for(
++    handle: ImportHandle,
++    shared_coherent: bool,
++    allow_non_coherent: bool,
++    offered: u32,
++    listed: u32,
++    types: &DmaBufTypes,
++    host_visible: u32,
++    host_cached: u32,
++) -> Result<(u32, bool), Limit> {
++    if shared_coherent {
++        return dma_buf_type(handle, true, offered, listed, types).map(|idx| (idx, false));
++    }
++    if !allow_non_coherent {
++        return Err(Limit::ImportCoherence { handle });
++    }
++    let cached = offered & listed & host_visible & host_cached;
++    if cached != 0 {
++        return Ok((cached.trailing_zeros(), true));
++    }
++    let visible = offered & listed & host_visible;
++    if visible != 0 {
++        return Ok((visible.trailing_zeros(), true));
++    }
++    Err(Limit::ImportType {
++        handle,
++        offered,
++        listed,
++    })
++}
++
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+ /// requirements `listed` and that is one of the `coherent` types.
+ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
+@@ -1014,7 +1066,215 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
+     false
+ }
+ 
++/// Probes whether `VK_EXT_external_memory_host` can choose a usable memory type for a plain
++/// anonymous page on this device (coherent, or non-coherent when `non_coherent_host_import` and
++/// its alias roundtrip probe both passed). Returns `false` when the extension is absent or the
++/// driver's offered/listed bits are disjoint (e.g. XRing O3 Mali r56p0).
++///
++/// # Safety
++///
++/// `device` is live and `imports` was queried from it.
++#[cfg(unix)]
++pub(crate) unsafe fn probe_host_import_usable(device: &ash::Device, imports: &Imports) -> bool {
++    let Some((host_ext, min_align)) = imports.host.as_ref() else {
++        return false;
++    };
++    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
++    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++    if page <= 0 {
++        return false;
++    }
++    let page = page as u64;
++    let Some(probe_len) = (*min_align).max(page).checked_next_multiple_of(page) else {
++        return false;
++    };
++    let Ok(len_usize) = usize::try_from(probe_len) else {
++        return false;
++    };
++    // SAFETY: anonymous private RW mapping released below before returning.
++    let ptr = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len_usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    if ptr == libc::MAP_FAILED || ptr.is_null() {
++        return false;
++    }
++    let handle = ImportHandle::HostMemory.vk();
++    let mut props = vk::MemoryHostPointerPropertiesEXT::default();
++    // SAFETY: `ptr` is page-aligned and live for `probe_len` bytes.
++    let ok = unsafe {
++        (host_ext.fp().get_memory_host_pointer_properties_ext)(
++            host_ext.device(),
++            handle,
++            ptr.cast_const(),
++            &mut props,
++        )
++    }
++    .result()
++    .is_ok();
++    let usable = if ok {
++        let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
++        let allow_non_coherent =
++            imports.non_coherent_host_import && imports.non_coherent_host_import_alias;
++        needs.size <= probe_len
++            && host_type_for(
++                props.memory_type_bits,
++                needs.memory_type_bits,
++                imports.coherent,
++                imports.host_visible,
++                imports.host_cached,
++                allow_non_coherent,
++            )
++            .is_some()
++    } else {
++        false
++    };
++    // SAFETY: `ptr` was mapped with `len_usize` bytes above and is no longer referenced.
++    unsafe { libc::munmap(ptr, len_usize) };
++    usable
++}
++
++/// Non-Unix fallback: host import usability follows extension presence alone.
++#[cfg(not(unix))]
++pub(crate) unsafe fn probe_host_import_usable(_device: &ash::Device, imports: &Imports) -> bool {
++    imports.host.is_some()
++}
++
+ impl Device {
++    /// Whether `HOST_ALLOCATION_EXT` imports can actually choose a usable memory type on this
++    /// device (false when the extension is absent or its offered/listed bits are disjoint).
++    pub fn imports_host_memory(&self) -> bool {
++        self.core().imports.host_import_usable
++    }
++
++    /// The page-aligned backing size in bytes a Linux dma-buf needs in order to be imported as a
++    /// block of `len` logical bytes via [`Device::import_dma_buf`].
++    ///
++    /// Allows non-coherent Shared devices only when `non_coherent_host_import` is active (aarch64
++    /// Android Mali with PIPT caches and `Coherence` maintenance). Returns `None` if closed,
++    /// dma-buf import is absent, non-coherent dma-buf import is disallowed, or `len` is invalid.
++    #[cfg(unix)]
++    pub fn dma_buf_backing_size(&self, len: u64) -> Option<u64> {
++        let core = self.core();
++        if core.closed()
++            || core.imports.dma_buf.is_none()
++            || (core.coherence.is_some() && !core.imports.non_coherent_host_import)
++            || len == 0
++            || len > core.max_block_len
++        {
++            return None;
++        }
++        let needs = memory::import_requirements(
++            core,
++            len,
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++        );
++        // SAFETY: querying the host OS page size is always safe.
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        let page = if page > 0 { page as u64 } else { 4096 };
++        let required = needs.size.max(len).checked_next_multiple_of(page)?;
++        (required <= core.max_block_len).then_some(required)
++    }
++
++    /// Probes whether a freshly allocated Linux dma-buf `fd` of at least `len` bytes can be
++    /// imported and, when mapped non-coherently for `Coherence` maintenance, stays bidirectionally
++    /// coherent across `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges` against a
++    /// separate `mmap` of `fd`.
++    #[cfg(unix)]
++    pub fn probe_dma_buf_import(&self, fd: std::os::fd::OwnedFd, len: u64) -> bool {
++        use std::os::fd::AsRawFd;
++        if len < std::mem::size_of::<u64>() as u64 {
++            return false;
++        }
++        let Ok(len_usize) = usize::try_from(len) else {
++            return false;
++        };
++        let Ok(mmap_fd) = fd.try_clone() else {
++            eprintln!("diag1498 dma-buf-probe result=false reason=dup-failed");
++            return false;
++        };
++        // SAFETY: `mmap_fd` is a live dma-buf descriptor of at least `len` bytes.
++        let ptr = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                len_usize,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                mmap_fd.as_raw_fd(),
++                0,
++            )
++        };
++        if ptr == libc::MAP_FAILED || ptr.is_null() {
++            eprintln!("diag1498 dma-buf-probe result=false reason=mmap-failed");
++            return false;
++        }
++        struct MmapGuard {
++            ptr: *mut std::ffi::c_void,
++            len: usize,
++        }
++        impl Drop for MmapGuard {
++            fn drop(&mut self) {
++                // SAFETY: `ptr` was mapped with `len` bytes above and is unmapped once.
++                unsafe { libc::munmap(self.ptr, self.len) };
++            }
++        }
++        let _guard = MmapGuard {
++            ptr,
++            len: len_usize,
++        };
++        let (block, index) = match self.import_dma_buf((fd, len), len, None) {
++            Ok(made) => made,
++            Err(error) => {
++                eprintln!("diag1498 dma-buf-probe result=false err={error}");
++                return false;
++            }
++        };
++        let non_coherent = block.is_non_coherent_import();
++        if !non_coherent {
++            eprintln!("diag1498 dma-buf-probe result=true type={index} non_coherent=false");
++            return true;
++        }
++        let ok = match block.held() {
++            Ok((core, mem_block)) => match mem_block.memory.mapping {
++                Some(mapped) => {
++                    // SAFETY: `ptr` and `mapped` are writable for at least `size_of::<u64>()`,
++                    // and `mem_block.memory` stays live while `block` is held.
++                    let roundtrip = unsafe {
++                        crate::readback::host_import_alias_roundtrip(
++                            &core.device,
++                            mem_block.memory.device_memory(),
++                            ptr,
++                            mapped.get().as_ptr().cast(),
++                        )
++                    };
++                    eprintln!(
++                        "diag1498 dma-buf-probe result={roundtrip} type={index} non_coherent=true caller={ptr:p} mapped={:p}",
++                        mapped.get()
++                    );
++                    roundtrip
++                }
++                None => {
++                    eprintln!(
++                        "diag1498 dma-buf-probe result=false type={index} non_coherent=true reason=no-mapping"
++                    );
++                    false
++                }
++            },
++            Err(error) => {
++                eprintln!("diag1498 dma-buf-probe result=false type={index} reason={error}");
++                false
++            }
++        };
++        drop(block);
++        ok
++    }
++
+     /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
+     /// block over the dma-buf of `chunk`, its fd with the bytes imported of it, for the consumer to
+     /// place buffers in ([`Device::new_buffer`]) as in a block it took. Shared, as Metal's no-copy
+@@ -1125,16 +1385,30 @@ impl Device {
+         let needs = memory::import_requirements(core, len, handle.vk());
+         let offered = properties.memory_type_bits;
+         let shared_coherent = core.coherence.is_none();
++        let allow_non_coherent = core.imports.non_coherent_host_import;
+         let listed = needs.memory_type_bits;
+-        let index = dma_buf_type(
++        let chosen = dma_buf_type_for(
+             handle,
+             shared_coherent,
++            allow_non_coherent,
+             offered,
+             listed,
+             &core.imports.dma_buf_types,
+-        )
+-        .map_err(Error::Limit)?;
+-        check_size(handle, len, &needs)?;
++            core.imports.host_visible,
++            core.imports.host_cached,
++        );
++        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            eprintln!(
++                "diag1498 dma-buf-import offered=0x{offered:08x} listed=0x{listed:08x} chosen={chosen:?} shared_coherent={shared_coherent} allow_non_coherent={allow_non_coherent} len={len} needs_size={}",
++                needs.size
++            );
++        }
++        let (index, vk_mapped) = chosen.map_err(Error::Limit)?;
++        let fd_size = (needs.size > len)
++            .then(|| dma_buf_fd_size(fd.as_raw_fd()))
++            .flatten();
++        let alloc_size = dma_buf_alloc_size(handle, len, &needs, fd_size, core.max_block_len)?;
+         let duplicate = explicit_fd(core, &fd);
+         let identity = identity(fd.as_raw_fd());
+         let raw = fd.into_raw_fd();
+@@ -1143,7 +1417,7 @@ impl Device {
+             .fd(raw);
+         let mut flags = memory::payload_flags();
+         let info = vk::MemoryAllocateInfo::default()
+-            .allocation_size(len)
++            .allocation_size(alloc_size)
+             .memory_type_index(index)
+             .push_next(&mut import)
+             .push_next(&mut flags);
+@@ -1151,9 +1425,9 @@ impl Device {
+         let own = Own::Import {
+             handle,
+             memory_type: index,
+-            bytes: len,
++            bytes: alloc_size,
+             bound: Err(unreplayable),
+-            vk_mapped: false,
++            vk_mapped,
+         };
+         match unsafe { memory::import(core, &info, length, handle.vk(), None, own) } {
+             Ok(memory) => {
+@@ -1860,6 +2134,178 @@ fn check_size(handle: ImportHandle, len: u64, needs: &vk::MemoryRequirements) ->
+     Ok(())
+ }
+ 
++/// The `allocation_size` for a dma-buf import of logical length `len`. When `needs.size <= len`,
++/// uses `len`. When a driver reports `needs.size > len` (e.g. Qualcomm Adreno), allows importing
++/// if the dma-buf's actual backing size (`fd_size`) covers `needs.size` and fits within `max_len`.
++#[cfg(unix)]
++fn dma_buf_alloc_size(
++    handle: ImportHandle,
++    len: u64,
++    needs: &vk::MemoryRequirements,
++    fd_size: Option<u64>,
++    max_len: u64,
++) -> Result<u64, Error> {
++    if needs.size <= len {
++        return Ok(len);
++    }
++    if let Some(size) = fd_size {
++        if size >= needs.size {
++            if size > max_len {
++                return Err(Error::Limit(Limit::BlockLen {
++                    len: size,
++                    max: max_len,
++                }));
++            }
++            return Ok(size);
++        }
++    }
++    check_size(handle, len, needs)?;
++    Ok(len)
++}
++
++/// Queries a dma-buf descriptor's backing size via `lseek(fd, 0, SEEK_END)`.
++#[cfg(unix)]
++fn dma_buf_fd_size(fd: std::os::fd::RawFd) -> Option<u64> {
++    // SAFETY: `fd` is an open descriptor whose seek position is restored below.
++    let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
++    if end <= 0 {
++        return None;
++    }
++    // SAFETY: reset offset to 0.
++    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
++    u64::try_from(end).ok()
++}
++
++#[cfg(all(test, unix))]
++mod dma_buf_tests {
++    use super::*;
++
++    #[test]
++    fn dma_buf_alloc_size_handles_exact_padded_and_short() {
++        let exact = vk::MemoryRequirements {
++            size: 4096,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &exact, None, 1 << 30).unwrap(),
++            4096
++        );
++
++        let padded = vk::MemoryRequirements {
++            size: 4096 + 5300,
++            alignment: 256,
++            memory_type_bits: 0x13,
++        };
++        assert_eq!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(12288), 1 << 30).unwrap(),
++            12288
++        );
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(8192), 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, None, 1 << 30),
++            Err(Error::Limit(Limit::ImportAlignment { .. }))
++        ));
++        assert!(matches!(
++            dma_buf_alloc_size(ImportHandle::DmaBuf, 4096, &padded, Some(16384), 12288),
++            Err(Error::Limit(Limit::BlockLen { .. }))
++        ));
++    }
++
++    #[test]
++    fn dma_buf_type_for_supports_coherent_and_mali_non_coherent_cached() {
++        let mut heaps = [0u32; vk::MAX_MEMORY_TYPES];
++        for h in &mut heaps[..22] {
++            *h = 1u32 << 0;
++        }
++        let o3 = DmaBufTypes {
++            coherent: 0x0000_01f9,
++            device_local: 0x003f_ffff,
++            heaps,
++        };
++        let host_visible = 0x0000_7ffb;
++        let host_cached = 0x0000_7e02;
++        let listed = 0x0000_4100; // types 8 (coherent) and 14 (cached non-coherent)
++        let offered = 0x0000_4100;
++
++        // Coherent Shared device picks type 8 with vk_mapped = false (unchanged upstream rule).
++        assert_eq!(
++            dma_buf_type_for(
++                ImportHandle::DmaBuf,
++                true,
++                false,
++                offered,
++                listed,
++                &o3,
++                host_visible,
++                host_cached
++            ),
++            Ok((8, false))
++        );
++        // Disallowed non-coherent Shared device returns ImportCoherence.
++        assert_eq!(
++            dma_buf_type_for(
++                ImportHandle::DmaBuf,
++                false,
++                false,
++                offered,
++                listed,
++                &o3,
++                host_visible,
++                host_cached
++            ),
++            Err(Limit::ImportCoherence {
++                handle: ImportHandle::DmaBuf
++            })
++        );
++        // Mali non-coherent Shared device prefers cached type 14 with vk_mapped = true.
++        assert_eq!(
++            dma_buf_type_for(
++                ImportHandle::DmaBuf,
++                false,
++                true,
++                offered,
++                listed,
++                &o3,
++                host_visible,
++                host_cached
++            ),
++            Ok((14, true))
++        );
++        // Falls back to non-cached HOST_VISIBLE if cached is not offered.
++        assert_eq!(
++            dma_buf_type_for(
++                ImportHandle::DmaBuf,
++                false,
++                true,
++                0x0000_0100,
++                listed,
++                &o3,
++                host_visible,
++                host_cached
++            ),
++            Ok((8, true))
++        );
++        // Disjoint bits still fail cleanly with ImportType.
++        assert!(matches!(
++            dma_buf_type_for(
++                ImportHandle::DmaBuf,
++                false,
++                true,
++                0x0000_0002,
++                listed,
++                &o3,
++                host_visible,
++                host_cached
++            ),
++            Err(Limit::ImportType { .. })
++        ));
++    }
++}
++
+ /// The consumer's handle of an imported block.
+ fn claim(core: &Arc<Core>, memory: memory::Memory, release: Option<Release>) -> Block {
+     let info = memory.info();
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 44f0ae82b13bb50c8273e833747ffa41077a1438..a731a86e4438130a9c4ba0da761f473a32e24c2e 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4945,21 +4945,35 @@ fn make_allocation(
+ }
+ 
+ /// The memory requirements of an import's buffer of `len` bytes for `handle`.
++///
++/// Queries via `vkCreateBuffer` + `vkGetBufferMemoryRequirements` rather than
++/// `vkGetDeviceBufferMemoryRequirements` because Qualcomm Adreno Vulkan drivers
++/// ignore `VkExternalMemoryBufferCreateInfo` in `pCreateInfo->pNext` on
++/// `vkGetDeviceBufferMemoryRequirements` and report non-external `memoryTypeBits`
++/// and `size`.
+ pub(crate) fn import_requirements(
+     core: &Core,
+     len: u64,
+     handle: vk::ExternalMemoryHandleTypeFlags,
+ ) -> vk::MemoryRequirements {
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+-    let buffer = vk::BufferCreateInfo::default()
++    let buffer_info = vk::BufferCreateInfo::default()
+         .size(len)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE)
+         .push_next(&mut external);
+-    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+-    let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live, and the create info valid: `len` is at most its
+     // `maxBufferSize`, and its buffers import `handle` ([`crate::import`]).
++    if let Ok(buffer) = unsafe { core.device.create_buffer(&buffer_info, None) } {
++        // SAFETY: `buffer` is valid and just created on `core.device`.
++        let needs = unsafe { core.device.get_buffer_memory_requirements(buffer) };
++        // SAFETY: `buffer` is unused and never bound.
++        unsafe { core.device.destroy_buffer(buffer, None) };
++        return needs;
++    }
++    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer_info);
++    let mut needs = vk::MemoryRequirements2::default();
++    // SAFETY: fallback to the device query if temporary buffer creation failed.
+     unsafe {
+         core.device
+             .get_device_buffer_memory_requirements(&of, &mut needs)
+@@ -5002,14 +5016,14 @@ pub(crate) unsafe fn import(
+     info: &vk::MemoryAllocateInfo<'_>,
+     block_len: u64,
+     handle: vk::ExternalMemoryHandleTypeFlags,
+-    mapping: Option<Mapping>,
++    mut mapping: Option<Mapping>,
+     own: Own,
+ ) -> Result<Memory, ImportFailed> {
+     let device = &core.device;
+     let len = info.allocation_size;
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+     let buffer = vk::BufferCreateInfo::default()
+-        .size(len)
++        .size(block_len)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE)
+         .push_next(&mut external);
+@@ -5048,13 +5062,12 @@ pub(crate) unsafe fn import(
+         }));
+     }
+     let (id, allocation) = core.pool.own_numbers();
+-    if matches!(
+-        own,
+-        Own::Import {
+-            vk_mapped: true,
+-            ..
+-        }
+-    ) {
++    if let Own::Import {
++        handle: import_handle,
++        vk_mapped: true,
++        ..
++    } = own
++    {
+         // SAFETY: the allocation is host-visible, not yet mapped, and `len` is its whole size.
+         let mapped = match unsafe { device.map_memory(memory, 0, len, vk::MemoryMapFlags::empty()) }
+         {
+@@ -5066,31 +5079,44 @@ pub(crate) unsafe fn import(
+                 }));
+             }
+         };
+-        // Require the driver to map the imported host pages in-place at the caller's pointer, or
+-        // at a distinct virtual alias proven by `probe_non_coherent_host_import_alias` to share
+-        // the same physical pages, rather than a separate bounce mapping.
+-        if !mapping.is_some_and(|m| {
+-            crate::import::host_import_mapping_ok(
+-                m.get().as_ptr(),
+-                mapped,
+-                core.imports.non_coherent_host_import_alias,
+-            )
+-        }) {
+-            crate::diag1498::mapping_rejected(
+-                mapping.is_some(),
+-                mapping.map_or(0, |m| m.get().as_ptr() as usize),
+-                mapped as usize,
+-                core.imports.non_coherent_host_import_alias,
+-                len,
+-                info.memory_type_index,
+-            );
+-            // SAFETY: `memory` was just mapped above and nothing uses it yet.
+-            unsafe { device.unmap_memory(memory) };
+-            return Err(undo(Error::Limit(Limit::ImportType {
+-                handle: crate::ImportHandle::HostMemory,
+-                offered: 1 << info.memory_type_index,
+-                listed: 1 << info.memory_type_index,
+-            })));
++        if import_handle == crate::ImportHandle::HostMemory {
++            // Require the driver to map the imported host pages in-place at the caller's pointer,
++            // or at a distinct virtual alias proven by `probe_non_coherent_host_import_alias` to
++            // share the same physical pages, rather than a separate bounce mapping.
++            if !mapping.is_some_and(|m| {
++                crate::import::host_import_mapping_ok(
++                    m.get().as_ptr(),
++                    mapped,
++                    core.imports.non_coherent_host_import_alias,
++                )
++            }) {
++                crate::diag1498::mapping_rejected(
++                    mapping.is_some(),
++                    mapping.map_or(0, |m| m.get().as_ptr() as usize),
++                    mapped as usize,
++                    core.imports.non_coherent_host_import_alias,
++                    len,
++                    info.memory_type_index,
++                );
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: crate::ImportHandle::HostMemory,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
++            }
++        } else {
++            let Some(non_null) = NonNull::new(mapped.cast::<u8>()) else {
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: import_handle,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
++            };
++            mapping = Some(Mapping::new(non_null));
+         }
+     }
+     // SAFETY: the buffer has device-address usage and is bound.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 8fbd5ae829135fca628cd02ac3e6f1bd159031c9..84f6858fe94bf06735dcb5765f3c45f294870971 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2715;
++pub const RUNTIME_VERSION: u32 = 2716;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 18e3947eea7face80390ec8efa618b8cddfafae7..200d8f343e552ab71f30ab9b55ceb68d4d0d3848 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6413,6 +6413,7 @@ method	metal2vulkan-runtime::Device::buffer_alignment	pub fn buffer_alignment(&s
+ method	metal2vulkan-runtime::Device::buffer_device_address_capture_replay	pub fn buffer_device_address_capture_replay(&self) -> bool
+ method	metal2vulkan-runtime::Device::counters	pub fn counters(&self) -> Counters
+ method	metal2vulkan-runtime::Device::default_sample_positions	pub fn default_sample_positions(&self, count: u32) -> Result<Vec<SamplePosition>, Error>
++method	metal2vulkan-runtime::Device::dma_buf_backing_size	#[cfg(unix)] pub fn dma_buf_backing_size(&self, len: u64) -> Option<u64>
+ method	metal2vulkan-runtime::Device::dma_buf_granule	#[cfg(unix)] pub fn dma_buf_granule(&self) -> Option<u64>
+ method	metal2vulkan-runtime::Device::dma_buf_replay_granule	#[cfg(unix)] pub fn dma_buf_replay_granule(&self) -> Option<u64>
+ method	metal2vulkan-runtime::Device::extensions	pub fn extensions(&self) -> &[CString]
+@@ -6428,6 +6429,7 @@ method	metal2vulkan-runtime::Device::import_dma_buf	#[cfg(unix)] pub fn import_d
+ method	metal2vulkan-runtime::Device::import_dma_bufs	#[cfg(unix)] pub fn import_dma_bufs(&self, chunks: Vec<(std::os::fd::OwnedFd, u64)>, length: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_dma_bufs_replayed	#[cfg(unix)] pub fn import_dma_bufs_replayed(&self, chunks: Vec<(std::os::fd::OwnedFd, u64)>, capture: crate::BlockCaptureInfo, identity: &[u8], release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::import_host_memory	pub unsafe fn import_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
++method	metal2vulkan-runtime::Device::imports_host_memory	pub fn imports_host_memory(&self) -> bool
+ method	metal2vulkan-runtime::Device::indirect_command_buffer_size_and_align	pub fn indirect_command_buffer_size_and_align(&self, descriptor: &IndirectCommandBufferDescriptor, max_command_count: u32) -> Result<SizeAndAlign, Error>
+ method	metal2vulkan-runtime::Device::indirect_command_zeros	pub fn indirect_command_zeros(&self) -> Result<Option<BlockCaptureInfo>, Error>
+ method	metal2vulkan-runtime::Device::loss	pub fn loss(&self) -> Option<DeviceLoss>
+@@ -6456,6 +6458,7 @@ method	metal2vulkan-runtime::Device::new_shared_event	pub fn new_shared_event(&s
+ method	metal2vulkan-runtime::Device::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Device::new_texture_for_views	pub fn new_texture_for_views(&self, descriptor: &TextureDescriptor) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Device::pixel_format_info	pub fn pixel_format_info(&self, raw: u64) -> PixelFormatInfo
++method	metal2vulkan-runtime::Device::probe_dma_buf_import	#[cfg(unix)] pub fn probe_dma_buf_import(&self, fd: std::os::fd::OwnedFd, len: u64) -> bool
+ method	metal2vulkan-runtime::Device::programmable_sample_positions_supported	pub fn programmable_sample_positions_supported(&self) -> bool
+ method	metal2vulkan-runtime::Device::quiesce	pub fn quiesce(&self, timeout: Duration) -> bool
+ method	metal2vulkan-runtime::Device::raw	pub fn raw(&self) -> RawDevice<'_>

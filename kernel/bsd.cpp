@@ -152,6 +152,34 @@ bool provider_path(const char* p) {
   return p && std::string_view(p).ends_with("/System/Library/MediaCapture/ISP.mediacapture");
 }
 
+bool camera_interesting_path(const char* p) {
+  if (!p) return false;
+  const std::string_view s(p);
+  return s.find("MediaCapture") != std::string_view::npos ||
+         s.find("CMCapture") != std::string_view::npos ||
+         s.find("VideoProcessors") != std::string_view::npos ||
+         s.find("ISP") != std::string_view::npos ||
+         s.find("Camera") != std::string_view::npos ||
+         s.find("flashlight") != std::string_view::npos ||
+         s.find("Torch") != std::string_view::npos ||
+         s.find("H16") != std::string_view::npos ||
+         s.find("H15") != std::string_view::npos ||
+         s.find("V68") != std::string_view::npos ||
+         s.find("D27") != std::string_view::npos ||
+         s.find("/dev/camera") != std::string_view::npos;
+}
+
+void log_camera_fs(const char* op, const char* path, int err, int64_t val) {
+  if (!is_cameracaptured() || !camera_interesting_path(path)) return;
+  static std::atomic<unsigned> n{0};
+  const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
+  if (k == 64) {
+    logf("ikernel: cameracaptured fs log capped at 64 entries");
+  } else if (k < 64) {
+    logf("ikernel: camera fs %s %.160s -> err %d val %lld", op, path, err, (long long)val);
+  }
+}
+
 constexpr size_t kProviderFdSlots = 8;
 std::atomic<int> g_provider_fds[kProviderFdSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
 std::atomic<int> g_provider_fd_overflow{0};
@@ -983,6 +1011,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (provider_path(gpth))
       logf("ikernel: camera-provider open pid %d (%s) %s -> errno %d", proc::self_pid(),
            g_exe_path, gpth, e);
+    log_camera_fs("open", gpth, e, -1);
     return Sys::fail(e);
   }
   // The Duo cache only exports FigCapturePreloadShaders. Trace the caller
@@ -1184,6 +1213,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       logf("ikernel: camera-provider open pid %d (%s) flags %#x -> errno %d", proc::self_pid(),
            g_exe_path, dflags, d::err(open_errno));
   }
+  log_camera_fs("open", gpth, fd < 0 ? d::err(open_errno) : 0, fd);
   if (fd < 0) errno = open_errno;
   return host(fd);
 }
@@ -2264,11 +2294,15 @@ Sys do_getdirentries64(const uint64_t* a) {
     const off_t saved_off = lseek(fd, 0, SEEK_CUR);
     int e = 0;
     n = bsd_fd::getdirentries64(fd, stage, cap, a[3] ? &base : nullptr, &e);
-    if (n < 0) return Sys::fail(e);
+    if (n < 0) {
+      if (have_guest_path) log_camera_fs("getdirentries64", dev_dir, e, -1);
+      return Sys::fail(e);
+    }
     if (!write_reply(n, base)) {
       if (saved_off >= 0) lseek(fd, saved_off, SEEK_SET);
       return Sys::fail(d::EFAULT_);
     }
+    if (have_guest_path) log_camera_fs("getdirentries64", dev_dir, 0, n);
   }
   // What the read returned names files: their inodes are worth keeping, so that a call
   // that comes back with one (openbyid_np) can find the file again. The folder is the one the
@@ -3702,10 +3736,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct stat st;
       bool have_st = false;
       if (int e = follow ? path::resolve_stat(gpth, true, hp, &st, &have_st)
-                         : path::resolve(gpth, false, hp))
+                         : path::resolve(gpth, false, hp)) {
+        log_camera_fs(follow ? "stat64" : "lstat64", gpth, e, 0);
         return Sys::fail(e);
-      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
+      }
+      if (sandbox::host_path_denied(hp, false)) {
+        log_camera_fs(follow ? "stat64" : "lstat64", gpth, d::EPERM_, 0);
+        return Sys::fail(d::EPERM_);
+      }
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
+      log_camera_fs(follow ? "stat64" : "lstat64", gpth, r.err, 0);
       uint64_t zero = 0;
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
           !copy_out(a[3], &zero, sizeof zero))
@@ -3740,12 +3780,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct stat st;
       bool have_st = false;
       if (int e = at_path_str(static_cast<int64_t>(a[0]), gpth, follow, hp,
-                              follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
+                              follow ? &st : nullptr, follow ? &have_st : nullptr, no_links)) {
+        log_camera_fs("fstatat64", gpth, e, 0);
         return Sys::fail(e);
+      }
       struct stat dst;
-      if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
-      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) {
+        log_camera_fs("fstatat64", gpth, d::ENOTDIR_, 0);
+        return Sys::fail(d::ENOTDIR_);
+      }
+      if (sandbox::host_path_denied(hp, false)) {
+        log_camera_fs("fstatat64", gpth, d::EPERM_, 0);
+        return Sys::fail(d::EPERM_);
+      }
+      Sys r = do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      log_camera_fs("fstatat64", gpth, r.err, 0);
+      return r;
     }
     case B_access: case B_faccessat: {
       char asked[path::kMax], hp[path::kMax];
@@ -3766,13 +3816,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
       int e = n == B_access ? path::resolve(asked, true, hp)
                             : at_path_str(static_cast<int64_t>(a[0]), asked, !link_itself, hp, nullptr, nullptr, no_links);
-      if (e) return Sys::fail(e);
+      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+      if (e) {
+        log_camera_fs(n == B_access ? "access" : "faccessat", asked, e, amode);
+        return Sys::fail(e);
+      }
       struct stat lst;
-      if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) return Sys::fail(d::ENOTDIR_);
+      if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) {
+        log_camera_fs(n == B_access ? "access" : "faccessat", asked, d::ENOTDIR_, amode);
+        return Sys::fail(d::ENOTDIR_);
+      }
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
-      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
@@ -3786,6 +3842,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // The link itself was asked about: it is there, and a link's own mode refuses nobody.
       if (link_itself && lstat(hp, &lst) == 0 && S_ISLNK(lst.st_mode)) return Sys::ok();
       int r = access_guest(hp, amode, use_eff);
+      log_camera_fs(n == B_access ? "access" : "faccessat", asked, r, amode);
       return r ? Sys::fail(r) : Sys::ok();
     }
     case B_access_extended: {

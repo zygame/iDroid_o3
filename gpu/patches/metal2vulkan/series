@@ -95,3 +95,5 @@ Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch
 Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch
 Runtime-reclaim-image-reserves-under-held-pressure-d.patch
 Runtime-reuse-queued-loose-image-blocks-for-placemen.patch
+Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch
+Runtime-query-external-buffer-requirements-via-vkCre.patch

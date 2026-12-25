@@ -61,7 +61,7 @@ final class MotionSensors implements SensorEventListener {
     private final Runnable applyCompassRate = () -> applyCompassMotionRate(micros[COMPASS_MOTION]);
     // Read and written on `handler` only.
     private int cachedPortraitRotation = Surface.ROTATION_0;
-    private final boolean duoGravityOrientation;
+    private boolean duoGravityOrientation;
     private boolean cachedDuoUnfolded;
     private boolean cachedDuoNaturalLandscape;
     private int cachedDuoBookTurns = 3;
@@ -72,7 +72,7 @@ final class MotionSensors implements SensorEventListener {
     MotionSensors(Context context, PanelLink link) {
         this.context = context;
         this.link = link;
-        duoGravityOrientation = Device.current(context) == Device.DUO;
+        duoGravityOrientation = Device.current(context) == Device.DUO && DuoDisplay.lockLandscape(context);
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
@@ -230,6 +230,24 @@ final class MotionSensors implements SensorEventListener {
         compassCalMagRegistered = false;
         compassCalMagAccuracy = SensorManager.SENSOR_STATUS_NO_CONTACT;
         compassRotationAccuracy = SensorManager.SENSOR_STATUS_NO_CONTACT;
+    }
+
+    /** Switches between Duo gravity-driven orientation and display-driven quarter turns. */
+    void setDuoGravityOrientation(boolean enabled) {
+        post(() -> {
+            if (duoGravityOrientation == enabled) return;
+            duoGravityOrientation = enabled;
+            gravityPhysicalRot = -1;
+            hasLastGravity = false;
+            if (micros[ORIENTATION] != 0 && gravity != null) {
+                manager.unregisterListener(orientation, gravity);
+                int delayUs = duoGravityOrientation
+                        ? Math.min(Math.max(micros[ORIENTATION], 50_000), 60_000)
+                        : Math.max(micros[ORIENTATION], MotionAxes.IDLE_US);
+                manager.registerListener(orientation, gravity, delayUs, handler);
+            }
+            refreshDisplayStateOnHandler();
+        });
     }
 
     /** Refresh cached portrait sensor rotation and Duo display state. */
