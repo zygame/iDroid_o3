@@ -1232,6 +1232,10 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   return shown;
 }
 
+bool set_display_mode(uint32_t width, uint32_t height) {
+  return display_call(gpulink::kDisplayMode, {width, height}) == 0;
+}
+
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {
   if (g_host.empty()) return -1;
   if (*link < 0) *link = dial();

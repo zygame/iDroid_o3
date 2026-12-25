@@ -745,6 +745,25 @@ class Host {
           }
           break;
         }
+        case gpulink::kDisplayMode: {
+          if (!display_out_) {
+            rp.result = kIOReturnUnsupported;
+            break;
+          }
+          if (rq.scalars_in < 2 || !rq.in[0] || !rq.in[1] || rq.in[0] > 8192 || rq.in[1] > 8192) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          const uint32_t w = static_cast<uint32_t>(rq.in[0]), h = static_cast<uint32_t>(rq.in[1]);
+          std::lock_guard<std::mutex> hold(present_lock_);
+          if (w == display_out_->width() && h == display_out_->height()) {
+            rp.result = kIOReturnSuccess;
+            break;
+          }
+          if (shown_surface_) post_present(0);
+          rp.result = display_out_->resize(w, h) ? kIOReturnSuccess : kIOReturnInternalError;
+          break;
+        }
         case gpulink::kShown: {
           if (!display_out_) {
             rp.result = kIOReturnUnsupported;

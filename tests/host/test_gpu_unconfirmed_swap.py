@@ -26,7 +26,7 @@ def kernel_program(iokit):
     return (KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END
             + function(iokit, 'bool front_lock(hostlink::Picture* out)')
             + function(iokit, 'void front_unlock()')
-            + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id,')
+            + function(iokit, 'bool present(int display, uint32_t swap_id, uint32_t surface_id,')
             + KERNEL_TESTS)
 
 
@@ -44,7 +44,7 @@ namespace gpulink=idroid::gpulink;
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnBadArgument=-3;
 #define logf(...) ((void)0)
 bool frame_info_untold(){return false;}
-void frame_info_tell(uint32_t,uint64_t,uint64_t){}
+void frame_info_tell(int,uint32_t,uint64_t,uint64_t){}
 constexpr unsigned kSwapWaitMs=100;
 static int32_t answer_status=0;
 static uint64_t answer_value=0;
@@ -116,7 +116,7 @@ int main(){
     assert(scans==0 && scanouts==0 && view_posts==0);
   };
   Swap swap;
-  const bool copied=present(17,7,&swap,true,123456);
+  const bool copied=present(0,17,7,&swap,true,123456);
   assert(!copied);
   assert(g_front.id==0 && g_front.picture.surface==0 && scans==0 && scanouts==0 &&
          "an unconfirmed source must not become panel scanout");
@@ -226,7 +226,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='an unconfirmed source must not become panel scanout')
 
     def test_recovery_before_front_retirement_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
+        original = function(IOKIT, 'bool present(int display, uint32_t swap_id, uint32_t surface_id,')
         calls = '      gpu::event_wait(w.name, w.value, kSwapWaitMs);\n      gpu::present_surface(0);\n'
         self.assertEqual(original.count(calls), 1)
         late = original.replace(calls, '', 1)
@@ -237,7 +237,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='front must be retired before every recovery RPC')
 
     def test_source_unheld_before_recovery_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
+        original = function(IOKIT, 'bool present(int display, uint32_t swap_id, uint32_t surface_id,')
         releases = '      if (old) iosurface::unhold(old);\n      if (changed) iosurface::unhold(surface_id);\n'
         self.assertEqual(original.count(releases), 1)
         early = original.replace(releases, '', 1)

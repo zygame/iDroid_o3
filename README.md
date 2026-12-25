@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）分支，针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）上的卡顿与内存压力进行了 GPU 侧优化。
 
+## O3 1511 · 上游合并、大屏零拷贝动态分辨率与相机/崩溃修复
+
+- 包名仍为 `dev.idroid.o3`（`0.12.0-1511-o3` / `1511`），使用同一签名可直接覆盖升级 `1510`。
+- 上游合并：合并 `tiann/iDroid` `main`（`873056e7`，77 个提交），重放 9 个 `metal2vulkan` 与 7 个 `reims-vgpu` O3 补丁；移植上游 PR `#4777`（`NetworkLink` 默认网络回调竞态修复）。iOS/macOS guest bundle、守护进程及 Mesa/PanVK 驱动 `.so` 已从上游 `beta`（`873056e7`）同步。
+- 方案 A · 折叠屏大屏零拷贝动态分辨率（消除闪烁）：Duo 启用 `DisplayLink`（`--display`、`kDisplayMode = 21`、`DisplayOut::resize`、按显示器拆分 `FrameInfo`、`app/jni/display.c` 按尺寸 LRU 回收、`DuoDisplay`/`DuoTurns` Z Fold 8 回退与竖屏锁定）；回退位图路径扩至 4 槽环形缓冲（`PanelView.FRAME_RING = 4`）。
+- 相机 ISP 预热跳过：依据 `1510` `fwprep-job.log` 确认的调用点摘要，在 Duo 缓存中将 `0x1B074E658` 改为 `NOP`（`keep: true`，补丁版本升至 `duo-7`）。
+- 崩溃治理：在 `tools/fwprep/launchd.go` 中禁用 `com.apple.ap.promotedcontentd`（`p1-2-v42`），避免 `APFoundation` 中 7 次 `SIGILL` 崩溃循环。
+- 地图“无互联网连接”说明：`device.txt` 显示 `Saved IPv4 default route: direct`（`gateway == 0`，典型 Android 全隧道 TUN VPN 场景）。`kernel/bsd_if.cpp` 按 XNU 语义不设置 `RTF_GATEWAY`（`AF_LINK`），`NetworkLink.java` 清除 `TRANSPORT_VPN` 标记，因此 `configd` 不选举 `PrimaryService` 导致地图横幅提示离线；但 `Network.framework` 与 `DNSAgent` 仍可正常加载瓦片。为保持与 XNU 及测试不变量一致，本版不伪造默认网关或 VPN 类型。
+
 ## O3 1510 · 代码审查修复与包名清理
 
 - 包名仍为 `dev.idroid.o3`（`0.12.0-1510-o3` / `1510`），使用同一签名可直接覆盖升级 `1509`。

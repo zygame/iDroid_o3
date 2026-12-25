@@ -1007,9 +1007,9 @@ var watchCodePatches = []codePatch{
 // name them; Context::add_surface is track_surface in this build). Its words at the window
 // server's two are those rewriteCode left (PACIBSP for PACIBSPPC). Kept beside the cache, as
 // a watch's are, and put back by ikernel where the GPU's host runs. The phone list's
-// phone-only entries have no counterpart here yet, the cameracaptured shader-prewarm skip
-// (phone-9) among them: that one is located by name in the cache on the device instead,
-// and never restored (prewarm.go).
+// phone-only entries have no counterpart here yet. The cameracaptured shader-prewarm skip
+// (phone-9) is included below with keep: true so it stays applied with a GPU and is never saved
+// to idroid-restore.
 var duoCodePatches = []codePatch{
 	// The window server's two (windowServerPatches counts them): AccelServer::renderer() to
 	// Server::sw_renderer(), CAMetalContextCreate() returns NULL.
@@ -1033,6 +1033,11 @@ var duoCodePatches = []codePatch{
 		words: []uint32{0x94B15EF4}},
 	{addr: 0x1A5401018, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
 		words: []uint32{0xD503201F}},
+	// CMCapture (24B91034): skip FigCapturePreloadShaders' call to PrewarmThreadSafeSBPs
+	// (same BL +0x360 word as 24B156 phone-9, verified by SHA-256). Keep with a GPU so
+	// cameracaptured never compiles unused Apple-ISP VideoProcessor pipelines at boot.
+	{addr: 0x1B074E658, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
+		words: []uint32{0xD503201F}, keep: true},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
@@ -1648,7 +1653,7 @@ func patchCache(dir string) error {
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-14\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU
-	duoCachePatchVersion   = "duo-6\n"    // an iPhone Duo's (arm64e_x1 cache): 1: the phone-11 list; 2: phone 12-14 too; 6: probe ISP call sites at retPC-4 and fix export trie flags/bounds; 5: probe ISP calls; 4: save the prewarm diagnostic; 3: skip cameracaptured ISP shader prewarm where its call is located by name (prewarm.go; the phone's is phone-9, by address)
+	duoCachePatchVersion   = "duo-7\n"    // an iPhone Duo's (arm64e_x1 cache): 1: the phone-11 list; 2: phone 12-14 too; 7: skip cameracaptured ISP shader prewarm at 0x1B074E658 with keep:true; 6: probe ISP call sites at retPC-4 and fix export trie flags/bounds; 5: probe ISP calls; 4: save the prewarm diagnostic; 3: skip cameracaptured ISP shader prewarm where its call is located by name (prewarm.go; the phone's is phone-9, by address)
 )
 
 func refreshCachePatches(root string) error {

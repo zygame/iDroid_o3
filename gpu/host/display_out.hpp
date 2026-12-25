@@ -57,16 +57,28 @@ class DisplayOut {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
-    reader_ = make_reader(&window_);
+    reader_ = make_reader(width_, height_, &window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
     std::thread([this, parent] { link_loop(parent); }).detach();
     return true;
   }
 
+  // Resizes the display's backing AImageReader and replaces the active ANativeWindow so a
+  // multi-panel guest (e.g. iPhone Duo) keeps zero-copy AHardwareBuffer presentation across
+  // panel switches. Serialized against disconnect replacement.
+  bool resize(uint32_t width, uint32_t height) {
+    if (!width || !height || width > 8192 || height > 8192) return false;
+    std::lock_guard<std::mutex> replace_hold(replace_lock_);
+    if (width == width_ && height == height_) return true;
+    if (!replace_reader_locked(width, height)) return false;
+    say_("the display: resized to %ux%u", width, height);
+    return true;
+  }
+
   ANativeWindow* window() const { return window_; }
-  uint32_t width() const { return width_; }
-  uint32_t height() const { return height_; }
+  uint32_t width() const { return width_.load(std::memory_order_acquire); }
+  uint32_t height() const { return height_.load(std::memory_order_acquire); }
   int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
 
   // Whether the app shows what is presented now.
@@ -164,7 +176,7 @@ class DisplayOut {
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
 
-  AImageReader* make_reader(ANativeWindow** window) {
+  AImageReader* make_reader(uint32_t width, uint32_t height, ANativeWindow** window) {
     // On ARM Mali with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor AFBC/tiled
     // layouts that SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy.
     const uint64_t usage = panvk_
@@ -172,7 +184,7 @@ class DisplayOut {
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
-    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
@@ -199,8 +211,13 @@ class DisplayOut {
   // The old images are still acquired. Once the window thread has destroyed its
   // producer, deleting that reader cannot return them to a live swapchain.
   bool replace_reader() {
+    std::lock_guard<std::mutex> replace_hold(replace_lock_);
+    return replace_reader_locked(width_.load(std::memory_order_relaxed), height_.load(std::memory_order_relaxed));
+  }
+
+  bool replace_reader_locked(uint32_t width, uint32_t height) {
     ANativeWindow* next_window = nullptr;
-    AImageReader* next = make_reader(&next_window);
+    AImageReader* next = make_reader(width, height, &next_window);
     if (!next) return false;
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -215,7 +232,14 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        held_.clear();  // AImageReader_delete also deletes each acquired image.
+        width_.store(width, std::memory_order_release);
+        height_.store(height, std::memory_order_release);
+        // AImageReader_delete also deletes each acquired image of `discard`; keep any
+        // frame/buffer already sent from `next`.
+        for (auto it = held_.begin(); it != held_.end();)
+          it = it->second.source == discard ? held_.erase(it) : std::next(it);
+        for (auto it = sent_.begin(); it != sent_.end();)
+          it = it->second == discard ? sent_.erase(it) : std::next(it);
         retired_ = false;
         sync_gate_locked();
       }
@@ -388,7 +412,7 @@ class DisplayOut {
                          d.height};
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
+      if (ok) sent_.emplace(id, source);
     }
     const uint32_t seq = ++seq_;
     // An app that says when a frame is on the glass is asked of every swap's frame, so that the
@@ -433,7 +457,7 @@ class DisplayOut {
       return;
     }
     if (fence >= 0) close(fence);
-    held_[seq] = image;
+    held_[seq] = {source, image};
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -563,7 +587,7 @@ class DisplayOut {
         if (released) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+            AImage_deleteAsync(it->second.image, fence);
             fence = -1;
             held_.erase(it);
             image_released_.notify_one();
@@ -649,7 +673,7 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
-  uint32_t width_ = 0, height_ = 0;
+  std::atomic<uint32_t> width_{0}, height_{0};
   std::string relay_;
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
@@ -657,6 +681,7 @@ class DisplayOut {
   DisplayPace pace_;
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
+  std::mutex replace_lock_;  // serializes replace_reader / resize
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
@@ -673,10 +698,14 @@ class DisplayOut {
   bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
-  std::set<uint64_t> sent_;          // the buffers this link's app knows
+  struct HeldImage {
+    AImageReader* source;
+    AImage* image;
+  };
+  std::map<uint64_t, AImageReader*> sent_;  // the buffers this link's app knows, by reader
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  std::map<uint32_t, HeldImage> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.

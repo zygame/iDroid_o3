@@ -48,6 +48,7 @@ struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
   uint32_t width, height;
+  uint64_t used;
 };
 
 // The layer, held by the surface it lies on and by each transaction whose end is yet to come
@@ -102,6 +103,7 @@ static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
+static uint64_t g_buffer_use;
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
@@ -1201,7 +1203,18 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
       for (int i = 0; slot < 0 && i < kBuffers; ++i)
         if (!g_buffers[i].buffer) slot = i;
-      if (slot < 0) slot = (int)(id % kBuffers);
+      if (slot < 0) {
+        // When all slots are full (e.g. after dynamic display resizes on a multi-panel device),
+        // evict the least-recently-used buffer, preferring stale dimensions over active ones.
+        int stale = -1, oldest = 0;
+        for (int i = 0; i < kBuffers; ++i) {
+          if (g_buffers[i].used < g_buffers[oldest].used) oldest = i;
+          if ((g_buffers[i].width != p.c || g_buffers[i].height != p.d) &&
+              (stale < 0 || g_buffers[i].used < g_buffers[stale].used))
+            stale = i;
+        }
+        slot = stale >= 0 ? stale : oldest;
+      }
       if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
         // The same buffer again (the host forgets what this end knows while the panel has no
         // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger
@@ -1209,9 +1222,10 @@ static void serve(int fd) {
         // new handle is sent as cached, and each frame in it would be lost ("invalid buffer id").
         AHardwareBuffer_release(buffer);
         g_buffers[slot].width = p.c, g_buffers[slot].height = p.d;
+        g_buffers[slot].used = ++g_buffer_use;
       } else {
         if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
-        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d, ++g_buffer_use};
       }
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrameTime) {
@@ -1246,7 +1260,11 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
-        if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
+        if (g_buffers[i].buffer && g_buffers[i].id == id) {
+          b = &g_buffers[i];
+          b->used = ++g_buffer_use;
+          break;
+        }
       int resized = 0;
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;

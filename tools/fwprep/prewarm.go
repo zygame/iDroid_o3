@@ -385,32 +385,6 @@ func replayDuoPrewarm(dir string) {
 	}
 }
 
-func probeISPCallSite(files []cacheFileMaps, header *cmCaptureHeader, retPC uint64, logf func(string, ...any)) {
-	callPC := uint64(0)
-	if retPC >= 4 {
-		callPC = retPC - 4
-		if header.inText(callPC) {
-			if b, ok := readCacheAt(files, callPC, 4); ok {
-				w := le.Uint32(b)
-				if dst, isBL := blTarget(callPC, w); isBL {
-					logf("ISP %#x (ret %#x) BL %#x local=%t sha256=%s", callPC, retPC, dst, header.inText(dst), wordDigest(w))
-					return
-				}
-			}
-		}
-	}
-	if header.inText(retPC) {
-		if b, ok := readCacheAt(files, retPC, 4); ok {
-			w := le.Uint32(b)
-			if dst, isBL := blTarget(retPC, w); isBL {
-				logf("ISP %#x (at addr) BL %#x local=%t sha256=%s", retPC, dst, header.inText(dst), wordDigest(w))
-				return
-			}
-		}
-	}
-	logf("ISP %#x/%#x no direct BL", callPC, retPC)
-}
-
 func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) {
 	images, err := imageAddresses(main, []string{cmCaptureImage})
 	if err != nil || len(images) != 1 {
@@ -520,12 +494,6 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 		prewarmLogf("CMCapture at %#x does not export FigCapturePreloadShaders where this can read it", imageAddr)
 	}
 	if prewarm == 0 {
-		// Return PCs from the 1507 ISP bundle load. Read only, never patch by proximity.
-		if imageAddr == 0x1b0404000 && preload == 0x1b074d93c {
-			for _, retPC := range []uint64{0x1b074e658, 0x1b0750284, 0x1b0490740} {
-				probeISPCallSite(files, header, retPC, prewarmLogf)
-			}
-		}
 		prewarmLogf("PrewarmThreadSafeSBPs is not exported by CMCapture, so its call site cannot be " +
 			"located by name and no address is guessed; the prewarm is left as it is. " +
 			"Locating it needs the Duo cache's local symbols (the .symbols file the install discards) " +

@@ -45,7 +45,7 @@ final class DuoDisplay {
      * unfolded one's turns held like a book are found from both (the folded one's not seen yet,
      * from the unfolded one's shape).
      */
-    static int pictureTurns(Context c, int screenTurns) {
+    static int pictureTurns(Context c, int screenTurns, boolean portraitLocked) {
         boolean unfolded = onUnfoldedScreen(c);
         float[] in = naturalInches(c);
         android.content.SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -58,7 +58,7 @@ final class DuoDisplay {
         }
         int book = DuoTurns.bookTurns(prefs.getFloat(UNFOLDED_WIDTH, 0f), prefs.getFloat(UNFOLDED_HEIGHT, 0f),
                 prefs.getFloat(FOLDED_LONG, 0f));
-        return DuoTurns.pictureTurns(screenTurns, unfolded, book);
+        return DuoTurns.pictureTurns(screenTurns, unfolded, book, portraitLocked);
     }
 
     /** Where the screens' sizes are noted (pictureTurns). */

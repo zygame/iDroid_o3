@@ -332,7 +332,7 @@ class NetworkDnsTest(unittest.TestCase):
                 f"package {package}; public class {name} {{{body}}}\n", encoding="utf-8")
         (cls.classes / "NetworkDnsReplay.java").write_text(DRIVER, encoding="utf-8")
         subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-d", cls.classes,
-                        *cls.classes.glob("*.java"), PANEL / "NetworkLink.java"], check=True)
+                        *cls.classes.glob("*.java"), PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java"], check=True)
 
     def replay(self, scenario, policy="plain"):
         with tempfile.TemporaryDirectory() as home:

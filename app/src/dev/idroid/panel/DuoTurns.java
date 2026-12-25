@@ -41,9 +41,10 @@ final class DuoTurns {
      * The unfolded screen's quarter turns held open like a book, as PanelView counts them (from
      * portrait: a screen whose own way up is landscape is a quarter turn at Surface.ROTATION_0),
      * from its sides its own way up and the folded screen's longer side (any one length unit).
-     * Where the folded screen's is not known yet (0 or less), its shape says: a near square one
-     * (long side under 1.25 of the short: a MIX Fold 4's, a Pixel 10 Pro Fold's) is held its own
-     * way up, a longer one (a Xiaomi 18 Fold's, 1.41) a quarter turn from it.
+     * Where the folded screen's is not known yet (0 or less), its shape says: a landscape screen
+     * (a Pixel Fold's, a Galaxy Z Fold 8's) or a near-square portrait one (a MIX Fold 4's, a
+     * Pixel 10 Pro Fold's) is held its own way up, a tall portrait one (a Xiaomi 18 Fold's, 1.41)
+     * a quarter turn from it.
      */
     static int bookTurns(float unfoldedWidth, float unfoldedHeight, float foldedLong) {
         if (!(unfoldedWidth > 0f) || !(unfoldedHeight > 0f)) return 3;
@@ -51,8 +52,7 @@ final class DuoTurns {
         if (foldedLong > 0f)
             rotation = Math.abs(unfoldedHeight - foldedLong) <= Math.abs(unfoldedWidth - foldedLong) ? 0 : 3;
         else
-            rotation = Math.max(unfoldedWidth, unfoldedHeight) < 1.25f * Math.min(unfoldedWidth, unfoldedHeight)
-                    ? 0 : 3;
+            rotation = unfoldedHeight >= 1.25f * unfoldedWidth ? 3 : 0;
         return unfoldedWidth > unfoldedHeight ? (rotation + 1) & 3 : rotation;
     }
 
@@ -64,6 +64,16 @@ final class DuoTurns {
      * quarter turn more for the inner panel's.
      */
     static int pictureTurns(int screenTurns, boolean unfoldedScreen, int bookTurns) {
+        return pictureTurns(screenTurns, unfoldedScreen, bookTurns, false);
+    }
+
+    /**
+     * As {@link #pictureTurns(int, boolean, int)}, with orientation lock (`portraitLocked`):
+     * locked upright means `deviceTurns == 0`, which is picture turn 0 on the folded outer panel
+     * and picture turn 3 (upright like a book) on the unfolded inner panel.
+     */
+    static int pictureTurns(int screenTurns, boolean unfoldedScreen, int bookTurns, boolean portraitLocked) {
+        if (portraitLocked) return unfoldedScreen ? 3 : 0;
         if (!unfoldedScreen) return screenTurns & 3;
         return (screenTurns - bookTurns - 1) & 3;
     }

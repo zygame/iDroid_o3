@@ -22,6 +22,9 @@ public class PanelFrames {
  volatile boolean gpu, painting;
  final AtomicInteger copies=new AtomicInteger();
  Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight;
+ static final int FRAME_RING=4;
+ final Bitmap[] frameRing=new Bitmap[]{new Bitmap(), null, null, null};
+ int frameRingNext;
  Object externalHolder;
  static class Bitmap {
   static PanelFrames owner;
@@ -75,7 +78,9 @@ class PanelFallbackPublicationTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK")
     def test_real_on_frame_wait_and_handoff(self):
         source=(ROOT/"app/src/dev/idroid/panel/PanelView.java").read_text()
-        methods=block(source,"private boolean skipLinkFrame(")+"\n"+block(source,"public boolean onFrame(")
+        methods=(block(source,"private void clearFramesLocked(")+"\n"
+                 +block(source,"private boolean skipLinkFrame(")+"\n"
+                 +block(source,"public boolean onFrame("))
         with tempfile.TemporaryDirectory() as d:
             p=Path(d); (p/"PanelFrames.java").write_text(JAVA.replace("__METHODS__",methods))
             subprocess.run(["javac","--release","8","-d",d,str(p/"PanelFrames.java")],check=True,timeout=30)

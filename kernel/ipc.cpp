@@ -2202,7 +2202,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (g->tasks[g_task].camera_daemon && !m->from_kernel && m->camera_client &&
             m->sender_pid != g->tasks[g_task].pid) {
           camera_port = id;
-          camera_reply = m->reply_port;
+          camera_reply = m->has_io_notifier ? 0 : m->reply.port;
         }
         meta = prepare_copyout_msg(m, id, options);
         meta.size = msg_bytes;
@@ -4504,7 +4504,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                     ((g->tasks[target].camera_daemon && g->tasks[g_task].camera_client) ||
                      (g->tasks[g_task].camera_daemon && g->tasks[target].camera_client))) {
                   camera_dest = dest_id;
-                  camera_reply = m->reply_port;
+                  camera_reply = m->has_io_notifier ? 0 : m->reply.port;
                   camera_source = g->tasks[g_task].pid;
                   camera_target = g->tasks[target].pid;
                 }

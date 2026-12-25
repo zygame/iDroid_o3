@@ -383,43 +383,82 @@ func TestSkipDuoShaderPrewarm(t *testing.T) {
 	}
 }
 
-func TestProbeISPCallSite(t *testing.T) {
-	const (
-		base   = prewarmFixtureBase
-		text   = base + prewarmFixtureText
-		target = base + prewarmSymbolOff
-	)
-	call := branch(text, target) | 0x80000000
-	_, path := prewarmFixture(t, duoCacheUUID, prewarmTrie(false), []uint32{call, insnRet})
-	files := []cacheFileMaps{{
-		path: path,
-		maps: []mapping{{addr: base, foff: 0x4000, size: 0x4000, initp: 5}},
-	}}
-	header := &cmCaptureHeader{
-		sections: []addrRange{{addr: text, size: 0x400}},
+func TestDuoPrewarmPatchKeepNotRestored(t *testing.T) {
+	const site = uint64(0x1B074E658)
+	var found *codePatch
+	for i := range duoCodePatches {
+		if duoCodePatches[i].addr == site {
+			found = &duoCodePatches[i]
+			break
+		}
 	}
-	var lines []string
-	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-
-	// Return PC points after BL (retPC = text+4, callPC = text).
-	probeISPCallSite(files, header, text+4, logf)
-	want := fmt.Sprintf("ISP %#x (ret %#x) BL %#x local=true sha256=%s", text, text+4, target, wordDigest(call))
-	if len(lines) != 1 || lines[0] != want {
-		t.Fatalf("retPC-4 probe = %q, want %q", lines, want)
+	if found == nil {
+		t.Fatalf("duoCodePatches missing %#x", site)
+	}
+	if !found.keep {
+		t.Fatalf("duoCodePatches[%#x].keep = false, want true", site)
+	}
+	if len(found.words) != 1 || found.words[0] != insnNop {
+		t.Fatalf("duoCodePatches[%#x].words = %#x, want [%#x]", site, found.words, insnNop)
+	}
+	if found.sum != "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0" {
+		t.Fatalf("duoCodePatches[%#x].sum = %q", site, found.sum)
 	}
 
-	// Fallback when address itself holds a BL (callPC = text-4 is outside text).
-	lines = nil
-	probeISPCallSite(files, header, text, logf)
-	wantFallback := fmt.Sprintf("ISP %#x (at addr) BL %#x local=true sha256=%s", text, target, wordDigest(call))
-	if len(lines) != 1 || lines[0] != wantFallback {
-		t.Fatalf("at-addr fallback probe = %q, want %q", lines, wantFallback)
+	// Build a minimal cache mapping covering site with the matching BL word (from 24B91034),
+	// apply activePatches, and verify idroid-restore does not record site.
+	orig := branch(site, 0x1B074E9B8) | 0x80000000
+	if got := wordDigest(orig); got != found.sum {
+		t.Fatalf("constructed BL digest = %s, want %s", got, found.sum)
 	}
+	buf := make([]byte, 0x8000)
+	le.PutUint32(buf[0x10:], 0x4000) // mappingOffset
+	le.PutUint32(buf[0x14:], 1)      // mappingCount
+	le.PutUint64(buf[0x4000:], site&^0xFFF)
+	le.PutUint64(buf[0x4008:], 0x4000)
+	le.PutUint64(buf[0x4010:], 0x4000)
+	le.PutUint32(buf[0x401C:], 5)
+	off := uint64(0x4000) + (site & 0xFFF)
+	le.PutUint32(buf[off:], orig)
 
-	// Neither retPC-4 nor retPC holds a direct BL.
-	lines = nil
-	probeISPCallSite(files, header, text+8, logf)
-	if len(lines) != 1 || !strings.Contains(lines[0], "no direct BL") {
-		t.Fatalf("no-BL probe = %q", lines)
+	oldActive := activePatches
+	activePatches = []codePatch{*found}
+	replaced.Lock()
+	oldUUID, oldWords := replaced.uuid, replaced.words
+	replaced.uuid, replaced.words = duoCacheUUID, map[uint64]uint32{}
+	replaced.Unlock()
+	t.Cleanup(func() {
+		activePatches = oldActive
+		replaced.Lock()
+		replaced.uuid, replaced.words = oldUUID, oldWords
+		replaced.Unlock()
+	})
+
+	n, err := applyCodePatches(buf)
+	if err != nil || n != 1 {
+		t.Fatalf("applyCodePatches = (%d, %v), want (1, nil)", n, err)
+	}
+	if got := le.Uint32(buf[off:]); got != insnNop {
+		t.Fatalf("patched word = %#x, want %#x", got, insnNop)
+	}
+	replaced.Lock()
+	_, saved := replaced.words[site]
+	replaced.Unlock()
+	if saved {
+		t.Fatalf("keep:true patch %#x was recorded in replaced.words", site)
+	}
+	dir := t.TempDir()
+	if err := saveReplaced(dir); err != nil {
+		t.Fatalf("saveReplaced: %v", err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatalf("saveAppsRestore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, restoreFile)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected %s created for keep:true patch only", restoreFile)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected %s created for keep:true patch only", appsRestoreFile)
 	}
 }
+

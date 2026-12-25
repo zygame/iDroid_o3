@@ -174,7 +174,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
-    private Bitmap spareFrame;
+    private static final int FRAME_RING = 4;
+    private final Bitmap[] frameRing = new Bitmap[FRAME_RING];  // guarded by lock
+    private int frameRingNext;                                  // guarded by lock
     static final java.util.concurrent.atomic.AtomicLong bitmapDraws = new java.util.concurrent.atomic.AtomicLong();
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
@@ -835,8 +837,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void layoutScreen(int width, int height) {
         int screenTurns = displayQuarterTurns(width, height);
         // An iPhone Duo's inner panel on an unfolded screen held its own way up like a book (a MIX
-        // Fold 4's) is shown a quarter turn from the screen's (DuoTurns).
-        int q = duo ? DuoDisplay.pictureTurns(getContext(), screenTurns) : screenTurns;
+        // Fold 4's) is shown a quarter turn from the screen's (DuoTurns). When locked upright
+        // (`portraitLocked`), the inner panel lies at picture turn 3 (deviceTurns == 0).
+        int q = duo ? DuoDisplay.pictureTurns(getContext(), screenTurns, portraitLocked) : screenTurns;
         int deviceTurns = duo ? DuoDisplay.deviceTurns(getContext(), q) : q;
         float aspect = defaultAspect;
         int panelWidth = 0, panelHeight = 0;
@@ -1157,6 +1160,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 LockScreen.SIDE_BUTTON_RETRY_MS + 100);
     }
 
+    /** Clears the CPU fallback bitmap and its rotation ring. Guarded by lock. */
+    private void clearFramesLocked() {
+        frame = null;
+        java.util.Arrays.fill(frameRing, null);
+        frameRingNext = 0;
+    }
+
+    /** Layer opacity at `now`: hides stale frames from the other Duo panel during a fold/unfold grace window. Guarded by lock. */
+    private float layerAlpha(long now) {
+        float alpha = shown(now);
+        if (duo && alpha > 0f) {
+            long hostSize = DisplayLink.frameSize();
+            int fw = (int) (hostSize >>> 32), fh = (int) hostSize;
+            if (fw > 0 && fh > 0 && !ofThisScreen(fw, fh)) {
+                removeCallbacks(redrawAfterGrace);
+                postDelayed(redrawAfterGrace,
+                        Math.max(1, otherPanelSince + OTHER_PANEL_GRACE_MS - android.os.SystemClock.uptimeMillis()));
+                return 0f;
+            }
+        }
+        return alpha;
+    }
+
     /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
     private void placeLayer() {
         int l, t, w, h, q;
@@ -1175,7 +1201,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             w = Math.round(screen.right * sx) - l;
             h = Math.round(screen.bottom * sy) - t;
             q = quarterTurns;
-            alpha = shown(SystemClock.uptimeMillis());
+            alpha = layerAlpha(SystemClock.uptimeMillis());
         }
         // A failure keeps the layer hidden here too: a relayout or a power update must not
         // bring it back over the reason.
@@ -1194,7 +1220,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
-                if (layerOnScreen) frame = spareFrame = null;
+                if (layerOnScreen) clearFramesLocked();
                 showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
             }
@@ -1214,7 +1240,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 shown = iosShown(now);
                 boolean empty = !failed && frame == null && splashStart == 0;
                 needCanvas = !empty || !surfaceCleared;
-                alpha = shown(now);
+                alpha = layerAlpha(now);
                 if (!failed && alpha > 0f && !orientationSynced) {
                     orientationSynced = true;
                     orientationResyncPosted = true;
@@ -1544,7 +1570,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
-            frame = spareFrame = null;
+            clearFramesLocked();
         }
         if (hadFrame) draw();
         // A Mac's or a TV's first frame says that its system is up (up()), and may come once
@@ -1666,7 +1692,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hadFrame;
         synchronized (lock) {
             hadFrame = frame != null;
-            frame = spareFrame = null;
+            clearFramesLocked();
             ++linkFrames;
         }
         if (hadFrame) draw();
@@ -1730,18 +1756,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onFrame(int width, int height, ByteBuffer pixels) {
         if (skipLinkFrame()) return false;
         boolean resized = false;
-        // Keep a bitmap immutable until the canvas that references it is posted.
+        // Keep submitted bitmaps immutable while RenderThread finishes drawing previous frames.
         synchronized (drawLock) {
             if (skipLinkFrame()) return false; // GPU may have taken over while waiting
             synchronized (lock) {
                 if (keptAside(width, height, pixels)) return false;
                 resized = frame == null || frame.getWidth() != width || frame.getHeight() != height;
-                // Avoid overwriting the last bitmap submitted to the hardware canvas.
-                Bitmap next = resized ? null : spareFrame;
-                if (next == null || next.getWidth() != width || next.getHeight() != height)
+                if (resized) {
+                    java.util.Arrays.fill(frameRing, null);
+                    frameRingNext = 0;
+                }
+                Bitmap next = frameRing[frameRingNext];
+                if (next == null || next.getWidth() != width || next.getHeight() != height) {
                     next = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    frameRing[frameRingNext] = next;
+                }
                 next.copyPixelsFromBuffer(pixels);
-                spareFrame = resized ? null : frame;
+                frameRingNext = (frameRingNext + 1) % FRAME_RING;
                 frame = next;
                 ++linkFrames;
             }

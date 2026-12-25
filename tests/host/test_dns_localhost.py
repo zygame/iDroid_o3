@@ -91,10 +91,12 @@ int main(void) {
         code = r"""
 #include <arpa/inet.h>
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
+static _Atomic unsigned long g_udp_queries, g_udp_answered;
 static int calls;
 static int lookup(const char *key, void *out, size_t *len, void *name, size_t n) {
     assert(!strcmp(key, "net.idroid.resolve4") && *len >= 4);
