@@ -51,7 +51,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "site"
 BASE = "https://idroid.run"
-REPO = "tiann/iDroid"
+REPO = "zygame/iDroid_o3"
 
 LANGS = ("en", "zh")
 OTHER = {"en": "zh", "zh": "en"}
@@ -447,7 +447,7 @@ def releases_index_source(rels):
   <div class="wrap">
     <!--#crumbs-->
     <h1><span class="en">Releases</span><span class="zh">版本</span></h1>
-    <p class="lede"><span class="en">Each version's notes, newest first. A new version installs over the one before and keeps the iOS system. Between releases, every change is built as a <a href="https://github.com/tiann/iDroid/releases/tag/beta">beta</a>, untested; Settings → About and updates offers it.</span><span class="zh">各版本的更新说明，从新到旧。新版本可以覆盖安装在旧版本上，iOS 系统会保留。两个版本之间，每次改动都会构建一个未经测试的<a href="https://github.com/tiann/iDroid/releases/tag/beta">测试版</a>，可以在 设置 → 关于与更新 中开启。</span></p>
+    <p class="lede"><span class="en">Each version's notes, newest first. A new version installs over the one before and keeps the iOS system. Between releases, every change is built as a <a href="https://github.com/{REPO}/releases/tag/beta">beta</a>, untested; Settings → About and updates offers it.</span><span class="zh">各版本的更新说明，从新到旧。新版本可以覆盖安装在旧版本上，iOS 系统会保留。两个版本之间，每次改动都会构建一个未经测试的<a href="https://github.com/{REPO}/releases/tag/beta">测试版</a>，可以在 设置 → 关于与更新 中开启。</span></p>
     <ul class="relist en">
 {items("en")}
     </ul>

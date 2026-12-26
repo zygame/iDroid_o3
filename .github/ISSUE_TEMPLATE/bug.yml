@@ -20,7 +20,7 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I use the [latest release](https://github.com/tiann/iDroid/releases/latest). Coming from v0.1, I uninstalled it and prepared the firmware again.
+        - label: I use the [latest release](https://github.com/zygame/iDroid_o3/releases/latest). Coming from v0.1, I uninstalled it and prepared the firmware again.
           required: true
         - label: I read the known issues and searched the issues, closed ones too.
           required: true

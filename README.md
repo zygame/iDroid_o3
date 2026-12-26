@@ -206,7 +206,7 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 
 <p align="center">
   <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
+  <a href="https://github.com/zygame/iDroid_o3/releases/latest">Download APK</a> ·
   <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
   <a href="KNOWN-ISSUES.md">Known Issues</a> ·
   <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
@@ -319,9 +319,9 @@ The in-app setup guide checks your device automatically. See
 ## Getting started
 
 1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
+   [Releases](https://github.com/zygame/iDroid_o3/releases/latest), install it, and open it.
    Untested builds of the latest code, made at every change, are the
-   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
+   [beta](https://github.com/zygame/iDroid_o3/releases/tag/beta) pre-release; turn on
    **Settings → About and updates → Beta builds** to be offered them in the app.
 2. Choose a system (iOS unless you pick another) and follow the first-run setup guide:
    - **Check device:** checks processor, kernel, memory, storage, and GPU.
