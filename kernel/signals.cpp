@@ -1713,6 +1713,33 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
 
 }  // namespace
 
+// A CoreMedia watchdog traps on its timer thread, not on the stalled worker.
+// Take bounded snapshots only on the fatal path. Other threads may exit while
+// sampled, so read both host fields and saved registers via process_vm_readv.
+static void log_camera_waiters() {
+  unsigned left = 16;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const auto base = reinterpret_cast<uintptr_t>(th);
+    uintptr_t ctx = 0, check = 0;
+    int32_t tid = 0;
+    if (!read_guest(base + offsetof(ThreadHost, in_call), &ctx, sizeof ctx) || !ctx ||
+        !read_guest(base + offsetof(ThreadHost, host_tid), &tid, sizeof tid) || tid <= 0) continue;
+    const auto regs = ctx + offsetof(ucontext_t, uc_mcontext);
+    uint64_t pc, lr, fp;
+    if (!read_guest(regs + offsetof(mcontext_t, pc), &pc, sizeof pc) || !vm::in_guest(pc) ||
+        !read_guest(regs + offsetof(mcontext_t, regs[30]), &lr, sizeof lr) ||
+        !read_guest(regs + offsetof(mcontext_t, regs[29]), &fp, sizeof fp) ||
+        !read_guest(base + offsetof(ThreadHost, in_call), &check, sizeof check) ||
+        check != ctx || slot.load(std::memory_order_acquire) != th) continue;
+    logf("ikernel: camera waiter tid %d pc %#llx lr %#llx", tid,
+         (unsigned long long)pc, (unsigned long long)lr);
+    log_crash_images(pc, lr, fp);
+    if (!--left) break;
+  }
+}
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1740,6 +1767,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   log_crash_images(m.pc, m.regs[30], m.regs[29]);
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
+  if (sig == SIGTRAP && !strcmp(g_exe_path, "/usr/libexec/cameracaptured")) log_camera_waiters();
 }
 
 // Apple implementation-defined system registers some cache code touches; emulated

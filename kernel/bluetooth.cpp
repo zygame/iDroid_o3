@@ -46,6 +46,7 @@ struct Controller {
   bool pairing_events = false;
   bool scanning = false, meta_events = false, reports = false;
   bool enhanced_complete = false, listed = false;
+  bool duo_vendor_pending = false;
   uint8_t filter[7]{};
   Clock::time_point inquiry = never;
 
@@ -79,6 +80,9 @@ struct Controller {
       if (n != size) status = 0x12;
       return !status;
     };
+    // 24B91034 sends ff0b directly after fc06 at controller startup.
+    // Consume the window even on an invalid command. No vendor payload is retained.
+    const bool after_setup = std::exchange(duo_vendor_pending, false);
     switch (opcode) {
       case 0x0c03:  // Reset retains the controller address.
         if (required(0)) {
@@ -257,7 +261,11 @@ struct Controller {
         // Acknowledge only the observed six-byte setup. Its semantics are
         // unconfirmed: do not change the BD_ADDR or relay vendor data.
         if (!duo_setup) status = 1;
-        else required(6);
+        else duo_vendor_pending = required(6);
+        break;
+      case 0xff0b:
+        if (!duo_setup || !after_setup) status = 1;
+        else required(16);
         break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
@@ -871,8 +879,14 @@ void* serve(void* opaque) {
     int r = poll(fds, 6, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
-    if (!fds[0].revents) {
-      if (fds[5].revents && !central.receive(events)) break;
+    // A resumed route has no second Connection Complete. If its confirmation
+    // and the next HCI command are both queued, consume the confirmation first
+    // so Set Connection Encryption sees the verified link. Keep other traffic
+    // behind HCI as before (in particular, paging is still cancellable).
+    const bool confirming = classic.resume && classic.stage == ClassicPairing::Verify &&
+                            (fds[4].revents & POLLIN) && (fds[0].revents & POLLIN);
+    if (!fds[0].revents || confirming) {
+      if (!confirming && fds[5].revents && !central.receive(events)) break;
       if (fds[4].revents && classic.stage == ClassicPairing::Audio) {
         if (!classic.receive(events, visibility)) break;
         if (classic.stage == ClassicPairing::Idle) end_offer();
@@ -911,6 +925,7 @@ void* serve(void* opaque) {
           if (!classic.finish(events, approved && Clock::now() < classic.deadline)) break;
         }
       }
+      if (confirming) continue;
       if (fds[3].revents) {
         uint8_t record[10 + 248], result[258]{};
         ssize_t n = recv(inquiry, record, sizeof record, MSG_TRUNC);
@@ -957,6 +972,7 @@ void* serve(void* opaque) {
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
+    if (op != 0xff0b) state.duo_vendor_pending = false;  // includes commands handled outside Controller
     if (op == 0x0405) {  // Create Connection from the guest's Classic device row
       uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
       if (packet[3] != 13) status[3] = 0x12;

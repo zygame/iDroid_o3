@@ -51,7 +51,7 @@ Model& get() { static Model model; return model; }
 const char* g_exe_path = "/usr/libexec/cameracaptured";
 bool conforms(Node&, const char*) { return true; }
 void logf(const char*, ...) {}
-bool run(unsigned scalar_out = 1, unsigned selector = 3, bool async = false,
+bool run(unsigned scalar_out = 0, unsigned selector = 3, bool async = false,
          unsigned input_count = 1, unsigned inband_out = 0,
          unsigned ool_in_size = 0, unsigned ool_out = 0) {
     std::string cls = "AppleCamera", inband;
@@ -63,10 +63,18 @@ bool run(unsigned scalar_out = 1, unsigned selector = 3, bool async = false,
     return false;
 }
 int main() {
-    assert(run() && run(0));
+    assert(run() && !run(1));
+    for (unsigned sel : {34, 35, 89}) {
+        assert(run(1, sel, false, 0));
+        assert(!run(0, sel, false, 0) && !run(2, sel, false, 0));
+        assert(!run(1, sel, true, 0) && !run(1, sel, false, 1));
+        assert(!run(1, sel, false, 0, 1) && !run(1, sel, false, 0, 0, 0, 8));
+    }
+    assert(run(0, 4, false, 0) && !run(1, 4, false, 0));
+    assert(!run(1, 88, false, 0) && !run(0, 3, true) && !run(0, 3, false, 0));
     assert(!run(2) && !run(1, 4) && !run(1, 3, true) && !run(1, 3, false, 0));
-    assert(!run(1, 3, false, 1, 4) && !run(1, 3, false, 1, 0, 8));
-    assert(!run(1, 3, false, 1, 0, 0, 8));
+    assert(!run(0, 3, false, 1, 4) && !run(0, 3, false, 1, 0, 8));
+    assert(!run(0, 3, false, 1, 0, 0, 8));
     cn.type = 41; assert(!run()); cn.type = 42;
     g_nodes[0].socket = "custom"; assert(!run()); g_nodes[0].socket.clear();
     g_nodes[0].name = "other"; assert(!run()); g_nodes[0].name = "iDroidCamera";
