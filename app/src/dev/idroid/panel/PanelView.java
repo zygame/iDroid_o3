@@ -761,10 +761,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         if (more) postOnAnimation(settle);
+        else if (duo && getContext() instanceof MainActivity)
+            ((MainActivity) getContext()).duoSurfaceSettled(this);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        duoRecovery.reset();
         endFling();
         if (ticking) {
             ticking = false;
@@ -2020,7 +2023,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!surfaceReady || externalHolder != null) return;
         }
         android.view.Surface surface = getHolder().getSurface();
-        if (!surface.isValid()) return;
+        if (surface == null || !surface.isValid()) return;
         try {
             surface.setFrameRate(hz, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                     android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
@@ -2176,6 +2179,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void inputConnection(PanelLink source, int connection) {
         if (link != source) return;
         if (connection != 0 && !source.beginInput(connection)) return;
+        duoRecovery.reset();
         mouseHasLast = false;
         mouseButtons = 0;
         // A press that began on the splash stays suppressed when the connection opens.
@@ -2317,7 +2321,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case 3:  slots.fingerX[finger] = v;      slots.fingerY[finger] = 1f - u; break;
             default: slots.fingerX[finger] = u;      slots.fingerY[finger] = v;      break;
         }
+        if (duo && phase == PanelLink.DOWN && finger == 0) checkDuoProgress();
         link.touch(nanos, finger, phase, slots.fingerX[finger], slots.fingerY[finger], touchMode != MacTouchMode.TOUCHSCREEN);
+    }
+
+    private final DuoRecovery duoRecovery = new DuoRecovery();
+
+    private void checkDuoProgress() {
+        final long frames;
+        synchronized (lock) {
+            if (!connected || !surfaceReady || !panelOn || externalHolder != null || !hasWindowFocus()) {
+                duoRecovery.reset();
+                return;
+            }
+            frames = DisplayLink.frames() + linkFrames;
+        }
+        if (!duoRecovery.stalled(SystemClock.uptimeMillis(), frames)) return;
+        android.util.Log.w("iDroidDisplay", "Duo stalled frames=" + frames + " ms=" + System.nanoTime()/1000000
+                + (DisplayLink.LOADED ? DisplayLink.frameSummary() : ""));
+        link.resyncDuoInput();
     }
 
     // ---- Android's back ----

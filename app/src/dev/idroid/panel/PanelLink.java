@@ -281,6 +281,19 @@ final class PanelLink {
         sendHinge();
     }
 
+    // Refresh only existing state. No fake input, power toggle or guest restart.
+    void resyncDuoInput() {
+        synchronized (this) {
+            android.util.Log.w("iDroidDisplay", "Duo link generation=" + connection
+                    + " ready=" + inputReady + " queued=" + outgoing.size());
+            if (!inputReady || !running || socket == null) return;
+        }
+        sendHinge();
+        retellQuarterTurns();
+        MotionSensors ms = sensors;
+        if (ms != null) ms.refreshOrientation();
+    }
+
     private void sendHinge() {
         float degrees = hingeDegrees;
         if (degrees >= 0) sensor(System.nanoTime(), MotionSensors.HINGE, degrees, hingeInner ? 2 : 1, 0);

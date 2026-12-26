@@ -93,7 +93,7 @@ static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+static _Atomic int64_t g_frames;              // frames the host has sent, all told
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
@@ -635,14 +635,16 @@ JNIEXPORT jstring JNICALL Java_dev_idroid_panel_DisplayLink_frameSummary(JNIEnv*
   pthread_mutex_lock(&interval_lock);
   struct Intervals samples[] = {applied, presented};
   pthread_mutex_unlock(&interval_lock);
-  char report[512];
+  char report[768];
+  const int64_t now = mono_ns();
   size_t pos = 0;
   for (int i = 0; i < 2; ++i) {
     struct Intervals s = samples[i];
     int n = snprintf(report + pos, sizeof report - pos,
-        "\n- %s gen=%u intervals=%u over33=%u over50=%u over100=%u max_us=%lld gaps_over_1s_excluded=%u missing=%u",
+        "\n- %s gen=%u intervals=%u over33=%u over50=%u over100=%u max_us=%lld gaps_over_1s_excluded=%u missing=%u last_age_ms=%lld",
         i ? "Present fence" : "Layer submit", s.generation, s.intervals, s.over33, s.over50,
-        s.over100, (long long)(s.max / 1000), s.idle, s.missing);
+        s.over100, (long long)(s.max / 1000), s.idle, s.missing,
+        s.last > 0 && now >= s.last ? (long long)((now - s.last) / 1000000) : -1LL);
     if (n < 0 || (size_t)n >= sizeof report - pos) break;
     pos += n;
   }
@@ -1313,7 +1315,7 @@ static void serve(int fd) {
         }
       int resized = 0;
       const int had_frame = b && g_layer;
-      if (had_frame) ++g_frames;
+      if (had_frame) atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
       if (had_frame && !skip) {
         interval(&applied, g_generation, t0);
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
@@ -1707,10 +1709,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  int64_t n = g_frames;
-  pthread_mutex_unlock(&g_lock);
-  return n;
+  // Input progress checks must never wait for the Surface transaction lock.
+  return atomic_load_explicit(&g_frames, memory_order_relaxed);
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "duo_recovery.h"
 #include "identity.h"
 #include "iokit.h"
 
@@ -88,6 +89,7 @@ namespace {
 // swap, which the link does not show the host's screen.
 constexpr int kDisplays = 2;
 struct Displays {
+  std::atomic<uint32_t> queued[kDisplays], returned[kDisplays];
   std::atomic<bool> on[kDisplays];
   std::atomic<bool> fresh[kDisplays];  // switched on, and nothing drawn on it since
   std::atomic<int> shown;
@@ -3444,6 +3446,7 @@ void* show_swaps(void*) {
       // A previous surface still on the glass must be released first.
       copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
+    g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
     last_present_ms = frames_now_ms();
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
@@ -3625,6 +3628,7 @@ void swap_end(Swap swap) {
       g_swaps.pop_back();
     }
   }
+  g_displays->queued[swap.display].fetch_add(1, std::memory_order_relaxed);
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
@@ -3787,6 +3791,8 @@ struct HidService {
   uint64_t owner = UINT64_MAX;   // connection index, claimed by map or notification registration
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+  duo::TouchWake wake{};
+  uint64_t last_trace_ms = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -5726,6 +5732,25 @@ void input_from_host(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
     HidService* d = in.kind == hostlink::Input::kTouch ? panel_touchscreen() : nullptr;
     if (d) {
+      if (in.b == 0 && g_displays && g_displays->hinged.load() >= 0) {
+        const auto now = now_ns() / 1000000;
+        const int panel = g_nodes[d->node].name == "touchscreen2" ? 1 : 0;
+        const uint32_t head = d->queue ? __atomic_load_n(&d->queue[1], __ATOMIC_ACQUIRE) : 0;
+        const uint32_t tail = d->queue ? __atomic_load_n(&d->queue[2], __ATOMIC_ACQUIRE) : 0;
+        const bool retry = d->wake.retry(now, d->notify_port, head, tail);
+        if (retry && d->queue && head == __atomic_load_n(&d->queue[1], __ATOMIC_ACQUIRE)) {
+          uint32_t msg[6] = {20, 24, d->notify_port, 0, 0, 0};
+          const auto result = ipc::kernel_send(d->notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+          logf("ikernel: Duo HID wake panel=%d result=%#llx", panel, (unsigned long long)result);
+        }
+        if (retry || now - d->last_trace_ms >= 3000) {
+          d->last_trace_ms = now;
+          logf("ikernel: Duo down ms=%llu panel=%d hinge=%d on=%d ready=%d head=%u tail=%u queued=%u returned=%u",
+               (unsigned long long)now, panel, g_displays->hinged.load(), int(g_displays->on[panel].load()),
+               int(d->queue && d->notify_port), head, tail, g_displays->queued[panel].load(),
+               g_displays->returned[panel].load());
+        }
+      }
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
@@ -7309,26 +7334,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Connection& cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[cn.node], "AppleCamera")) {
-        // V68 observed sequence on type 42: 3, 34, 35, 89, 4. The virtual
-        // bridge has no physical ISP state. Answer only the observed shapes;
-        // never interpret scalar data, claim hardware features or handle OOL.
-        const bool camera_query = (selector == 34 || selector == 35 || selector == 89) &&
-                                  input_count == 0 && scalar_out == 1;
-        const bool camera_control = (selector == 3 && input_count == 1 && scalar_out == 0) ||
-                                    (selector == 4 && input_count == 0 && scalar_out == 0);
-        const bool probe = cls == "AppleCamera" && g_nodes[cn.node].name == "iDroidCamera" &&
-                           g_nodes[cn.node].socket.empty() && !strcmp(identity::get().machine, "iPhone19,4") &&
-                           !strcmp(identity::get().os_build, "24B91034") && cn.type == 42 &&
-                           !async && inband.empty() && !ool_in_size && !ool_out && !inband_out &&
-                           (camera_query || camera_control);
+        const auto& model = identity::get();
+        const auto& camera = g_nodes[cn.node];
+        const bool probe = duo::camera_probe(model.machine, model.os_build, cls, camera.name,
+            !camera.socket.empty(), cn.type, selector, async, input_count,
+            !inband.empty() || ool_in_size || ool_out || inband_out, scalar_out);
         static std::atomic<unsigned> cam_methods{0};
         if (cam_methods.fetch_add(1, std::memory_order_relaxed) < 32)
           logf("ikernel: camera AppleCamera type %u sel %u async %d in %u/%zu out %u/%u ool %llu probe=%d",
                cn.type, selector, async ? 1 : 0, input_count, inband.size(), scalar_out, inband_out,
                (unsigned long long)ool_out, probe ? 1 : 0);
         if (probe) {
-          const uint64_t result = 0;
-          method_reply(nullptr, 0, std::span<const uint64_t>(&result, scalar_out));
+          method_reply(nullptr, 0, {});
           return true;
         }
       }

@@ -46,7 +46,7 @@ struct Controller {
   bool pairing_events = false;
   bool scanning = false, meta_events = false, reports = false;
   bool enhanced_complete = false, listed = false;
-  bool duo_vendor_pending = false;
+  unsigned duo_expected = 0;
   uint8_t filter[7]{};
   Clock::time_point inquiry = never;
 
@@ -82,7 +82,7 @@ struct Controller {
     };
     // 24B91034 sends ff0b directly after fc06 at controller startup.
     // Consume the window even on an invalid command. No vendor payload is retained.
-    const bool after_setup = std::exchange(duo_vendor_pending, false);
+    const unsigned expected = std::exchange(duo_expected, 0u);
     switch (opcode) {
       case 0x0c03:  // Reset retains the controller address.
         if (required(0)) {
@@ -261,11 +261,15 @@ struct Controller {
         // Acknowledge only the observed six-byte setup. Its semantics are
         // unconfirmed: do not change the BD_ADDR or relay vendor data.
         if (!duo_setup) status = 1;
-        else duo_vendor_pending = required(6);
+        else if (required(6)) duo_expected = 0xff0b;
         break;
       case 0xff0b:
-        if (!duo_setup || !after_setup) status = 1;
-        else required(16);
+        if (!duo_setup || expected != opcode) status = 1;
+        else if (required(16)) duo_expected = 0xfe44;
+        break;
+      case 0xfe44:  // observed immediately after ff0b on both 1516 boots
+        if (!duo_setup || expected != opcode) status = 1;
+        else required(24);
         break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
@@ -972,7 +976,7 @@ void* serve(void* opaque) {
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
-    if (op != 0xff0b) state.duo_vendor_pending = false;  // includes commands handled outside Controller
+    if (op != state.duo_expected) state.duo_expected = 0;  // includes commands handled outside Controller
     if (op == 0x0405) {  // Create Connection from the guest's Classic device row
       uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
       if (packet[3] != 13) status[3] = 0x12;

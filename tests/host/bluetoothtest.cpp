@@ -113,6 +113,7 @@ int main() {
   assert(event(rx).size() == 15);
   command(0xfc06, Bytes(6), 1);  // PHONE retains its original vendor command set
   command(0xff0b, Bytes(16), 1);
+  command(0xfe44, Bytes(24), 1);
   auto supported = command(0x1002);
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
@@ -741,6 +742,16 @@ int main() {
   command(0xfc06, Bytes(7), 0x12);
   assert(command(0xfc06, {1,2,3,4,5,6}) == Bytes({4,14,4,1,6,0xfc,0}));
   assert(command(0xff0b, Bytes(16, 0xa5)) == Bytes({4,14,4,1,0x0b,0xff,0}));
+  assert(command(0xfe44, Bytes(24, 0xa5)) == Bytes({4,14,4,1,0x44,0xfe,0}));
+  command(0xfe44, Bytes(24), 1);
+  for (auto length : {23, 25}) {
+    command(0xfc06, Bytes(6));
+    command(0xff0b, Bytes(16));
+    command(0xfe44, Bytes(length), 0x12);
+    command(0xfe44, Bytes(24), 1);
+  }
+  command(0xfc06, Bytes(6));
+  command(0xfe44, Bytes(24), 1);
   command(0xff0b, Bytes(16), 1);  // stale setup
   for (auto length : {15, 17}) {
     command(0xfc06, Bytes(6));
