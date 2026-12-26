@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 /** PenState: an Android stylus as an Apple Pencil (iPad), a mouse (iPhone, Mac) or neither. */
 public final class PenStateTest {

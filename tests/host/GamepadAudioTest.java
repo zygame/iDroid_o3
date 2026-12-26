@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.foldora.o3;
 
-import static dev.idroid.panel.GamepadAudio.identifies;
-import static dev.idroid.panel.GamepadAudio.playback;
+import static dev.foldora.o3.GamepadAudio.identifies;
+import static dev.foldora.o3.GamepadAudio.playback;
 
 /** Host JVM: no USB devices, Android services or media playback needed. */
 public final class GamepadAudioTest {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 public class LockScreenTest {
     private static void check(boolean ok, String what) {

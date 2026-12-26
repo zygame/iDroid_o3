@@ -51,8 +51,8 @@
     <!-- Exempt from Android 16/17 sw600dp+ universal orientation overrides so Device.DUO can hold a
          fixed landscape host window while only iOS rotates from gravity. -->
     <application
-        android:name="dev.idroid.panel.IdroidApp"
-        android:label="iDroid O3"
+        android:name="dev.foldora.o3.IdroidApp"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:appCategory="game"
         android:allowBackup="false"
@@ -60,7 +60,7 @@
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
         <activity
-            android:name="dev.idroid.panel.MainActivity"
+            android:name="dev.foldora.o3.MainActivity"
             android:exported="true"
             android:screenOrientation="unspecified"
             android:launchMode="singleTop"
@@ -76,7 +76,7 @@
         </activity>
         <!-- Keep the watch's process-local kernel, display and link state separate from iOS. -->
         <activity
-            android:name="dev.idroid.panel.WatchActivity"
+            android:name="dev.foldora.o3.WatchActivity"
             android:supportsPictureInPicture="true"
             android:process=":watch"
             android:exported="false"
@@ -86,35 +86,35 @@
             android:windowSoftInputMode="adjustNothing|stateHidden"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
         <receiver
-            android:name="dev.idroid.panel.WatchActivity$Crown"
+            android:name="dev.foldora.o3.WatchActivity$Crown"
             android:process=":watch"
             android:exported="false" />
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
-            android:name="dev.idroid.panel.SettingsActivity"
+            android:name="dev.foldora.o3.SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.o3.settings"
             android:screenOrientation="portrait" />
         <activity
-            android:name="dev.idroid.panel.SetupActivity"
+            android:name="dev.foldora.o3.SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
         <provider
-            android:name="dev.idroid.panel.WatchSettings"
+            android:name="dev.foldora.o3.WatchSettings"
             android:authorities="dev.idroid.o3.watchsettings"
             android:exported="false" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
-            android:name="dev.idroid.panel.LogProvider"
+            android:name="dev.foldora.o3.LogProvider"
             android:authorities="dev.idroid.o3.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider
-            android:name="dev.idroid.panel.PrivilegeBinderProvider"
+            android:name="dev.foldora.o3.PrivilegeBinderProvider"
             android:authorities="dev.idroid.o3.privilege"
             android:exported="false" />
         <provider
@@ -133,14 +133,14 @@
             android:value="true" />
         <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
         <service
-            android:name="dev.idroid.panel.BackgroundService"
+            android:name="dev.foldora.o3.BackgroundService"
             android:exported="false"
             android:foregroundServiceType="specialUse|mediaPlayback">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep the user-started guest OS running while its display is in the background, until shutdown." />
         </service>
         <service
-            android:name="dev.idroid.panel.WatchActivity$KeepAlive"
+            android:name="dev.foldora.o3.WatchActivity$KeepAlive"
             android:process=":watch"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -148,14 +148,14 @@
                 android:value="Keep the companion watch running while the user returns to iPhone." />
         </service>
         <service
-            android:name="dev.idroid.panel.DownloadService"
+            android:name="dev.foldora.o3.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).
              File managers give IPA files whatever type they like; these are the ones seen,
              and the activity looks at the name (Installer at the contents). -->
         <activity
-            android:name="dev.idroid.panel.InstallActivity"
+            android:name="dev.foldora.o3.InstallActivity"
             android:exported="true"
             android:label="@string/ipa_target"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -188,7 +188,7 @@
         </activity>
         <!-- Files shared to On My iPhone in iOS's Files app (SendActivity). -->
         <activity
-            android:name="dev.idroid.panel.SendActivity"
+            android:name="dev.foldora.o3.SendActivity"
             android:exported="true"
             android:label="@string/send_target"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
@@ -205,7 +205,7 @@
         </activity>
         <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
         <provider
-            android:name="dev.idroid.panel.IosFiles"
+            android:name="dev.foldora.o3.IosFiles"
             android:authorities="dev.idroid.o3.files"
             android:exported="true"
             android:grantUriPermissions="true"

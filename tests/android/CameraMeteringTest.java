@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 public final class CameraMeteringTest {
     private static void check(int rotation, int crop, int point, int left, int top) {

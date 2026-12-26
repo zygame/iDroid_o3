@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
+PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/foldora/o3"
 
 STUBS = {
     "android.Manifest": 'public static class permission { public static final String BLUETOOTH_PRIVILEGED = ""; }',
@@ -165,16 +165,16 @@ STUBS = {
             return shortWrite ? size-1 : size;
         }
     """,
-    "dev.idroid.panel.Kernel": """
+    "dev.foldora.o3.Kernel": """
         static boolean carPlay = true;
         static boolean carPlayBluetooth() { return carPlay; }
     """,
-    "dev.idroid.panel.BluetoothLink": """
+    "dev.foldora.o3.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) {
             return new android.bluetooth.BluetoothAdapter();
         }
     """,
-    "dev.idroid.panel.BluetoothOutput": """
+    "dev.foldora.o3.BluetoothOutput": """
         static boolean hasActive = true;
         static int activeCallsLeft = -1;
         static android.bluetooth.BluetoothDevice active(android.content.Context c, android.bluetooth.BluetoothAdapter a) {
@@ -185,21 +185,21 @@ STUBS = {
             return hasActive ? new android.bluetooth.BluetoothDevice() : null;
         }
     """,
-    "dev.idroid.panel.BluetoothCarPlay": """
+    "dev.foldora.o3.BluetoothCarPlay": """
         static class Candidate {
             byte[] record = new byte[14];
             boolean sent;
             void reported() { sent=true; }
         }
     """,
-    "dev.idroid.panel.BluetoothPairing": """
+    "dev.foldora.o3.BluetoothPairing": """
         BluetoothDiscovery.AudioPeers<android.bluetooth.BluetoothDevice> audio = new BluetoothDiscovery.AudioPeers<>();
         BluetoothCarPlay.Candidate candidate;
         BluetoothCarPlay.Candidate carCandidate() { return android.os.SystemClock.now >= 3100 ? candidate : null; }
     """,
 }
 
-DRIVER = """package dev.idroid.panel;
+DRIVER = """package dev.foldora.o3;
 import android.bluetooth.*;
 import static android.bluetooth.BluetoothDevice.*;
 import android.content.Context;
@@ -460,4 +460,4 @@ class BluetoothInquiryTest(unittest.TestCase):
             sources = [PANEL / "BluetoothDiscovery.java", PANEL / "BluetoothInquiry.java"]
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
-            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.InquiryReplay"], check=True, timeout=15)
+            subprocess.run(["java", "-cp", tmp, "dev.foldora.o3.InquiryReplay"], check=True, timeout=15)

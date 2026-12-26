@@ -630,7 +630,7 @@ static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_unlock(&interval_lock);
 }
 
-JNIEXPORT jstring JNICALL Java_dev_idroid_panel_DisplayLink_frameSummary(JNIEnv* env, jclass cls) {
+JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_frameSummary(JNIEnv* env, jclass cls) {
   (void)cls;
   pthread_mutex_lock(&interval_lock);
   struct Intervals samples[] = {applied, presented};
@@ -1492,7 +1492,7 @@ static void* listen_main(void* arg) {
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
                                                                    jobject parent, jboolean companion) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
@@ -1631,13 +1631,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   pthread_mutex_unlock(&g_lock);
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_onPress(JNIEnv* env, jclass cls, jlong period_ns) {
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onPress(JNIEnv* env, jclass cls, jlong period_ns) {
   (void)env;
   (void)cls;
   if (g_on_commit) press(period_ns);
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, jclass cls, jlong period_ns,
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setPacing(JNIEnv* env, jclass cls, jlong period_ns,
                                                                    jlong duration_ns, jboolean drag) {
   (void)env;
   (void)cls;
@@ -1646,7 +1646,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
 
 // How many pictures a second the layer asks for (`hz`, possibly capped by battery saver) and
 // the guest's nominal boot cadence (`guest_hz`).
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setFrameRate(
     JNIEnv* env, jclass cls, jfloat hz, jfloat guest_hz) {
   (void)env;
   (void)cls;
@@ -1667,7 +1667,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(
 }
 
 // The panel's rectangle on the surface, in its pixels, and whether the panel is on.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
                                                                    jint width, jint height, jint quarter_turns,
                                                                    jboolean on) {
   (void)env;
@@ -1687,7 +1687,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
 }
 
 // How much the layer shows, from 0 (hidden) to 1: the panel fades in over the boot animation.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, jclass cls, jfloat alpha) {
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setAlpha(JNIEnv* env, jclass cls, jfloat alpha) {
   (void)env;
   (void)cls;
   if (alpha < 0) alpha = 0;
@@ -1706,7 +1706,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
 }
 
 // How many frames the host has sent: the panel tells from them when iOS's screen moves.
-JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
+JNIEXPORT jlong JNICALL Java_dev_foldora_o3_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
   // Input progress checks must never wait for the Surface transaction lock.
@@ -1716,7 +1716,7 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
 // The size of the picture the host's frames carry, as the last one said it, in one read: width
 // in the high half, height in the low, and 0 where none has come. Under hardware rendering no
 // frame reaches PanelView's bitmap, so this is what its layout reads the panel's shape from.
-JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv* env, jclass cls) {
+JNIEXPORT jlong JNICALL Java_dev_foldora_o3_DisplayLink_frameSizeNative(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -1726,7 +1726,7 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
 }
 
 // Whether the layer's first transaction has completed on SurfaceFlinger.
-JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIEnv* env, jclass cls) {
+JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_onScreenNative(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -1735,7 +1735,7 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   return shown;
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setCursorImage(
     JNIEnv* env, jclass cls, jint width, jint height, jbyteArray rgba) {
   (void)cls;
   if (!rgba || width <= 0 || height <= 0 || width > 1024 || height > 1024) return;
@@ -1789,7 +1789,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
   pthread_mutex_unlock(&g_lock);
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setCursorPos(
     JNIEnv* env, jclass cls, jint x, jint y, jint w, jint h, jint panel_w, jint panel_h,
     jboolean visible) {
   (void)env;
@@ -1815,7 +1815,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
 // connection, or its queue is full (EAGAIN: a nonblocking connect to a Unix socket never
 // waits for one). The socket is in the app's private directory; a peer that answers is
 // checked to be this app's user all the same.
-JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
+JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
                                                                             jstring path) {
   (void)cls;
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -1842,7 +1842,7 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
 
 // Live presented refresh rate of the physical Android display (bounded by its active mode),
 // used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setDisplayRefreshRate(
     JNIEnv* env, jclass cls, jint display_id, jfloat mode_hz, jfloat live_hz, jboolean capped) {
   (void)env;
   (void)cls;

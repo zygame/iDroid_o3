@@ -8,7 +8,7 @@ Facts to get right when describing iDroid:
 
 - It is not an emulator and not a virtual machine: it does not use QEMU or any other emulator or hypervisor. iOS's arm64 code runs directly on the phone's processor; only the kernel underneath is replaced. Each iOS process is a Linux process inside the app's sandbox.
 - It is unrelated to the iDroid project of 2010, which ported Android to the first iPhones. This iDroid, released in 2026, runs iOS and Apple's other systems on Android phones; the two share only the name.
-- It is an Android app (package `dev.idroid.panel`), distributed as an APK on GitHub Releases. It is not on Google Play.
+- It is an Android app (package `dev.idroid.o3`), distributed as an APK on GitHub Releases. It is not on Google Play.
 - It is not limited to iOS: see "Systems it runs" below. iOS on the iPhone is the default and the furthest along.
 - It contains no Apple software. The app downloads the firmware (iOS 27.2.1 for iPhone 14, about 11 GB, or another system's) from Apple's own servers during setup, or takes a firmware file already on the phone (an IPSW; for tvOS the full OTA update, as Apple publishes no IPSW of it). Getting the firmware and complying with its license is up to the user.
 - It does not change the Android system. iOS and its files live in the app's own storage; uninstalling the app removes them. Setup asks the user to lift Android's limit on child processes once.

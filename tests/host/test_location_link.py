@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
+PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/foldora/o3"
 
 STUBS = {
     "android.Manifest": """
@@ -98,26 +98,26 @@ STUBS = {
         public static long elapsedRealtimeNanos() { return elapsedNs; }
     """,
     "android.util.Log": "public static int w(String t, String m, Throwable e) { return 0; }",
-    "dev.idroid.panel.BatteryLink": """
+    "dev.foldora.o3.BatteryLink": """
         static final java.util.List<byte[]> posted = new java.util.ArrayList<>();
         static void post(android.content.Context c, byte[] b) { posted.add(b); }
     """,
-    "dev.idroid.panel.CarPlay": """
+    "dev.foldora.o3.CarPlay": """
         static final class Link {}
         static volatile Link active;
         static Link route() { return active; }
     """,
-    "dev.idroid.panel.Device": """
+    "dev.foldora.o3.Device": """
         static final Device PHONE = new Device();
         static Device current(android.content.Context c) { return PHONE; }
     """,
-    "dev.idroid.panel.MotionAxes": """
+    "dev.foldora.o3.MotionAxes": """
         static float filterSpeed(boolean h, float v) { return v; }
         static float filterCourse(boolean hb, float b, boolean hs, float s) { return b; }
     """,
 }
 
-DRIVER = """package dev.idroid.panel;
+DRIVER = """package dev.foldora.o3;
 
 import android.content.Context;
 import android.location.Location;
@@ -238,4 +238,4 @@ class LocationLinkTest(unittest.TestCase):
             (folder / "LocationFilterTest.java").write_text(DRIVER)
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), PANEL / "LocationLink.java"], check=True)
-            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.LocationFilterTest"], check=True, timeout=15)
+            subprocess.run(["java", "-cp", tmp, "dev.foldora.o3.LocationFilterTest"], check=True, timeout=15)

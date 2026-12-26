@@ -134,16 +134,16 @@ jobs:
             esac
             # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
-              app/src/dev/idroid/panel/MainActivity.java|app/src/dev/idroid/panel/DuoRecovery.java|app/src/dev/idroid/panel/PanelLink.java|\
+              app/src/dev/foldora/o3/MainActivity.java|app/src/dev/foldora/o3/DuoRecovery.java|app/src/dev/foldora/o3/PanelLink.java|\
               app/jni/display.c|\
-              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothPairing.java|\
-              app/src/dev/idroid/panel/BluetoothInquiry.java|app/src/dev/idroid/panel/BluetoothDiscovery.java|\
-              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothRfcomm.java|\
-              app/src/dev/idroid/panel/BluetoothHandoff.java|app/src/dev/idroid/panel/BootWait.java|\
-              app/src/dev/idroid/panel/CarPlay.java|app/src/dev/idroid/panel/CarPlayRoute.java|\
-              app/src/dev/idroid/panel/LocalSocketInput.java|app/src/dev/idroid/panel/LocationLink.java|\
-              app/src/dev/idroid/panel/Gpu.java|app/src/dev/idroid/panel/NetworkLink.java|app/src/dev/idroid/panel/PanelView.java|\
-              app/src/dev/idroid/panel/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
+              app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothPairing.java|\
+              app/src/dev/foldora/o3/BluetoothInquiry.java|app/src/dev/foldora/o3/BluetoothDiscovery.java|\
+              app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothRfcomm.java|\
+              app/src/dev/foldora/o3/BluetoothHandoff.java|app/src/dev/foldora/o3/BootWait.java|\
+              app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
+              app/src/dev/foldora/o3/LocalSocketInput.java|app/src/dev/foldora/o3/LocationLink.java|\
+              app/src/dev/foldora/o3/Gpu.java|app/src/dev/foldora/o3/NetworkLink.java|app/src/dev/foldora/o3/PanelView.java|\
+              app/src/dev/foldora/o3/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
               tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
                 host_py=true ;;
             esac
@@ -196,72 +196,72 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
-            app/src/dev/idroid/panel/AudioCatchUp.java tests/android/AudioCatchUpTest.java \
-            app/src/dev/idroid/panel/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
-            app/src/dev/idroid/panel/AlarmPair.java app/tests/AlarmPairTest.java \
-            app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java \
-            app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java \
-            app/src/dev/idroid/panel/RealPath.java \
-            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java app/src/dev/idroid/panel/Pin.java tests/host/PinTest.java \
+            app/src/dev/foldora/o3/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
+            app/src/dev/foldora/o3/AudioCatchUp.java tests/android/AudioCatchUpTest.java \
+            app/src/dev/foldora/o3/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
+            app/src/dev/foldora/o3/AlarmPair.java app/tests/AlarmPairTest.java \
+            app/src/dev/foldora/o3/CountdownPair.java app/tests/CountdownPairTest.java \
+            app/src/dev/foldora/o3/StopwatchPair.java app/tests/StopwatchPairTest.java \
+            app/src/dev/foldora/o3/RealPath.java \
+            app/src/dev/foldora/o3/SileoBootstrap.java app/src/dev/foldora/o3/SileoDownload.java app/src/dev/foldora/o3/Pin.java tests/host/PinTest.java \
             tests/host/SileoBootstrapTest.java tests/android/SileoDownloadTest.java \
-            app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
-            app/src/dev/idroid/panel/IconCache.java tests/android/IconCacheTest.java \
-            app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
-            app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
-            app/src/dev/idroid/panel/PenState.java tests/android/PenStateTest.java \
-            app/src/dev/idroid/panel/MacKeyMap.java tests/android/MacKeyMapTest.java \
+            app/src/dev/foldora/o3/PosterCache.java tests/android/PosterCacheTest.java \
+            app/src/dev/foldora/o3/IconCache.java tests/android/IconCacheTest.java \
+            app/src/dev/foldora/o3/MacDesktop.java tests/android/MacDesktopTest.java \
+            app/src/dev/foldora/o3/ScrollPacing.java tests/android/ScrollPacingTest.java \
+            app/src/dev/foldora/o3/PenState.java tests/android/PenStateTest.java \
+            app/src/dev/foldora/o3/MacKeyMap.java tests/android/MacKeyMapTest.java \
             tests/host/MacKeyMapCharTest.java \
-            app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
-            app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
-            app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
-            app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
-            app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothSink.java \
-            app/src/dev/idroid/panel/BluetoothRfcomm.java app/src/dev/idroid/panel/BluetoothRfcommClient.java \
+            app/src/dev/foldora/o3/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
+            app/src/dev/foldora/o3/AvcProtocol.java tests/android/AvcProtocolTest.java \
+            app/src/dev/foldora/o3/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
+            app/src/dev/foldora/o3/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
+            app/src/dev/foldora/o3/BluetoothSbc.java app/src/dev/foldora/o3/BluetoothSink.java \
+            app/src/dev/foldora/o3/BluetoothRfcomm.java app/src/dev/foldora/o3/BluetoothRfcommClient.java \
             tests/android/BluetoothSinkTest.java tests/android/BluetoothSbcTest.java \
-            app/src/dev/idroid/panel/CarPlayRoute.java app/src/dev/idroid/panel/BluetoothHandoff.java tests/android/BluetoothHandoffTest.java \
-            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
-            app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
-            app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
-            app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
+            app/src/dev/foldora/o3/CarPlayRoute.java app/src/dev/foldora/o3/BluetoothHandoff.java tests/android/BluetoothHandoffTest.java \
+            app/src/dev/foldora/o3/TorchLinkState.java tests/host/TorchLinkTest.java \
+            app/src/dev/foldora/o3/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
+            app/src/dev/foldora/o3/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
+            app/src/dev/foldora/o3/IpaPayload.java app/src/dev/foldora/o3/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
-            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
-            app/src/dev/idroid/panel/GamepadRumble.java tests/host/GamepadRumbleTest.java \
-            app/src/dev/idroid/panel/GamepadTouch.java tests/host/GamepadTouchTest.java \
-            app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java \
-            app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
-            app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
-            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
-            app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
-            app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
-            app/src/dev/idroid/panel/RimTouch.java tests/android/RimTouchTest.java \
-            app/src/dev/idroid/panel/TouchSlots.java tests/android/TouchSlotsTest.java \
-            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
-            app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
-            app/src/dev/idroid/panel/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
-            app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
-            app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
-            app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
-            app/src/dev/idroid/panel/LocalSocketInput.java tests/android/LocalSocketInputTest.java \
-            app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
-            app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
-            app/src/dev/idroid/panel/CameraSelection.java tests/android/CameraSelectionTest.java \
-            app/src/dev/idroid/panel/CameraLensGeometry.java tests/android/CameraLensGeometryTest.java \
-            app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
-            app/src/dev/idroid/panel/CameraMetering.java tests/android/CameraMeteringTest.java \
-            app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
-            app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
-            app/src/dev/idroid/panel/RichTapWorker.java tests/android/RichTapWorkerTest.java \
-            app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
-            app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
-            app/src/dev/idroid/panel/UpdateVersion.java \
+            app/src/dev/foldora/o3/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/foldora/o3/GamepadRumble.java tests/host/GamepadRumbleTest.java \
+            app/src/dev/foldora/o3/GamepadTouch.java tests/host/GamepadTouchTest.java \
+            app/src/dev/foldora/o3/MotionAxes.java tests/host/MotionAxesTest.java \
+            app/src/dev/foldora/o3/BundleAssets.java tests/host/BundleAssetsTest.java \
+            app/src/dev/foldora/o3/FirmwareRange.java tests/host/FirmwareRangeTest.java \
+            app/src/dev/foldora/o3/PanelOutbox.java tests/host/PanelOutboxTest.java \
+            app/src/dev/foldora/o3/PanelOutput.java tests/host/PanelOutputTest.java \
+            app/src/dev/foldora/o3/VolumeKeys.java tests/android/VolumeKeysTest.java \
+            app/src/dev/foldora/o3/RimTouch.java tests/android/RimTouchTest.java \
+            app/src/dev/foldora/o3/TouchSlots.java tests/android/TouchSlotsTest.java \
+            app/src/dev/foldora/o3/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
+            app/src/dev/foldora/o3/IosFileTree.java tests/host/IosFileTreeTest.java \
+            app/src/dev/foldora/o3/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
+            app/src/dev/foldora/o3/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
+            app/src/dev/foldora/o3/AppCrashes.java tests/android/AppCrashesTest.java \
+            app/src/dev/foldora/o3/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
+            app/src/dev/foldora/o3/LocalSocketInput.java tests/android/LocalSocketInputTest.java \
+            app/src/dev/foldora/o3/BootWait.java tests/android/BootWaitTest.java \
+            app/src/dev/foldora/o3/BootStats.java tests/android/BootStatsTest.java \
+            app/src/dev/foldora/o3/CameraSelection.java tests/android/CameraSelectionTest.java \
+            app/src/dev/foldora/o3/CameraLensGeometry.java tests/android/CameraLensGeometryTest.java \
+            app/src/dev/foldora/o3/CameraYuv.java tests/android/CameraYuvTest.java \
+            app/src/dev/foldora/o3/CameraMetering.java tests/android/CameraMeteringTest.java \
+            app/src/dev/foldora/o3/ExitSummary.java tests/android/ExitSummaryTest.java \
+            app/src/dev/foldora/o3/HapticDetector.java tests/android/HapticDetectorTest.java \
+            app/src/dev/foldora/o3/RichTapWorker.java tests/android/RichTapWorkerTest.java \
+            app/src/dev/foldora/o3/NetworkReport.java tests/android/NetworkReportTest.java \
+            app/src/dev/foldora/o3/UpdateSite.java app/src/dev/foldora/o3/UpdateFeed.java \
+            app/src/dev/foldora/o3/UpdateVersion.java \
             tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java tests/host/UpdateVersionTest.java \
-            app/src/dev/idroid/panel/ThermalSnapshot.java tests/android/ThermalSnapshotTest.java \
-            app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java \
-            app/src/dev/idroid/panel/PhantomGuide.java tests/android/PhantomGuideTest.java \
-            app/src/dev/idroid/panel/LockScreen.java tests/android/LockScreenTest.java \
-            app/src/dev/idroid/panel/CellularMapping.java tests/android/CellularMappingTest.java \
-            app/src/dev/idroid/panel/DuoTurns.java tests/android/DuoTurnsTest.java
+            app/src/dev/foldora/o3/ThermalSnapshot.java tests/android/ThermalSnapshotTest.java \
+            app/src/dev/foldora/o3/NetworkSummary.java tests/host/NetworkSummaryTest.java \
+            app/src/dev/foldora/o3/PhantomGuide.java tests/android/PhantomGuideTest.java \
+            app/src/dev/foldora/o3/LockScreen.java tests/android/LockScreenTest.java \
+            app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java \
+            app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java
           for cls in SileoBootstrapTest SileoDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
@@ -275,7 +275,7 @@ jobs:
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest LockScreenTest CellularMappingTest BluetoothSbcTest DuoTurnsTest PinTest; do
-            java -cp build/host/java-classes "dev.idroid.panel.$cls"
+            java -cp build/host/java-classes "dev.foldora.o3.$cls"
           done
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
@@ -284,11 +284,11 @@ jobs:
           PRIV_CP="$ANDROID_JAR:build/host/hidden-classes:build/host/java-classes"
           for rj in app/libs/runtime/*.jar; do PRIV_CP="$PRIV_CP:$rj"; done
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
-            app/src/dev/idroid/panel/PrivilegeBinderProvider.java \
-            app/src/dev/idroid/panel/PrivilegeRootServer.java \
-            app/src/dev/idroid/panel/HostPrivilege.java \
+            app/src/dev/foldora/o3/PrivilegeBinderProvider.java \
+            app/src/dev/foldora/o3/PrivilegeRootServer.java \
+            app/src/dev/foldora/o3/HostPrivilege.java \
             tests/android/HostPrivilegeTest.java
-          java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
+          java -cp "$PRIV_CP" dev.foldora.o3.HostPrivilegeTest
 
   build-ikernel:
     needs: plan

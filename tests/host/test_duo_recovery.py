@@ -10,12 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class DuoRecovery(unittest.TestCase):
     def test_cadence_and_interaction(self):
-        source = ROOT / 'app/src/dev/idroid/panel/DuoRecovery.java'
+        source = ROOT / 'app/src/dev/foldora/o3/DuoRecovery.java'
         with tempfile.TemporaryDirectory() as temp:
             java = Path(temp) / 'Check.java'
             java.write_text("""
-package dev.idroid.panel;
-import static dev.idroid.panel.DuoRecovery.fasterCadence;
+package dev.foldora.o3;
+import static dev.foldora.o3.DuoRecovery.fasterCadence;
 class Check {
     public static void main(String[] args) {
         assert fasterCadence(8333333, 8333334, 120, 60, 120) == 120;
@@ -45,7 +45,7 @@ class Check {
 }
 """)
             subprocess.run(['javac', '-d', temp, source, java], check=True)
-            subprocess.run(['java', '-ea', '-cp', temp, 'dev.idroid.panel.Check'], check=True)
+            subprocess.run(['java', '-ea', '-cp', temp, 'dev.foldora.o3.Check'], check=True)
 
     def test_camera_and_touch_wake(self):
         harness = """

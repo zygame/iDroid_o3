@@ -16,7 +16,7 @@ IK=$D/ikernel
 AS=
 if [ "$IDROID_TARGET" = app ]; then
   DEV=$D/dev
-  AS='run-as dev.idroid.panel'
+  AS='run-as dev.idroid.o3'
 fi
 dstop() { :; }
 dkill() { :; }
@@ -25,7 +25,7 @@ dsh() { sh -c "$1"; }
 adb() {
   case "$1 $2" in
     "push "*|"shell sh stage/kill-guests.sh") return ;;
-    "shell run-as dev.idroid.panel stage/dev/ikernel "*) sh -c "${2#run-as dev.idroid.panel }" ;;
+    "shell run-as dev.idroid.o3 stage/dev/ikernel "*) sh -c "${2#run-as dev.idroid.o3 }" ;;
     "exec-in run-as") command tar xf - -C stage/root/usr/local/bin ;;
     "shell stage/ikernel "*) sh -c "$2" ;;
     *) exit 2 ;;

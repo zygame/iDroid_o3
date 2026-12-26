@@ -48,8 +48,8 @@ made about restoring identical stopwatch histories after an app restart,
 synchronizing more than 128 laps or running longer than a day.
 
 Run the host checks from the repository root with
-`javac -d build/test-pair app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java`
-and `java -cp build/test-pair dev.idroid.panel.StopwatchPairTest`.
+`javac -d build/test-pair app/src/dev/foldora/o3/StopwatchPair.java app/tests/StopwatchPairTest.java`
+and `java -cp build/test-pair dev.foldora.o3.StopwatchPairTest`.
 
 ## Automatic window regression checks
 
@@ -85,8 +85,8 @@ Only the duration, running deadline and paused time are mirrored. Labels,
 sounds and alert dismissal stay local. Each native app may keep recents.
 
 Run the state tests with
-`javac -d build/test-pair app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java`
-and `java -cp build/test-pair dev.idroid.panel.CountdownPairTest`.
+`javac -d build/test-pair app/src/dev/foldora/o3/CountdownPair.java app/tests/CountdownPairTest.java`
+and `java -cp build/test-pair dev.foldora.o3.CountdownPairTest`.
 
 ## Local time and alarm wake
 
@@ -139,8 +139,8 @@ disconnect can leave independent alarms that may still ring. Check both
 lists before relying on an edit or deletion. Turning this off takes effect
 on restart and leaves existing copies in place.
 
-Run `javac -d build/test-pair app/src/dev/idroid/panel/AlarmPair.java app/tests/AlarmPairTest.java`
-and `java -cp build/test-pair dev.idroid.panel.AlarmPairTest`.
+Run `javac -d build/test-pair app/src/dev/foldora/o3/AlarmPair.java app/tests/AlarmPairTest.java`
+and `java -cp build/test-pair dev.foldora.o3.AlarmPairTest`.
 
 ## watchOS health service regression checks
 

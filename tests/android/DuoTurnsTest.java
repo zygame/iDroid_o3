@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 public final class DuoTurnsTest {
     public static void main(String[] args) {
+        for (int display = 0; display < 4; ++display) {
+            for (int physical = 0; physical < 4; ++physical) {
+                int q = DuoTurns.uprightTurns((360 - physical * 90) % 360, 0);
+                if (q != physical || DuoTurns.overlayTurns(true, display, q) != ((display - physical) & 3)
+                        || DuoTurns.overlayTurns(false, display, q) != 0) throw new AssertionError("overlay");
+            }
+        }
+        if (DuoTurns.uprightTurns(-1, 3) != 3 || DuoTurns.uprightTurns(45, 1) != 1
+                || DuoTurns.uprightTurns(359, 2) != 0) throw new AssertionError("sensor hysteresis");
         // Unfolded and folded screens: shorter side in pixels, pixels an inch (the panel's own,
         // as Android reports xdpi), the device's own density.
         if (!DuoTurns.unfoldedScreen(1672, 381.9f, 440)) throw new AssertionError("Xiaomi 18 Fold, unfolded");

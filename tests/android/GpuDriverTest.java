@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -471,14 +471,14 @@ public class GpuDriverTest {
         for (boolean probe : new boolean[]{false, true, false, true}) {
             String socket = Gpu.newSocket(probe);
             if (!socket.startsWith("@") || socket.getBytes("UTF-8").length >= 108
-                    || !sockets.add(socket) || socket.equals("@dev.idroid.panel.gpu")
-                    || socket.equals("@dev.idroid.panel.gpu-probe"))
+                    || !sockets.add(socket) || socket.equals("@dev.foldora.o3.gpu")
+                    || socket.equals("@dev.foldora.o3.gpu-probe"))
                 throw new AssertionError("host socket " + socket);
         }
         Files.write(log.toPath(), Arrays.asList("the device is below the runtime's floor: it lacks VK_KHR_swapchain"));
         if (!Gpu.missingCapabilities(log, 0)) throw new AssertionError("explicit capability refusal");
         long from = log.length();
-        Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.idroid.panel.gpu: Address already in use"),
+        Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.foldora.o3.gpu: Address already in use"),
                 java.nio.file.StandardOpenOption.APPEND);
         if (Gpu.missingCapabilities(log, from)) throw new AssertionError("stale refusal after socket error");
         Files.delete(log.toPath());

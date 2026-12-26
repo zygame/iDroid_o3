@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 /**
  * Host JVM unit tests for Pin's Exynos 990 detection: only /proc/cpuinfo text carrying a

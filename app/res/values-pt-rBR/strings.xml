@@ -13,8 +13,8 @@
     <string name="back">Voltar</string>
     <string name="retry">Verificar novamente</string>
 
-    <string name="welcome_title">Bem-vindo ao iDroid</string>
-    <string name="welcome_body">O iDroid executa o iOS, o sistema operacional do iPhone, dentro deste app.</string>
+    <string name="welcome_title">Bem-vindo ao Foldora O3</string>
+    <string name="welcome_body">O Foldora O3 executa o iOS, o sistema operacional do iPhone, dentro deste app.</string>
     <string name="welcome_note">O firmware é baixado dos servidores da Apple e preparado uma vez; você pode sair do app enquanto isso. É o software da Apple: ao baixá-lo, você concorda em usá-lo sob a licença da Apple.</string>
     <string name="welcome_start">Começar</string>
     <string name="welcome_choose">Escolha o que executar. Os outros podem ser adicionados depois, nas Configurações.</string>
@@ -80,13 +80,13 @@
     <string name="phantom_adb_xiaomi">Em telefones Xiaomi, Redmi e POCO ative primeiro <b>Depuração USB (configurações de segurança)</b> nas Opções do desenvolvedor: sem isso o último comando é recusado.</string>
     <string name="phantom_adb_note">O app não consegue ler o limite definido pelo ADB. Reiniciar o dispositivo pode desfazê-lo; se o iOS parar após uma reinicialização, execute os comandos novamente.</string>
     <string name="battery_item">Otimização de bateria</string>
-    <string name="battery_off">Desativada para o iDroid</string>
+    <string name="battery_off">Desativada para o Foldora O3</string>
     <string name="battery_on">Ativada: o Android pode encerrar o download ou o iOS em segundo plano</string>
     <string name="battery_allow">Permitir execução em segundo plano</string>
-    <string name="vendor_hint">Em alguns telefones (Xiaomi, Huawei, OPPO, vivo…), permita também que o iDroid inicie automaticamente e execute em segundo plano nas configurações de apps do sistema.</string>
+    <string name="vendor_hint">Em alguns telefones (Xiaomi, Huawei, OPPO, vivo…), permita também que o Foldora O3 inicie automaticamente e execute em segundo plano nas configurações de apps do sistema.</string>
 
     <string name="firmware_title">Firmware do iOS</string>
-    <string name="firmware_body">%5$s %1$s (%2$s) para %3$s, dos servidores da Apple: %4$s para baixar, apenas as partes que o iDroid usa.</string>
+    <string name="firmware_body">%5$s %1$s (%2$s) para %3$s, dos servidores da Apple: %4$s para baixar, apenas as partes que o Foldora O3 usa.</string>
     <string name="firmware_installed">O firmware está instalado.</string>
     <string name="firmware_metered">Esta é uma conexão limitada (dados móveis?). O download é de %1$s.</string>
     <string name="firmware_download">Baixar</string>
@@ -129,8 +129,8 @@
 
 
     <string name="first_boot_title">A primeira inicialização</string>
-    <string name="first_boot_body">A primeira inicialização do iOS cria o registro de apps e a Tela de Início. Isso leva <b>cerca de um minuto</b>. As próximas inicializações são mais rápidas.\n\n• Mantenha o iDroid aberto e a tela ligada. Não deslize-o para fora dos apps recentes: isso pode interromper a configuração.\n• Melhor na tomada: ele exige muito do processador.\n• O gesto de voltar do Android na borda esquerda é o Voltar do iOS. As teclas de volume são as do iPhone.</string>
-    <string name="first_boot_body_mac">A primeira inicialização do macOS vai até o LoginWindow e cria a sessão de desktop. Isso leva <b>cerca de um minuto</b>. As próximas inicializações são mais rápidas.\n\n• Faça login no LoginWindow com a conta <b>darwin</b> e a senha inicial <b>darwin</b>.\n• O toque funciona diretamente na tela por padrão. Puxe para baixo (ou toque) a pequena aba do notch no centro superior para abrir a barra do Mac e alternar ao vivo entre toque nativo e o modo <b>Trackpad</b> (um dedo move o ponteiro, toque para clicar, segure meio segundo e deslize para arrastar, dois dedos para clicar com o botão direito ou rolar).\n• Abra o teclado do Android e as teclas modificadoras do Mac pela barra superior ou pelo botão flutuante <b>⌨</b> no canto inferior direito (que pode ser ocultado nas Configurações).\n• Mantenha o iDroid aberto e a tela ligada. Melhor na tomada: ele exige muito do processador.</string>
+    <string name="first_boot_body">A primeira inicialização do iOS cria o registro de apps e a Tela de Início. Isso leva <b>cerca de um minuto</b>. As próximas inicializações são mais rápidas.\n\n• Mantenha o Foldora O3 aberto e a tela ligada. Não deslize-o para fora dos apps recentes: isso pode interromper a configuração.\n• Melhor na tomada: ele exige muito do processador.\n• O gesto de voltar do Android na borda esquerda é o Voltar do iOS. As teclas de volume são as do iPhone.</string>
+    <string name="first_boot_body_mac">A primeira inicialização do macOS vai até o LoginWindow e cria a sessão de desktop. Isso leva <b>cerca de um minuto</b>. As próximas inicializações são mais rápidas.\n\n• Faça login no LoginWindow com a conta <b>darwin</b> e a senha inicial <b>darwin</b>.\n• O toque funciona diretamente na tela por padrão. Puxe para baixo (ou toque) a pequena aba do notch no centro superior para abrir a barra do Mac e alternar ao vivo entre toque nativo e o modo <b>Trackpad</b> (um dedo move o ponteiro, toque para clicar, segure meio segundo e deslize para arrastar, dois dedos para clicar com o botão direito ou rolar).\n• Abra o teclado do Android e as teclas modificadoras do Mac pela barra superior ou pelo botão flutuante <b>⌨</b> no canto inferior direito (que pode ser ocultado nas Configurações).\n• Mantenha o Foldora O3 aberto e a tela ligada. Melhor na tomada: ele exige muito do processador.</string>
     <string name="first_boot_start">Iniciar o iOS</string>
     <string name="first_boot_no_firmware">O firmware ainda não está instalado.</string>
 
@@ -140,7 +140,7 @@
 
     <string name="notification_channel">Download do firmware</string>
     <string name="notification_title">Baixando o firmware do iOS</string>
-    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instalar IPA</string>
     <string name="ipa_pick_detail">Escolha um arquivo .ipa ou .tipa local para instalar em %1$s</string>
     <string name="share_install">iDroid Assistant</string>
@@ -162,15 +162,15 @@
     <string name="helper_update">Atualizar assistente</string>
     <string name="helper_remove">Desinstalar</string>
     <string name="helper_offline">Inicie o iOS antes de desinstalar o assistente</string>
-    <string name="share_pending">Instalando no iOS. Aguarde o ícone do iDroid.</string>
+    <string name="share_pending">Instalando no iOS. Aguarde o ícone do Foldora O3.</string>
     <string name="share_failed">Não foi possível carregar o iDroid Assistant</string>
     <string name="ipa_no_picker">Nenhum seletor de arquivos disponível.</string>
     <string name="ipa_invalid_selection">Não foi possível ler a seleção. Escolha um arquivo IPA local.</string>
-    <string name="ipa_target">Instalar IPA com o iDroid</string>
+    <string name="ipa_target">Instalar IPA com o Foldora O3</string>
     <string name="ipa_not_ipa">Selecione um arquivo IPA ou TIPA: %1$s</string>
     <string name="ipa_not_zip">%1$s não é um arquivo IPA (não é um arquivo ZIP).</string>
     <string name="ipa_no_payload">%1$s não contém nenhum app (sem pasta Payload).</string>
-    <string name="ipa_no_ios">Configure o iOS no iDroid primeiro.</string>
+    <string name="ipa_no_ios">Configure o iOS no Foldora O3 primeiro.</string>
     <string name="ipa_storage_full">O armazenamento encheu ao descompactar o IPA. Libere espaço e tente novamente.</string>
     <string name="ipa_no_space">Armazenamento insuficiente: %1$s necessários, %2$s livres.</string>
     <string name="ipa_phone_only">Apps são instalados no iPhone ou no iPad: mude para um deles nas Configurações primeiro.</string>
@@ -200,7 +200,7 @@
     <string name="settings_language">Idioma</string>
     <string name="settings_language_app">Idioma do app</string>
     <string name="settings_language_system">Padrão do sistema</string>
-    <string name="settings_language_note">A interface do iDroid usa este idioma.</string>
+    <string name="settings_language_note">A interface do Foldora O3 usa este idioma.</string>
     <string name="settings_language_guest">Idioma do sistema convidado</string>
     <string name="settings_language_guest_system">Seguir o Android</string>
     <string name="settings_language_guest_note">O sistema convidado usa este idioma na próxima inicialização.</string>
@@ -232,14 +232,14 @@
     <string name="settings_status_room_off">A imagem vai até a borda superior; o deslize da barra de status do Android pode capturar deslizes e toques ali</string>
     <string name="location_access">Permissão de localização do Android</string>
     <string name="location_allowed">Permitida. Cada app também precisa da permissão no convidado.</string>
-    <string name="location_denied">Desligada. Para usar sua localização no Mapas, abra Permissões → Localização e permita o acesso durante o uso do iDroid.</string>
+    <string name="location_denied">Desligada. Para usar sua localização no Mapas, abra Permissões → Localização e permita o acesso durante o uso do Foldora O3.</string>
     <string name="settings_audio_effects">Efeitos de áudio do sistema</string>
     <string name="settings_audio_effects_on">Encaminha o áudio do convidado pelo mixer normal para que o dispositivo aplique efeitos do sistema (por exemplo, Dolby Atmos / áudio espacial, se suportado pelo dispositivo e fone de ouvido), o que pode melhorar a qualidade do som. Desative se notar problemas de sincronia da resposta tátil.</string>
     <string name="settings_audio_effects_off">Caminho de baixa latência (padrão), mantém toque e vibração em sincronia</string>
     <string name="settings_camera">Câmera do iPhone</string>
     <string name="settings_camera_detail">Desative para reduzir o uso de memória e GPU quando não precisar da câmera. Entra em vigor na próxima inicialização do iOS.</string>
-    <string name="bluetooth_permission_off">Para descobrir dispositivos Bluetooth no iOS, permita Dispositivos próximos nas permissões de apps do Android para o iDroid e ative o Bluetooth novamente no iOS.</string>
-    <string name="camera_permission_off">Permita o acesso à câmera nas configurações de apps do Android do iDroid.</string>
+    <string name="bluetooth_permission_off">Para descobrir dispositivos Bluetooth no iOS, permita Dispositivos próximos nas permissões de apps do Android para o Foldora O3 e ative o Bluetooth novamente no iOS.</string>
+    <string name="camera_permission_off">Permita o acesso à câmera nas configurações de apps do Android do Foldora O3.</string>
     <string name="camera_wide">Preferir ultra wide</string>
     <string name="camera_wide_detail">Usa o campo de visão mais amplo na próxima vez que a câmera traseira do iPhone abrir. Os rótulos de zoom no iOS permanecem os mesmos.</string>
     <string name="settings_pip">Picture-in-picture</string>
@@ -272,9 +272,9 @@
     <string name="settings_delete_system_failed">Não foi possível excluir todo o sistema.</string>
     <string name="settings_delete_system_installing">Um app está sendo instalado. Tente novamente quando terminar.</string>
     <string name="settings_shutdown_all">Desligar todas as instâncias</string>
-    <string name="settings_shutdown_all_detail">Parar todos os sistemas iDroid em execução e fechar o app para liberar sua memória</string>
+    <string name="settings_shutdown_all_detail">Parar todos os sistemas Foldora O3 em execução e fechar o app para liberar sua memória</string>
     <string name="settings_shutdown_all_confirm">Desligar todas as instâncias?</string>
-    <string name="settings_shutdown_all_confirm_detail">Todos os sistemas iDroid em execução param e o app fecha. Apps e dados instalados permanecem.</string>
+    <string name="settings_shutdown_all_confirm_detail">Todos os sistemas Foldora O3 em execução param e o app fecha. Apps e dados instalados permanecem.</string>
     <string name="settings_shutdown_all_action">Desligar</string>
     <string name="settings_mac_touch">Entrada de toque do macOS</string>
     <string name="settings_mac_touchscreen">Tela sensível ao toque nativa</string>
@@ -319,13 +319,13 @@
     <string name="logs_collecting">Coletando os logs…</string>
     <string name="logs_failed">Não foi possível coletar os logs: %1$s</string>
     <string name="settings_licenses">Licenças</string>
-    <string name="about_body">O iDroid executa o sistema de um iPhone, o iOS, dentro de um app Android, diretamente no processador deste dispositivo.</string>
+    <string name="about_body">O Foldora O3 executa o sistema de um iPhone, o iOS, dentro de um app Android, diretamente no processador deste dispositivo.</string>
     <string name="about_site">Site</string>
     <string name="about_source">Código-fonte</string>
     <string name="about_releases">Todas as versões</string>
-    <string name="about_firmware">O firmware do iOS é software da Apple, baixado dos servidores da Apple e usado sob a licença da Apple; o iDroid não contém nada dele. O iDroid não é afiliado à Apple nem ao Google.</string>
-    <string name="about_trademark">O nome iDroid e sua imagem são do projeto: a licença do código não concede direitos sobre eles (TRADEMARKS.md no código-fonte).</string>
-    <string name="licenses_body">O iDroid é software livre: você pode redistribuí-lo e modificá-lo sob a GNU General Public License, versão 3 ou (a seu critério) qualquer versão posterior. Ele vem sem garantia.</string>
+    <string name="about_firmware">O firmware do iOS é software da Apple, baixado dos servidores da Apple e usado sob a licença da Apple; o Foldora O3 não contém nada dele. O Foldora O3 não é afiliado à Apple nem ao Google.</string>
+    <string name="about_trademark">O nome Foldora O3 e sua imagem são do projeto: a licença do código não concede direitos sobre eles (TRADEMARKS.md no código-fonte).</string>
+    <string name="licenses_body">O Foldora O3 é software livre: você pode redistribuí-lo e modificá-lo sob a GNU General Public License, versão 3 ou (a seu critério) qualquer versão posterior. Ele vem sem garantia.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Avisos dos componentes</string>
     <string name="licenses_components">Partes de terceiros</string>
@@ -333,7 +333,7 @@
     <string name="licenses_missing">Esta versão não tem %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s está disponível (esta é %2$s)</string>
+    <string name="update_title">Foldora O3 %1$s está disponível (esta é %2$s)</string>
     <string name="update_title_beta">A versão beta %1$s está disponível (esta é %2$s)</string>
     <string name="update_no_notes">Esta versão não tem notas.</string>
     <string name="update_download">Baixar</string>
@@ -385,14 +385,14 @@
     <string name="settings_sileo_detail">Baixar e instalar as ferramentas CLI do Procursus, dpkg/apt e o Sileo em /var/jb</string>
     <string name="settings_sileo_confirm">Ativar o Sileo?</string>
     <string name="settings_sileo_enable">Ativar</string>
-    <string name="settings_sileo_warning">Apenas para fins educacionais. O Sileo vem desligado por padrão. O Sileo e o bootstrap do Procursus não fazem parte do iDroid: ativar baixa ambos (cerca de 23 MB) de seus projetos (github.com/Sileo e apt.procurs.us), sob suas próprias licenças, e a próxima inicialização os instala. Reativar usa o ambiente existente sem restaurar pacotes removidos. Instale apenas pacotes confiáveis. Eles podem executar scripts e modificar arquivos do convidado.\n\nA injeção de tweaks exige seu próprio interruptor de ativação e um injetor instalado. Desligar o Sileo mantém os pacotes e ícones instalados.</string>
+    <string name="settings_sileo_warning">Apenas para fins educacionais. O Sileo vem desligado por padrão. O Sileo e o bootstrap do Procursus não fazem parte do Foldora O3: ativar baixa ambos (cerca de 23 MB) de seus projetos (github.com/Sileo e apt.procurs.us), sob suas próprias licenças, e a próxima inicialização os instala. Reativar usa o ambiente existente sem restaurar pacotes removidos. Instale apenas pacotes confiáveis. Eles podem executar scripts e modificar arquivos do convidado.\n\nA injeção de tweaks exige seu próprio interruptor de ativação e um injetor instalado. Desligar o Sileo mantém os pacotes e ícones instalados.</string>
     <string name="settings_sileo_downloading">Baixando o Sileo e o bootstrap do Procursus… %1$d%%</string>
     <string name="settings_sileo_download_failed">Não foi possível baixar o Sileo e o bootstrap do Procursus. O Sileo continua desligado.\n\n%1$s</string>
     <string name="settings_tweaks">Ativar injeção de tweaks</string>
     <string name="settings_tweaks_detail">Carregar os tweaks instalados no SpringBoard, nos apps do convidado e nos daemons do sistema que eles nomearem na próxima inicialização</string>
     <string name="settings_tweaks_confirm">Ativar a injeção de tweaks?</string>
     <string name="settings_tweaks_enable">Ativar injeção</string>
-    <string name="settings_tweaks_warning">Desligado por padrão. Esta configuração entra em vigor na próxima inicialização e só carrega tweaks se um injetor compatível e tweaks estiverem instalados. Os tweaks rodam dentro do SpringBoard, dos apps do convidado e dos daemons do sistema que eles nomearem. Eles podem ler ou alterar dados do convidado, causar falhas ou impedir o sistema convidado de iniciar. Instale apenas tweaks confiáveis e compatíveis com esta versão do iOS.\n\nApós falhas repetidas do SpringBoard, o iDroid tenta iniciá-lo sem tweaks e mostra um aviso de modo de segurança; isso pode não recuperar todas as falhas. Para recuperar, desligue esta chave e reinicie o sistema convidado, depois remova o tweak problemático no Sileo. Desligar a chave não desinstala pacotes nem desfaz suas alterações.</string>
+    <string name="settings_tweaks_warning">Desligado por padrão. Esta configuração entra em vigor na próxima inicialização e só carrega tweaks se um injetor compatível e tweaks estiverem instalados. Os tweaks rodam dentro do SpringBoard, dos apps do convidado e dos daemons do sistema que eles nomearem. Eles podem ler ou alterar dados do convidado, causar falhas ou impedir o sistema convidado de iniciar. Instale apenas tweaks confiáveis e compatíveis com esta versão do iOS.\n\nApós falhas repetidas do SpringBoard, o Foldora O3 tenta iniciá-lo sem tweaks e mostra um aviso de modo de segurança; isso pode não recuperar todas as falhas. Para recuperar, desligue esta chave e reinicie o sistema convidado, depois remova o tweak problemático no Sileo. Desligar a chave não desinstala pacotes nem desfaz suas alterações.</string>
     <string name="safemode_channel">Alertas do modo de segurança</string>
     <string name="safemode_title">Iniciado no Modo de Segurança</string>
     <string name="safemode_body_culprit">O SpringBoard falhou repetidamente com os tweaks ativados, então os tweaks foram desativados temporariamente.\n\nTweak suspeito: %1$s\n\nAbra o Sileo para remover este tweak.</string>
@@ -431,7 +431,7 @@
     <string name="settings_pin_screen_on">Solicita a fixação de tela do Android ao abrir, bloqueando os gestos de Início, Recentes e painel de notificações do Android</string>
     <string name="settings_pin_screen_off">Os gestos do sistema Android permanecem ativos nas bordas superior e inferior</string>
     <string name="settings_background_audio">Reproduzir em segundo plano</string>
-    <string name="settings_background_audio_detail">O iOS continua reproduzindo após você sair do iDroid ou bloquear a tela, com controles na notificação e no fone de ouvido.</string>
+    <string name="settings_background_audio_detail">O iOS continua reproduzindo após você sair do Foldora O3 ou bloquear a tela, com controles na notificação e no fone de ouvido.</string>
     <string name="media_play">Reproduzir</string>
     <string name="media_pause">Pausar</string>
     <string name="media_next">Próxima</string>

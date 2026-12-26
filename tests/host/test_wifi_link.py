@@ -10,9 +10,9 @@ from test_network_dns import PANEL, STUBS as NETWORK_STUBS
 
 
 STUBS = dict(NETWORK_STUBS)
-del STUBS["dev.idroid.panel.WifiLink"]
+del STUBS["dev.foldora.o3.WifiLink"]
 STUBS.update({
-    "dev.idroid.panel.CarPlay": """
+    "dev.foldora.o3.CarPlay": """
         static class Link {
             final android.net.Network network = new android.net.Network();
             String ssid;
@@ -178,12 +178,12 @@ STUBS.update({
         }
     """,
     "android.os.Process": "public static int myUid() { return 42; }",
-    "dev.idroid.panel.Kernel": "static java.io.File home(android.content.Context c) { return new java.io.File(\".\"); }",
-    "dev.idroid.panel.Device": """
+    "dev.foldora.o3.Kernel": "static java.io.File home(android.content.Context c) { return new java.io.File(\".\"); }",
+    "dev.foldora.o3.Device": """
         static Device current(android.content.Context c) { return new Device(); }
         boolean ios() { return false; }
     """,
-    "dev.idroid.panel.HostPrivilege": """
+    "dev.foldora.o3.HostPrivilege": """
         static void onWifiLinkStarted(android.content.Context c) {}
         static void onWifiLinkStopped() {}
         static boolean isAvailable() { return false; }
@@ -193,7 +193,7 @@ STUBS.update({
     """,
 })
 
-DRIVER = r"""package dev.idroid.panel;
+DRIVER = r"""package dev.foldora.o3;
 import android.content.*;
 import android.net.*;
 import android.net.wifi.WifiInfo;
@@ -424,7 +424,7 @@ class WifiLinkTest(unittest.TestCase):
         sources = [PANEL / name for name in ("WifiLink.java", "LocalSocketInput.java", "BootWait.java")]
         subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp.name,
                         *folder.glob("*.java"), *sources], check=True)
-        cls.replay = ["java", "-cp", tmp.name, "dev.idroid.panel.WifiReplay"]
+        cls.replay = ["java", "-cp", tmp.name, "dev.foldora.o3.WifiReplay"]
 
     def test_session_callbacks(self):
         subprocess.run(self.replay, check=True, timeout=20)

@@ -1,6 +1,12 @@
-# iDroid_o3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
+# Foldora O3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+
+## O3 1522 · Foldora O3 独立标识与横屏方向修正
+
+- Android 应用名改为 **Foldora O3**。安装 ID 保留 `dev.idroid.o3`，版本 `0.12.0-1522-o3`，可覆盖 1521。Java、JNI 和应用组件迁至 `dev.foldora.o3`，ADB 启动组件为 `dev.idroid.o3/dev.foldora.o3.MainActivity`。
+- 使用蓝紫与薄荷青折屏标志，更新桌面图标、单色图标、应用内启动动画与 SVG。固定横屏的 Duo 窗口中，启动图、状态文字和性能浮窗按实际握持方向显示。平放时保留最近的稳定朝向。保持访客画面和触控坐标变换不变。
+- Foldora O3 是基于 iDroid 的独立分支。iOS 和 iPhone 是 Apple Inc. 的商标，Android 是 Google LLC 的商标。本项目与上游、Apple 和 Google 无隶属关系，也未获其背书。上游商标声明见 [TRADEMARKS.md](TRADEMARKS.md)。
 
 ## O3 1521 · Duo 连续滑动调度和内核稳定性
 
@@ -94,10 +100,10 @@
 ## O3 1512 · Duo 固定横屏窗口与重力单次旋转
 
 - 包名仍为 `dev.idroid.o3`（`0.12.0-1512-o3` / `1512`），使用同一签名可直接覆盖升级 `1511`。
-- Duo 固定横屏宿主窗口：无论展开还是折叠，`Device.DUO` 的 Android `MainActivity` 一律固定在横屏（按 [`DuoTurns.prefersReverseLandscape`](app/src/dev/idroid/panel/DuoTurns.java) 选择反向横屏或标准横屏，避免小米 18 Fold 展开态额外 180° 翻转），且不再在 Duo 上设置 `portraitLocked`，消除 Android 窗口/SurfaceView 旋转动画与 `ASurfaceControl` 二次/三次旋转。
+- Duo 固定横屏宿主窗口：无论展开还是折叠，`Device.DUO` 的 Android `MainActivity` 一律固定在横屏（按 [`DuoTurns.prefersReverseLandscape`](app/src/dev/foldora/o3/DuoTurns.java) 选择反向横屏或标准横屏，避免小米 18 Fold 展开态额外 180° 翻转），且不再在 Duo 上设置 `portraitLocked`，消除 Android 窗口/SurfaceView 旋转动画与 `ASurfaceControl` 二次/三次旋转。
 - Android 16/17 大屏方向豁免：[`app/AndroidManifest.xml`](app/AndroidManifest.xml) 在 `<application>` 上添加 `android:appCategory="game"`，豁免 `targetSdkVersion="37"` 在 `sw600dp+` 大屏上对固定 `screenOrientation`/`setRequestedOrientation()` 的强制忽略（若小米 Game Turbo 因此弹出侧边栏，可在游戏加速设置中为 iDroid O3 单独关闭）。
-- 重力单次驱动 iOS 旋转：[`MotionAxes.physicalRotationFromGravity`](app/src/dev/idroid/panel/MotionAxes.java) 结合 [`DuoTurns.deviceTurnsForPhysical`](app/src/dev/idroid/panel/DuoTurns.java) 在 [`MotionSensors`](app/src/dev/idroid/panel/MotionSensors.java) 中以 50–60 ms 采样（约 16–20 Hz、1.5:1 迟滞防抖、保留平放面朝上/面朝下）直接驱动 iOS `UIDeviceOrientation`，并忽略固定横屏窗口触发的 `setDisplayQuarterTurns`；切换时输出 `duo gravity orientation=...` 单行日志便于真机核对传感器轴向。
-- 四边边缘手势适配：[`RimTouch`](app/src/dev/idroid/panel/RimTouch.java) 支持 X/Y 二维边缘吸附（保留 7 参兼容重载），[`PanelView.atRimX`](app/src/dev/idroid/panel/PanelView.java) 为 Duo 补充左右边缘手势带，确保固定横屏下处于屏幕左右侧的 iOS 顶部控制中心/通知中心与底部主屏幕横条仍可正常滑动；[`MainActivity.rightEdgeForwardsToIos`](app/src/dev/idroid/panel/MainActivity.java) 在折叠态固定横屏下始终将 Android 右侧手势转发给 iOS，避免物理顶部下拉控制中心被系统返回误判为 Home。
+- 重力单次驱动 iOS 旋转：[`MotionAxes.physicalRotationFromGravity`](app/src/dev/foldora/o3/MotionAxes.java) 结合 [`DuoTurns.deviceTurnsForPhysical`](app/src/dev/foldora/o3/DuoTurns.java) 在 [`MotionSensors`](app/src/dev/foldora/o3/MotionSensors.java) 中以 50–60 ms 采样（约 16–20 Hz、1.5:1 迟滞防抖、保留平放面朝上/面朝下）直接驱动 iOS `UIDeviceOrientation`，并忽略固定横屏窗口触发的 `setDisplayQuarterTurns`；切换时输出 `duo gravity orientation=...` 单行日志便于真机核对传感器轴向。
+- 四边边缘手势适配：[`RimTouch`](app/src/dev/foldora/o3/RimTouch.java) 支持 X/Y 二维边缘吸附（保留 7 参兼容重载），[`PanelView.atRimX`](app/src/dev/foldora/o3/PanelView.java) 为 Duo 补充左右边缘手势带，确保固定横屏下处于屏幕左右侧的 iOS 顶部控制中心/通知中心与底部主屏幕横条仍可正常滑动；[`MainActivity.rightEdgeForwardsToIos`](app/src/dev/foldora/o3/MainActivity.java) 在折叠态固定横屏下始终将 Android 右侧手势转发给 iOS，避免物理顶部下拉控制中心被系统返回误判为 Home。
 
 ## O3 1511 · 上游合并、大屏零拷贝动态分辨率与相机/崩溃修复
 
@@ -113,8 +119,8 @@
 - 包名仍为 `dev.idroid.o3`（`0.12.0-1510-o3` / `1510`），使用同一签名可直接覆盖升级 `1509`。
 - `tools/fwprep`：修正 dyld export trie `exportFlagReexport` 位掩码（`0x2` → `0x8`）与 terminal 边界校验，拒绝 re-export / absolute / stub+resolver 非普通符号；Duo 缓存 ISP 调用点改为优先探测 `retPC - 4`（必要时回退 `retPC`）；`replayDuoPrewarm` 改用 `io.ReadAll` + `LimitReader` 并跳过空内容；补丁版本升至 `duo-6`。
 - `kernel`：`provider_fd` 改为每进程 8 槽原子追踪表（溢出回退 `readlink`），消除 `cameracaptured` 每次文件 `mmap`/`close` 上的热路径 `readlink`；`log_camera_stdio` 先确认 `copy_in` 且内容非空再消耗 256 次配额；`log_crash_images` 的帧名缓冲区改为栈局部数组并增加 `uint64_t` 回绕检查。
-- Android 日志统计：[`NetworkSummary.daemonEvidence`](app/src/dev/idroid/panel/NetworkSummary.java) 修正 `] idroid-dns:` 截取偏移并跳过截断首行；[`LogShare.cameraDaemonCounts`](app/src/dev/idroid/panel/LogShare.java) 跳过截断首行；[`CameraEvidence.summarize`](app/src/dev/idroid/panel/CameraEvidence.java) 去除行尾 `\r`。
-- 包名隔离遗漏修复：[`scripts/demo.sh`](scripts/demo.sh) `am start` 显式指定 `$PKG/dev.idroid.panel.MainActivity`，[`gpu/perf/app-drag.sh`](gpu/perf/app-drag.sh) 焦点正则与 [`tests/host/test_ipa_preflight.py`](tests/host/test_ipa_preflight.py) mock `run-as` 同步改为 `dev.idroid.o3`。
+- Android 日志统计：[`NetworkSummary.daemonEvidence`](app/src/dev/foldora/o3/NetworkSummary.java) 修正 `] idroid-dns:` 截取偏移并跳过截断首行；[`LogShare.cameraDaemonCounts`](app/src/dev/foldora/o3/LogShare.java) 跳过截断首行；[`CameraEvidence.summarize`](app/src/dev/foldora/o3/CameraEvidence.java) 去除行尾 `\r`。
+- 包名隔离遗漏修复：[`scripts/demo.sh`](scripts/demo.sh) `am start` 显式指定 `$PKG/dev.foldora.o3.MainActivity`，[`gpu/perf/app-drag.sh`](gpu/perf/app-drag.sh) 焦点正则与 [`tests/host/test_ipa_preflight.py`](tests/host/test_ipa_preflight.py) mock `run-as` 同步改为 `dev.idroid.o3`。
 - GPU 补丁：`metal2vulkan` 3 个与 `reims-vgpu` 4 个新增补丁补齐 `Upstream-Status: Pending`；`places.rs` 的 `take_from` 不可达失败分支改为归还块后回退到新分配，并重新构建 `gpu-host` / `libreims_vgpu.so`。
 - 已知限制：相机黑屏/预览仍待真机验证（`duo-6` 将在真机记录 `retPC - 4` 的实际 ISP `BL` 调用目标）。
 

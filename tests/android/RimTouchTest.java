@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 /** A finger in the rim band: a swipe comes down at the edge, a tap or a press where it is (#2525). */
 public final class RimTouchTest extends RimTouch {

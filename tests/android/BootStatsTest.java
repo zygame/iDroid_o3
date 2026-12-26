@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.foldora.o3;
 
 public class BootStatsTest {
     private static void expect(BootStats b, long at, BootStats.Waiting expected) {
