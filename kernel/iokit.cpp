@@ -7713,7 +7713,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
-          home_cores::end();
+          if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.

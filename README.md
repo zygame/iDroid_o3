@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1521 · Duo 连续滑动调度和内核稳定性
+
+`dev.idroid.o3` · `0.12.0-1521-o3`（1521）。可覆盖安装 1520，完全关闭并重启 Duo 后生效。
+
+- **滑动调度实验**。Duo 启用 `--home-cores` 时，SpringBoard 主线程的 80 ms 大核窗口不再被首帧 SwapBegin 结束。主指移动时剩余时间不超过 40 ms 才续期，取消立即结束，抬手后最多再保持 80 ms。可能增加功耗。未改变系统刷新率上限、GPU 库或后台进程回收策略。
+- **内核**。移植 tiann/iDroid [#5028](https://github.com/tiann/iDroid/pull/5028)、[#5030](https://github.com/tiann/iDroid/pull/5030)、[#5031](https://github.com/tiann/iDroid/pull/5031)（@duykhang020806），修复新线程暂停、线程销毁和端口复用竞态，将 Mach 大消息头的访客内存写入移到 IPC 锁外。保留 O3 相机 IPC 诊断。
+- **内存与包管理**。移植 [#5099](https://github.com/tiann/iDroid/pull/5099)、[#5087](https://github.com/tiann/iDroid/pull/5087)（@johnson020202），避免重叠写时复制保护覆盖原权限，兼容 launchctl 包状态字段不紧跟包名的情况。保留 1520 的 Sileo 容器修复。
+
 ## O3 1520 · Sileo 工具启动修复与 Duo 滑动复测
 
 `dev.idroid.o3` · `0.12.0-1520-o3`（1520）。可覆盖安装 1519，完全关闭并重新启动 Duo 后复测。

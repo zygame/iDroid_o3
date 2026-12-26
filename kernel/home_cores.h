@@ -19,6 +19,7 @@ namespace idroid::home_cores {
 
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
+inline bool continuous_drag = false;  // Duo only, set before launchd forks
 
 inline uint32_t now_ms() {
   using namespace std::chrono;
@@ -30,10 +31,16 @@ inline uint32_t remaining(uint32_t end, uint32_t now) {
   return end && left <= kLimitMs ? left : 0;
 }
 
+inline bool renew_drag(uint32_t phase, uint32_t left) {
+  return phase == 1 && left <= kLimitMs / 2;
+}
+
 inline void begin() {
   if (!until) return;
-  until->store(now_ms() + kLimitMs);
-  shm::futex_wake_all(until);
+  // An active Duo watcher will recheck the deadline at its original expiry.
+  const uint32_t now = now_ms();
+  const auto old = until->exchange(now + kLimitMs);
+  if (!continuous_drag || !remaining(old, now)) shm::futex_wake_all(until);
 }
 
 inline void end() {
@@ -45,10 +52,12 @@ inline constexpr bool touch_cancels(uint32_t phase) { return phase == 3; }
 
 // Finger down (0) starts the bounded P-core window for SpringBoard's touch handling, and
 // finger lift (2) refreshes it so tap recognition, App launch, and fling start stay on P-cores
-// until the first SwapBegin clears it. Cancel (3) ends the window immediately.
+// until SwapBegin. Duo keeps the timed window across swaps during scrolling.
+// Cancel (3) ends the window immediately.
 inline void on_touch_phase(uint32_t phase) {
   if (touch_starts(phase)) begin();
   else if (touch_cancels(phase)) end();
+  else if (continuous_drag && until && renew_drag(phase, remaining(until->load(), now_ms()))) begin();
 }
 
 inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set_t* fast) {
@@ -122,6 +131,7 @@ inline void* watch(void* arg) {
       shm::wait_raw(until, end, left * 1000000LL);
     }
     std::lock_guard guard(p.lock);
+    if (continuous_drag && remaining(until->load(), now_ms())) continue;
     p.restore();
     until->compare_exchange_strong(end, 0);
   }
