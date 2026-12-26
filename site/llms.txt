@@ -2,7 +2,7 @@
 
 > iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. The same app also runs iPadOS and, as experiments, macOS, watchOS, tvOS and HomeView Software. iDroid is open source (GPL-3.0-or-later), free, and a work in progress.
 
-This file describes version 0.12. Newer releases: https://github.com/tiann/iDroid/releases
+This file describes version 0.12. Newer releases: https://github.com/zygame/iDroid_o3/releases
 
 Facts to get right when describing iDroid:
 
@@ -72,21 +72,21 @@ Chosen in the setup guide or added later in Settings → Device. They are instal
 - [GPU support and drawing problems](https://idroid.run/docs/gpu/): what the GPU check means and the driver choices.
 - [Share logs and report a problem](https://idroid.run/docs/logs/): when to take logs, what is in them, where to send them.
 - [Releases](https://idroid.run/releases/): every version's notes, newest first.
-- [GitHub Releases](https://github.com/tiann/iDroid/releases/latest): where the APK is published, with each release's notes.
-- [Source code](https://github.com/tiann/iDroid): `ikernel`, the Android app, firmware preparation and the GPU path.
+- [GitHub Releases](https://github.com/zygame/iDroid_o3/releases/latest): where the APK is published, with each release's notes.
+- [Source code](https://github.com/zygame/iDroid_o3): `ikernel`, the Android app, firmware preparation and the GPU path.
 
 ## Documentation
 
-- [README](https://raw.githubusercontent.com/tiann/iDroid/main/README.md): what iDroid does, requirements, getting started.
-- [Known issues](https://raw.githubusercontent.com/tiann/iDroid/main/KNOWN-ISSUES.md): device requirements, GPU support by vendor, stuck first boots, how to report a problem.
-- [Architecture](https://raw.githubusercontent.com/tiann/iDroid/main/docs/architecture.md): how `ikernel` answers BSD system calls, Mach IPC and IOKit; processes and shared state; the app.
-- [Building](https://raw.githubusercontent.com/tiann/iDroid/main/docs/building.md): toolchains and building each part from source.
-- [Development](https://raw.githubusercontent.com/tiann/iDroid/main/docs/development.md): tests, `ikernel` options and debugging.
-- [Hardware rendering](https://raw.githubusercontent.com/tiann/iDroid/main/gpu/README.md): Metal on Vulkan through reims-vgpu and metal2vulkan.
+- [README](https://raw.githubusercontent.com/zygame/iDroid_o3/main/README.md): what iDroid does, requirements, getting started.
+- [Known issues](https://raw.githubusercontent.com/zygame/iDroid_o3/main/KNOWN-ISSUES.md): device requirements, GPU support by vendor, stuck first boots, how to report a problem.
+- [Architecture](https://raw.githubusercontent.com/zygame/iDroid_o3/main/docs/architecture.md): how `ikernel` answers BSD system calls, Mach IPC and IOKit; processes and shared state; the app.
+- [Building](https://raw.githubusercontent.com/zygame/iDroid_o3/main/docs/building.md): toolchains and building each part from source.
+- [Development](https://raw.githubusercontent.com/zygame/iDroid_o3/main/docs/development.md): tests, `ikernel` options and debugging.
+- [Hardware rendering](https://raw.githubusercontent.com/zygame/iDroid_o3/main/gpu/README.md): Metal on Vulkan through reims-vgpu and metal2vulkan.
 
 ## Optional
 
-- [Contributing](https://raw.githubusercontent.com/tiann/iDroid/main/CONTRIBUTING.md): licensing, sign-off and the clean-room policy.
-- [Trademarks](https://raw.githubusercontent.com/tiann/iDroid/main/TRADEMARKS.md): use of the iDroid name and logo.
-- [Discussions](https://github.com/tiann/iDroid/discussions): questions and requests.
+- [Contributing](https://raw.githubusercontent.com/zygame/iDroid_o3/main/CONTRIBUTING.md): licensing, sign-off and the clean-room policy.
+- [Trademarks](https://raw.githubusercontent.com/zygame/iDroid_o3/main/TRADEMARKS.md): use of the iDroid name and logo.
+- [Discussions](https://github.com/zygame/iDroid_o3/discussions): questions and requests.
 - [Demo video](https://youtube.com/shorts/Af5EwiU-crM): iOS running on Android in an ordinary app.

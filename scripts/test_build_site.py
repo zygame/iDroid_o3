@@ -156,7 +156,7 @@ class Notes(unittest.TestCase):
 
 class SiteBuild(unittest.TestCase):
     def test_newest_release_without_an_apk_offers_the_newest_one_with(self):
-        release_url = "https://github.com/tiann/iDroid/releases"
+        release_url = "https://github.com/zygame/iDroid_o3/releases"
         apk_url = f"{release_url}/download/v0.10/iDroid.apk"
         releases = [
             {"tag_name": "v0.11", "published_at": "2026-12-19T10:00:00Z",
@@ -193,11 +193,11 @@ class SiteBuild(unittest.TestCase):
     def test_no_release_with_an_apk_is_refused(self):
         with self.assertRaises(SystemExit):
             site.releases([{"tag_name": "v0.11", "published_at": "2026-12-19T10:00:00Z",
-                            "html_url": "https://github.com/tiann/iDroid/releases/tag/v0.11",
+                            "html_url": "https://github.com/zygame/iDroid_o3/releases/tag/v0.11",
                             "body_html": "<p>Notes</p>", "assets": []}])
 
     def test_release_without_notes_keeps_its_page(self):
-        release_url = "https://github.com/tiann/iDroid/releases"
+        release_url = "https://github.com/zygame/iDroid_o3/releases"
         apk_url = f"{release_url}/download/v0.10/iDroid.apk"
         releases = [
             {"tag_name": "v0.10", "published_at": "2026-12-17T10:00:00Z",
