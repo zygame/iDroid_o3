@@ -2005,11 +2005,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         applyRate(effectiveHz(saver));
     }
 
+    // The parent SurfaceView can outlive the GPU child across an inner/outer screen
+    // switch. Renew its seamless vote even if Android kept the same display ID.
+    int localDuoRate() {
+        if (!duo || saverOn || !isShown()) return 0;
+        synchronized (lock) {
+            return surfaceReady && externalHolder == null ? requestedHz : 0;
+        }
+    }
+
+    void voteSurfaceRate(int hz) {
+        if (!duo || Build.VERSION.SDK_INT < 31 || hz <= 0) return;
+        synchronized (lock) {
+            if (!surfaceReady || externalHolder != null) return;
+        }
+        android.view.Surface surface = getHolder().getSurface();
+        if (!surface.isValid()) return;
+        try {
+            surface.setFrameRate(hz, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // The holder may have been replaced during a fold.
+        }
+    }
+
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
         DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz);
         post(() -> {
+            if (duo && hz == effectiveHz(saverOn)) voteSurfaceRate(hz);
             // On Android 15+, align ViewRootImpl's frame-rate vote with the GPU layer using an
             // explicit numeric Hz rather than CATEGORY_HIGH (which OEM selectors can map to 90 Hz).
             if (Build.VERSION.SDK_INT >= 35) setRequestedFrameRate((float) hz);

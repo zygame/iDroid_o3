@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
     private int lastRefreshDisplayId;
     private float lastRefreshModeHz;
     private float lastRefreshLiveHz;
+    private float reportedHz;  // keep checking a low Android rate after a measured recovery
     private boolean lastRefreshCapped;
     private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
@@ -78,6 +79,7 @@ public class MainActivity extends Activity {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
                     lastDisplayRotationState = state;
+                    if (duo && !isDisplayRateCapped()) panel.voteSurfaceRate(panel.localDuoRate());
                     followDuoFold();
                     panel.syncRotation();
                 }
@@ -185,6 +187,10 @@ public class MainActivity extends Activity {
     }
 
     private void syncDisplayRefreshRate(android.view.Display d) {
+        syncDisplayRefreshRate(d, 0);
+    }
+
+    private void syncDisplayRefreshRate(android.view.Display d, int observedHz) {
         if (d == null) return;
         // Pass both active mode-group ceiling and live render rate so native code can accept
         // skin-temperature or vendor thermal caps while ignoring idle LTPO/VRR mode dips when
@@ -194,6 +200,9 @@ public class MainActivity extends Activity {
                 ? mode.getAlternativeRefreshRates() : null;
         float modeHz = mode != null ? displayModeCeilingHz(mode.getRefreshRate(), altRates) : 0f;
         float liveHz = d.getRefreshRate();
+        reportedHz = liveHz;
+        if (observedHz > liveHz && modeHz >= observedHz - 1 && !isDisplayRateCapped())
+            liveHz = Math.min(modeHz, observedHz);
         if (!(modeHz > 0f || liveHz > 0f)) return;
         int displayId = d.getDisplayId();
         boolean capped = isDisplayRateCapped();
@@ -1386,10 +1395,88 @@ public class MainActivity extends Activity {
         a.runOnUiThread(a::applyPanelBrightness);
     }
 
+    // A 60 Hz app override can persist after LTPO ramps back up. Verify recovery
+    // with four consecutive app vsync intervals, never just a requested mode.
+    static int fasterCadence(long shortest, long longest, int request, float live, float ceiling) {
+        if (shortest <= 0 || longest < shortest || longest > 16_000_000L ||
+                longest - shortest > shortest / 10) return 0;
+        int hz = Math.round(2_000_000_000f / (shortest + longest));
+        return hz > live * 1.125f && hz <= request + 1 && hz <= ceiling + 1
+                ? Math.min(hz, request) : 0;
+    }
+
+    private long nextRateCheck;
+    private int rateLogs;
+    private final RateCheck rateCheck = new RateCheck();
+
+    private final class RateCheck implements android.view.Choreographer.FrameCallback {
+        int remaining;
+        long previous, shortest, longest;
+        boolean pending;
+
+        void start() {
+            if (pending) return;
+            pending = true;
+            remaining = 0;
+            android.view.Choreographer.getInstance().postFrameCallback(this);
+        }
+
+        void cancel() {
+            if (pending) android.view.Choreographer.getInstance().removeFrameCallback(this);
+            pending = false;
+        }
+
+        @Override public void doFrame(long time) {
+            if (!canCheckRate()) {
+                pending = false;
+                return;
+            }
+            if (remaining == 0) {
+                shortest = Long.MAX_VALUE;
+                longest = 0;
+                remaining = 4;
+            } else {
+                shortest = Math.min(shortest, time - previous);
+                longest = Math.max(longest, time - previous);
+                --remaining;
+            }
+            previous = time;
+            if (remaining > 0) {
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            pending = false;
+            android.view.Display d = currentDisplay();
+            if (d == null || d.getDisplayId() != lastRefreshDisplayId) return;
+            int request = panel.localDuoRate();
+            float live = d.getRefreshRate();
+            int observed = fasterCadence(shortest, longest, request, live, lastRefreshModeHz);
+            if (rateLogs++ < 40)
+                android.util.Log.i("iDroidDisplay", "Duo request=" + request + " live=" + live
+                        + " ceiling=" + lastRefreshModeHz + " vsyncNs=" + shortest + ".." + longest
+                        + " recovery=" + observed);
+            syncDisplayRefreshRate(d, observed);
+        }
+    }
+
+    private boolean canCheckRate() {
+        return duo && resumed && panel != null && hasWindowFocus() && !isInPictureInPictureMode()
+                && !isDisplayRateCapped() && panel.localDuoRate() >= 90;
+    }
+
     @Override
     public void onUserInteraction() {
         super.onUserInteraction();
         bluetooth.input();
+        if (duo && android.os.SystemClock.uptimeMillis() >= nextRateCheck && canCheckRate()) {
+            nextRateCheck = android.os.SystemClock.uptimeMillis() + 1000;
+            int request = panel.localDuoRate();
+            if (reportedHz < request - 1) {
+                panel.voteSurfaceRate(request);
+                panel.postInvalidateOnAnimation();
+                rateCheck.start();
+            }
+        }
     }
 
     /**
@@ -1468,6 +1555,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        rateCheck.cancel();
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);

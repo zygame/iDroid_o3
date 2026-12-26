@@ -7309,10 +7309,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Connection& cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && conforms(g_nodes[cn.node], "AppleCamera")) {
+        // On V68 the last synchronous probe before the csrc timeout is type 42,
+        // selector 3. The virtual ISP has no hardware state. Try an empty result
+        // only on this bridge, never on a package service or an OOL request.
+        const bool probe = cls == "AppleCamera" && g_nodes[cn.node].name == "iDroidCamera" &&
+                           g_nodes[cn.node].socket.empty() && !strcmp(identity::get().machine, "iPhone19,4") &&
+                           !strcmp(identity::get().os_build, "24B91034") && cn.type == 42 && selector == 3 &&
+                           !async && input_count == 1 && inband.empty() && !ool_in_size && !ool_out &&
+                           !inband_out && scalar_out <= 1;
         static std::atomic<unsigned> cam_methods{0};
         if (cam_methods.fetch_add(1, std::memory_order_relaxed) < 32)
-          logf("ikernel: camera AppleCamera method %.80s sel %u async %d in %u/%zu",
-               cls.c_str(), selector, async ? 1 : 0, input_count, inband.size());
+          logf("ikernel: camera AppleCamera type %u sel %u async %d in %u/%zu out %u/%u ool %llu probe=%d",
+               cn.type, selector, async ? 1 : 0, input_count, inband.size(), scalar_out, inband_out,
+               (unsigned long long)ool_out, probe ? 1 : 0);
+        if (probe) {
+          const uint64_t result = 0;
+          method_reply(nullptr, 0, std::span<const uint64_t>(&result, scalar_out));
+          return true;
+        }
       }
       // The compositor queries IOSurface transaction lists four times a frame.
       // Together with the display's swaps that is 150 MB of log an hour at 120 Hz.

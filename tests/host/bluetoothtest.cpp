@@ -111,6 +111,7 @@ int main() {
   send_bytes(tx, {3, 12, 0, 1, 1, 16, 0});  // fragmented Reset and Local Version
   assert(event(rx) == Bytes({4, 14, 4, 1, 3, 12, 0}));
   assert(event(rx).size() == 15);
+  command(0xfc06, Bytes(6), 1);  // PHONE retains its original vendor command set
   auto supported = command(0x1002);
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
@@ -726,6 +727,21 @@ int main() {
   command(0x0c03);
   ended(link);
   assert(!ready(rx, 25));
+  close(rx);
+  close(tx);
+  duo_setup = true;
+  tx = open_endpoint(true, O_WRONLY);
+  rx = open_endpoint(false, O_RDONLY | O_NONBLOCK);
+  assert(tx >= 0 && rx >= 0);
+  power_on();
+  command(0x0c03);
+  auto original = command(0x1009);
+  command(0xfc06, Bytes(5), 0x12);
+  command(0xfc06, Bytes(7), 0x12);
+  assert(command(0xfc06, {1,2,3,4,5,6}) == Bytes({4,14,4,1,6,0xfc,0}));
+  assert(command(0x1009) == original);
+  command(0xfc07, Bytes(6), 1);
+  assert(command(0x1002).size() == 71);
   close(rx);
   close(tx);
   close(server);

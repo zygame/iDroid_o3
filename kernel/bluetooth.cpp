@@ -252,6 +252,13 @@ struct Controller {
         break;
       // Firmware-specific setup. Nothing is sent to the physical controller.
       case 0xfc01: write(address, sizeof address); break;
+      case 0xfc06:
+        // 24B91034 retries controller startup after Unknown Command here.
+        // Acknowledge only the observed six-byte setup. Its semantics are
+        // unconfirmed: do not change the BD_ADDR or relay vendor data.
+        if (!duo_setup) status = 1;
+        else required(6);
+        break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
         else { memcpy(data, p, n); event[2] += n; }
@@ -808,6 +815,8 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  bool traced_setup = false;
+  unsigned trace_left = 0;
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -989,6 +998,15 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
+    if (duo_setup && op == 0xfc06 && !traced_setup) {
+      traced_setup = true;
+      trace_left = 9;
+    }
+    if (trace_left) {
+      --trace_left;
+      logf("ikernel: bt Duo setup opcode=0x%04x len=%u status=%u", unsigned(op), unsigned(packet[3]),
+           unsigned(event[1] == 0x0f ? event[3] : event[6]));
+    }
     bool reset = op == 0x0c03 && !event[6];
     if (reset) {
       central.reset();

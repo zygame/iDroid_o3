@@ -287,6 +287,8 @@ int main(int argc, char** argv) {
     const auto& model = identity::get();
     if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
       bluetooth::socket_path = nullptr;
+    else
+      bluetooth::duo_setup = !strcmp(model.machine, "iPhone19,4");
     for (int j = 0; j < proc::g_nguest_env; ++j)
       if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
         bluetooth::socket_path = nullptr;

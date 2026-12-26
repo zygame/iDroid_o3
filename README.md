@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1515 · Duo 真机验证版
+
+包名 `dev.idroid.o3`，版本 `0.12.0-1515-o3`（1515）。沿用 1514 签名和 GPU 组件。以下改动依据 1514 的一份真机日志，尚需在同一设备复测。
+
+- **蓝牙**。虚拟 H4 通道已打开，`bluetoothd` 初始化期间有 59 次 `0xfc06 len=6` 被拒绝。只在 Duo 24B91034 上对该长度返回成功，保留原地址，不向物理控制器转发。观察 `bt Duo setup` 中后续指令的状态和通道是否仍反复打开。
+- **显示**。Duo 在内外屏切换时重新请求 Surface 刷新率。若 Android 报告低于请求值，交互时每秒最多检查一次，连续四个稳定的 vsync 间隔确认提速后再修正调度目标。保留温控、省电和显示模式上限。对照 `iDroidDisplay` 的采样与 GPU 日志中的 `live refresh` 和帧耗，单看请求值无法判断实际帧率。
+- **后摄**。1514 的 `csrc` 请求超时，日志未记录到 Provider 打开或 Android 首帧。对 Duo 虚拟 AppleCamera 的 type 42、selector 3 同步探测尝试返回零值，并记录输出形状和 `probe` 命中情况。需验证 Provider 加载、相机流和首帧，前摄映射未变。
+
 ## O3 1514 · Duo 蓝牙启用、LTPO/ADPF 帧率稳定化（#4927）与 AFBC 带宽实验
 
 包名 `dev.idroid.o3`，版本 `0.12.0-1514-o3`（1514），沿用 1513 签名，可直接覆盖升级。以下为预发布改动，Duo 真机效果待验证。
