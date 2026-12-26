@@ -1077,3 +1077,50 @@ func TestProviderLogLines(t *testing.T) {
 		t.Fatalf("unknown provider = %v", got)
 	}
 }
+
+func TestCameraV68SingleRearTrial(t *testing.T) {
+	lens := cameraLens{Width: 4096, Height: 3072}
+	lenses := map[string]cameraLens{"Back Camera": lens, ultraWideCamera: lens, "Front Camera": lens}
+	for _, tt := range []struct {
+		board     string
+		back, mic bool
+		want      string
+	}{
+		{"V68", true, true, "Back Camera,Microphone"},
+		{"V68", true, false, "Back Camera"},
+		{"V68", false, false, ultraWideCamera},
+		{"D27", true, true, "Back Camera,Back Ultra Wide Camera,Microphone"},
+		{"J310", true, false, "Back Camera,Back Ultra Wide Camera"},
+	} {
+		var devices []any
+		for _, name := range []string{"Back Camera", ultraWideCamera, "Microphone"} {
+			if name == "Back Camera" && !tt.back {
+				continue
+			}
+			devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{"Photo": map[string]any{}}}})
+		}
+		src, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureBoardCameraProfile(tt.board, src, lenses, tt.mic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err = plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, d := range got.AVCaptureDevices {
+			names = append(names, d["uniqueName"].(string))
+			if d["uniqueName"] == "Back Camera" && d["iDroidStream"] != uint64(5) {
+				t.Fatal(d)
+			}
+		}
+		if strings.Join(names, ",") != tt.want || len(lenses) != 3 {
+			t.Fatalf("%+v got %v", tt, names)
+		}
+	}
+}

@@ -1354,7 +1354,7 @@ public class MainActivity extends Activity {
     }
 
     private final Runnable renewDuoRate = () -> {
-        if (canCheckRate()) panel.voteSurfaceRate(panel.localDuoRate());
+        if (canCheckRate()) panel.renewDuoMode();
     };
 
     void duoSurfaceSettled(PanelView view) {

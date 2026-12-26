@@ -296,6 +296,16 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
+        if (device == Device.DUO && android.os.Build.VERSION.SDK_INT >= 33) {
+            android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+            if (power != null && DuoRecovery.interactiveBoot(safe, cpuDisplay, customArgs, !program.isEmpty(),
+                    Gpu.RefreshMode.current(c) == Gpu.RefreshMode.AUTO, power.isPowerSaveMode(),
+                    power.getCurrentThermalStatus(), android.os.Build.VERSION.SDK_INT)) {
+                cmd.add("--home-cores");
+                cmd.add("--adaptive-phase");
+                Log.i(TAG, "Duo GPU boot: touch placement and adaptive phase enabled");
+            }
+        }
         if (device == Device.PHONE) {
             // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
             // wallpapers the same). Use the resolved scale, including Battery Saver and

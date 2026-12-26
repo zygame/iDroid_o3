@@ -2017,6 +2017,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    // Mode IDs are resolution-specific. A parent Surface vote alone leaves
+    // the outer screen's window mode selected on a surviving inner Surface.
+    void renewDuoMode() {
+        int hz = localDuoRate();
+        if (hz > 0) applyRate(hz);
+    }
+
     void voteSurfaceRate(int hz) {
         if (!duo || Build.VERSION.SDK_INT < 31 || hz <= 0) return;
         synchronized (lock) {
@@ -2037,13 +2044,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (hz <= 0) return;
         DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz);
         post(() -> {
-            if (duo && hz == effectiveHz(saverOn)) voteSurfaceRate(hz);
+            if (duo) {
+                if (hz != effectiveHz(saverOn)) return;
+                voteSurfaceRate(hz);
+            }
             // On Android 15+, align ViewRootImpl's frame-rate vote with the GPU layer using an
             // explicit numeric Hz rather than CATEGORY_HIGH (which OEM selectors can map to 90 Hz).
             if (Build.VERSION.SDK_INT >= 35) setRequestedFrameRate((float) hz);
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
+            if (now == null) return;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
@@ -2058,6 +2069,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
             if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
+            if (duo) android.util.Log.i("iDroidDisplay", "Duo mode " + attrs.preferredDisplayModeId
+                    + " -> " + best.getModeId() + " size=" + best.getPhysicalWidth() + "x"
+                    + best.getPhysicalHeight() + " rate=" + rate);
             attrs.preferredDisplayModeId = best.getModeId();
             attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);

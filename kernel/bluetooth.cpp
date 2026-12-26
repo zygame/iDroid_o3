@@ -47,6 +47,26 @@ struct Controller {
   bool scanning = false, meta_events = false, reports = false;
   bool enhanced_complete = false, listed = false;
   unsigned duo_expected = 0;
+  unsigned vendor_step = 0;  // one-based, armed only by the post-firmware Reset
+
+  // All 14 observed 24B91034 initializations used this order among unknown
+  // commands. Try status-only completions once, without inventing capability
+  // data, retaining parameters or forwarding opcodes to a physical radio.
+  bool duo_init(unsigned opcode, unsigned length, uint8_t& status) {
+    static constexpr struct { uint16_t op; uint8_t size; } steps[] = {
+        {0xfff8, 0}, {0xfdf3, 1}, {0xfe01, 4}, {0xfe85, 3}, {0xffa3, 0}, {0xff71, 8},
+        {0xfda3, 4}, {0xff69, 1}, {0xffea, 4}, {0xff4a, 7}, {0xff4b, 4}, {0xff4c, 3},
+        {0xfeec, 33}, {0xfe8a, 1}, {0xfdad, 1}, {0xfd10, 9}, {0xfd10, 2}, {0xfd73, 0},
+    };
+    if (!duo_setup || !vendor_step) return false;
+    const unsigned step = std::exchange(vendor_step, 0u);
+    const auto& next = steps[step - 1];
+    if (opcode != next.op) return false;
+    if (length != next.size) status = 0x12;
+    else if (step < std::size(steps)) vendor_step = step + 1;
+    else logf("ikernel: bt Duo vendor sequence completed");
+    return true;
+  }
   uint8_t filter[7]{};
   Clock::time_point inquiry = never;
 
@@ -87,6 +107,7 @@ struct Controller {
       case 0x0c03:  // Reset retains the controller address.
         if (required(0)) {
           Controller reset;
+          if (duo_setup && expected == opcode) reset.vendor_step = 1;
           memcpy(reset.address, address, sizeof address);
           *this = reset;
         }
@@ -257,6 +278,7 @@ struct Controller {
       // Firmware-specific setup. Nothing is sent to the physical controller.
       case 0xfc01: write(address, sizeof address); break;
       case 0xfc06:
+        vendor_step = 0;
         // 24B91034 retries controller startup after Unknown Command here.
         // Acknowledge only the observed six-byte setup. Its semantics are
         // unconfirmed: do not change the BD_ADDR or relay vendor data.
@@ -269,7 +291,7 @@ struct Controller {
         break;
       case 0xfe44:  // observed immediately after ff0b on both 1516 boots
         if (!duo_setup || expected != opcode) status = 1;
-        else required(24);
+        else if (required(24)) duo_expected = 0x0c03;
         break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
@@ -287,6 +309,7 @@ struct Controller {
         if (required(1)) event[2] += 248;
         break;
       default: {
+        if (duo_init(opcode, n, status)) break;
         static std::atomic<unsigned> unknown_logged{0};
         if (unknown_logged.fetch_add(1, std::memory_order_relaxed) < 32)
           logf("ikernel: bt unknown HCI opcode=0x%04x len=%u", opcode, n);
@@ -828,7 +851,8 @@ void* serve(void* opaque) {
   delete transport;
   Controller state;
   bool traced_setup = false;
-  unsigned trace_left = 0;
+  unsigned trace_left = 0, command_count = 0, last_op = 0, last_status = 0;
+  const auto started = Clock::now();
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -1022,6 +1046,12 @@ void* serve(void* opaque) {
       traced_setup = true;
       trace_left = 9;
     }
+    if (duo_setup) {
+      ++command_count;
+      last_op = op;
+      last_status = event[1] == 0x0f ? event[3] : event[6];
+      if (op == 0xfd73) trace_left = 8;
+    }
     if (trace_left) {
       --trace_left;
       logf("ikernel: bt Duo setup opcode=0x%04x len=%u status=%u", unsigned(op), unsigned(packet[3]),
@@ -1077,6 +1107,10 @@ void* serve(void* opaque) {
   if (inquiry >= 0) close(inquiry);
   if (accessory >= 0) close(accessory);
   if (visibility >= 0) close(visibility);
+  if (duo_setup && traced_setup)
+    logf("ikernel: bt Duo close after %lld ms controller_commands=%u last=0x%04x status=%u scan=%d inquiry=%d",
+         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count(),
+         command_count, last_op, last_status, int(state.discovering()), int(state.inquiring()));
   central.reset();
   close(commands);
   close(events);

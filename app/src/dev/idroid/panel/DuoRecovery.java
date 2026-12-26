@@ -25,6 +25,12 @@ final class DuoRecovery {
         cooldown = 0;
     }
 
+    // Restrict the scheduling experiment to a normal, uncapped GPU boot.
+    static boolean interactiveBoot(boolean safe, boolean cpu, boolean custom, boolean program,
+                                   boolean auto, boolean saver, int thermal, int api) {
+        return !safe && !cpu && !custom && !program && auto && !saver && thermal < 2 && api >= 33;
+    }
+
     static long checkDelay(int request, float actual) {
         return actual >= request - 1 ? 8000 : 3000;
     }

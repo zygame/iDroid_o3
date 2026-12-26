@@ -266,7 +266,7 @@ func cameraCmd(args []string) error {
 		cameraLogf("configuring from %s (%d bytes), not from a configured copy",
 			rel(original), len(source))
 	}
-	profile, err := configureCameraProfile(source, lenses, withMic)
+	profile, err := configureBoardCameraProfile(choice.board, source, lenses, withMic)
 	if err != nil {
 		cameraLogf("configuring the %s profile failed: %v", choice.board, err)
 		return err
@@ -522,6 +522,21 @@ func verifyCameraServices(path string) error {
 	}
 	cameraLogf("verify camera services: ok, published [%s]", strings.Join(found, ", "))
 	return nil
+}
+
+// On the Duo the V68 session is read but no ISP provider is opened with
+// both rear streams. Test a single rear route without changing the saved
+// Android inventory or the original profile. Never lose the last usable lens.
+func configureBoardCameraProfile(board string, source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
+	if board == "V68" && lenses["Back Camera"].Width > 0 && lenses[ultraWideCamera].Width > 0 {
+		primary := map[string]cameraLens{"Back Camera": lenses["Back Camera"]}
+		if profile, err := configureCameraProfile(source, primary, withMic); err == nil {
+			cameraLogf("V68 single rear trial: stream 5 only, microphone requested=%t", withMic)
+			return profile, nil
+		}
+		cameraLogf("V68 single rear trial unavailable, using full inventory")
+	}
+	return configureCameraProfile(source, lenses, withMic)
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {

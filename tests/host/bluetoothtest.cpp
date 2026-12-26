@@ -114,6 +114,7 @@ int main() {
   command(0xfc06, Bytes(6), 1);  // PHONE retains its original vendor command set
   command(0xff0b, Bytes(16), 1);
   command(0xfe44, Bytes(24), 1);
+  command(0xfff8, {}, 1);
   auto supported = command(0x1002);
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
@@ -766,6 +767,39 @@ int main() {
   command(0xfc06, Bytes(6));
   send_bytes(tx, {1, 0x35, 0x0c, 1, 0});  // handled outside Controller, no reply
   command(0xff0b, Bytes(16), 1);
+  auto setup = [&] {
+    command(0xfc06, Bytes(6));
+    command(0xff0b, Bytes(16));
+    command(0xfe44, Bytes(24));
+    command(0x0c03);
+  };
+  command(0xfff8, {}, 1);
+  setup();
+  command(0xfff8, Bytes(1), 0x12);
+  command(0xfff8, {}, 1);
+  setup();
+  command(0xfdf3, Bytes(1), 1);
+  command(0xfff8, {}, 1);
+  setup();
+  command(0x0c03);
+  command(0xfff8, {}, 1);
+  setup();
+  command(0x1001);
+  command(0x1002);
+  command(0x1009);
+  command(0x1003);
+  command(0x1004, {1});
+  const std::pair<unsigned, unsigned> sequence[] = {
+    {0xfff8,0},{0xfdf3,1},{0xfe01,4},{0xfe85,3},{0xffa3,0},{0xff71,8},
+    {0xfda3,4},{0xff69,1},{0xffea,4},{0xff4a,7},{0xff4b,4},{0xff4c,3},
+    {0xfeec,33},{0xfe8a,1},{0xfdad,1},{0xfd10,9},{0xfd10,2},{0xfd73,0}
+  };
+  for (auto [opcode, length] : sequence) {
+    assert(command(opcode, Bytes(length, 0xa5)).size() == 7);
+    command(0x1001);  // ordinary reads do not advance the vendor sequence
+  }
+  command(0xfd73, {}, 1);
+  command(0xfff8, {}, 1);
   assert(command(0x1009) == original);
   command(0xfc07, Bytes(6), 1);
   assert(command(0x1002).size() == 71);
