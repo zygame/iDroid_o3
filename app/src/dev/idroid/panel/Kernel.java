@@ -302,8 +302,7 @@ final class Kernel {
                     Gpu.RefreshMode.current(c) == Gpu.RefreshMode.AUTO, power.isPowerSaveMode(),
                     power.getCurrentThermalStatus(), android.os.Build.VERSION.SDK_INT)) {
                 cmd.add("--home-cores");
-                cmd.add("--adaptive-phase");
-                Log.i(TAG, "Duo GPU boot: touch placement and adaptive phase enabled");
+                Log.i(TAG, "Duo GPU boot: touch placement enabled");
             }
         }
         if (device == Device.PHONE) {

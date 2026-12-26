@@ -287,8 +287,7 @@ struct Controller {
         if (required(1)) event[2] += 248;
         break;
       default: {
-        static std::atomic<unsigned> unknown_logged{0};
-        if (unknown_logged.fetch_add(1, std::memory_order_relaxed) < 32)
+        if (trace->unknown.fetch_add(1, std::memory_order_relaxed) < 32)
           logf("ikernel: bt unknown HCI opcode=0x%04x len=%u", opcode, n);
         status = 1;  // Unknown HCI Command
         break;
@@ -1023,8 +1022,9 @@ void* serve(void* opaque) {
       traced_setup = true;
       // Capture the first two boots through vendor setup, without payloads.
       // The 1518 crash occurred beyond the nine-command log window.
-      static std::atomic<unsigned> sessions{0};
-      trace_left = sessions.fetch_add(1, std::memory_order_relaxed) < 2 ? 128 : 9;
+      const unsigned session = trace->sessions.fetch_add(1, std::memory_order_relaxed) + 1;
+      trace_left = session <= 2 ? 128 : 0;
+      if ((session & (session - 1)) == 0) logf("ikernel: bt Duo session=%u", session);
     }
     if (duo_setup) {
       ++command_count;
@@ -1118,9 +1118,7 @@ int open_endpoint(bool commands, int flags) {
     return -1;
   }
   auto opened = [commands](int fd) {
-    static unsigned logged = 0;  // guarded by endpoints
-    if (logged < 16) {
-      ++logged;
+    if (trace->opens.fetch_add(1, std::memory_order_relaxed) < 16) {
       logf("ikernel: bt open_endpoint %s -> fd %d", commands ? "in" : "out", fd);
     }
     return fd;

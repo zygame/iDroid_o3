@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1520 · Sileo 工具启动修复与 Duo 滑动复测
+
+`dev.idroid.o3` · `0.12.0-1520-o3`（1520）。可覆盖安装 1519，完全关闭并重新启动 Duo 后复测。
+
+- **Sileo**。1519 日志中 apt-get、mv 等工具共 29 次因 `_container_init()` 错误 76 退出。移植 [tiann/iDroid#5043](https://github.com/tiann/iDroid/pull/5043)（Nick B [@hadobedo](https://github.com/hadobedo)），避免把从父应用继承的容器误报为工具自身需要的容器。保留应用容器与原有身份校验。
+- **桌面**。取消 Duo 自动追加 `--adaptive-phase`，保留触控大核调度和手动选项。请对比相同屏幕下连续左右滑动的流畅度。
+- **蓝牙和相机**。Duo 蓝牙初始化日志限额改为同一次系统启动内共享，前两次记录详细命令，后续按会话次数摘要记录。未新增私有命令支持。相机仍未观察到 ISP Provider 打开，保留双后摄配置。这两项仍未解决。
+
 ## O3 1519 · Duo 蓝牙回退与相机加载追踪
 
 包名 `dev.idroid.o3`，版本 `0.12.0-1519-o3`（1519），沿用 1518 签名。覆盖安装后请完全关闭并重新启动 Duo。本版用于定位故障，未确认蓝牙或相机已恢复。
