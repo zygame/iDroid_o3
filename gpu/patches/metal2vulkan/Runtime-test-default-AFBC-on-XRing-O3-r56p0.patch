@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhao Ying <zygame@gmail.com>
+Date: Sat, 26 Dec 2026 02:45:55 +0000
+Subject: [PATCH] Runtime: test default AFBC on XRing O3 r56p0
+
+Temporarily withdraw the exact driver opt-out from tiann/iDroid#4580 (@TeslaZY) to measure Duo bandwidth. Revert this patch if black strips recur. Invalidate cached pipelines.
+
+Upstream-Status: Pending
+Signed-off-by: Zhao Ying <zygame@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/driver_bugs.rs    | 11 -----------
+ .../metal2vulkan-runtime/src/tests/driver_bugs.rs | 15 +++++----------
+ crates/metal2vulkan/src/cache/mod.rs              |  2 +-
+ 3 files changed, 6 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 097eb1dfe8efef539b33df7924cf73e31085618f..78bd20b44f80c186cd9e1b7b15ea15363bfb48e0 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -323,17 +323,6 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_optimal_color_afbc_bug_range",
+     },
+-    // XRING O3's r56p0 build shows black strips on overlapping macOS windows
+-    // with default compression. Both repeats with the same executable and explicit
+-    // compression disable returned clean in those areas. Keep other builds' policy.
+-    DriverBug {
+-        bug: DriverBug::OptimalColorAfbc,
+-        driver: vk::DriverId::ARM_PROPRIETARY,
+-        versions: 0x0e00_0000..0x0e00_0001,
+-        driver_info_exact: "v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12",
+-        repro: "docs/MALI-R56P0-COMPRESSION.md",
+-        dies: "mali_r56p0_compression_matches_the_tested_build",
+-    },
+     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
+     // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 7ac4cc1effb095d66d0b3fe1852fe8baf4c23c91..7bdede996705bc93e317573dfaea1fe34bbd6811 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -253,13 +253,13 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
+ const MALI_R56P0_XRING_O3: &[u8] = b"v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12";
+ 
+ #[test]
+-fn mali_r56p0_compression_matches_the_tested_build() {
++fn mali_r56p0_xring_o3_keeps_default_compression() {
+     let driver = vk::DriverId::ARM_PROPRIETARY;
+     let version = 0x0e00_0000;
+     let afbc = |driver, version, info| {
+         applying_to(driver, version, info).contains(&DriverBug::OptimalColorAfbc)
+     };
+-    assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
++    assert!(!afbc(driver, version, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version - 1, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version + 1, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version, b"v1.r56p0-15bet0"));
+@@ -391,7 +391,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     assert_eq!(check(b"\xff\xfe"), mali_r49p1_bugs);
+     assert_eq!(check(b"v1.r49p1-03bet0.\xff"), mali_r49p1_bugs);
+ 
+-    // The r56p0 opt-out requires the entire build name, up to the first NUL.
++    // O3 bandwidth experiment: keep default compression even on the exact build.
+     let r56 = |raw| check_driver(vk::DriverId::ARM_PROPRIETARY, 0x0e00_0000, raw);
+     let mut build = [b'x'; 256];
+     let len = MALI_R56P0_XRING_O3.len();
+@@ -400,7 +400,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     build[len + 1] = 0;
+     assert!(r56(build).is_empty());
+     build[len] = 0;
+-    assert_eq!(r56(build), [DriverBug::OptimalColorAfbc]);
++    assert!(r56(build).is_empty());
+     build[len - 1] = b'3';
+     assert!(r56(build).is_empty());
+ 
+@@ -453,12 +453,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+         let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+             && version == 0x0c40_1000
+             && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
+-        let mali_r56p0 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+-            && version == 0x0e00_0000
+-            && info == MALI_R56P0_XRING_O3;
+-        let want: &[DriverBug] = if mali_r56p0 {
+-            &[DriverBug::OptimalColorAfbc]
+-        } else if mali_r49p1 {
++        let want: &[DriverBug] = if mali_r49p1 {
+             &[
+                 DriverBug::OptimalColorAfbc,
+                 DriverBug::DeclaredSharedHeapCoherence,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 84f6858fe94bf06735dcb5765f3c45f294870971..ea157c169faf6c3ea61ee4613ac9788d04843482 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2716;
++pub const RUNTIME_VERSION: u32 = 2717;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

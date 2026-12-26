@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1514 · Duo 蓝牙启用、LTPO/ADPF 帧率稳定化（#4927）与 AFBC 带宽实验
+
+包名 `dev.idroid.o3`，版本 `0.12.0-1514-o3`（1514），沿用 1513 签名，可直接覆盖升级。以下为预发布改动，Duo 真机效果待验证。
+
+- **蓝牙**。在内核和 Android 端放开 6 处机型限制，允许 `iPhone19,4 / 24B91034` 使用虚拟 H4 通道。保留安全模式和附近设备权限检查，CarPlay 仍限原 PHONE。限量记录端点打开和未知 HCI 指令，不记录载荷。移植 [#4955](https://github.com/tiann/iDroid/pull/4955)（[@YUXIAOHUI0715](https://github.com/YUXIAOHUI0715)），待机手表、手环等连接下允许最长 6 秒的经典蓝牙扫描，记录跳过原因。保留 [#4968](https://github.com/tiann/iDroid/pull/4968)（[@TangYuanqing](https://github.com/TangYuanqing)）对缺少 RSSI 和名称延迟的处理。
+- **帧率和触控**。移植 [#4927](https://github.com/tiann/iDroid/pull/4927)（[@MMMHT](https://github.com/MMMHT)），针对 HyperOS Mimotion2 下报告的 1513 低刷新率现象（约 89% 时间处于 60 Hz，ADPF 目标 12.50 ms）。Android 15+ 显式投票刷新率，过滤空闲 LTPO 降频，跳过已有后续帧替代的超时帧。Android 16+ 在恢复时通知 ADPF，编译线程 nice 从 4 调至 1。启用 `--home-cores` 时，抬手刷新最长 80 ms 的大核窗口。上述基线来自问题报告，实际改善需同场景测量。
+- **AFBC 带宽实验**。以独立补丁暂撤 [#4580](https://github.com/tiann/iDroid/pull/4580)（[@TeslaZY](https://github.com/TeslaZY)）对 Mali r56p0 `v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12` 的 `OptimalColorAfbc` 禁用，恢复驱动默认压缩策略，`RUNTIME_VERSION` 从 2716 升至 2717。该驱动上的 macOS 也受影响，若复现黑条或花屏，下一版将回退此补丁。
+- **相机**。Duo 的后摄帧率枚举、实际打开和变焦上限查询统一使用相同的超广角偏好。本版从上游 beta（`23102567`）同步 guest 组件和驱动，ISP Provider 只有 arm64e 切片。Duo 前摄映射及后摄黑屏仍待真机验证。
+
 ## O3 1513 · 浏览器性能优化、dma-buf 零拷贝、横屏锁定开关与相机诊断
 
 - 包名仍为 `dev.idroid.o3`（`0.12.0-1513-o3` / `1513`），使用同一签名可直接覆盖升级 `1512`。

@@ -97,3 +97,4 @@ Runtime-reclaim-image-reserves-under-held-pressure-d.patch
 Runtime-reuse-queued-loose-image-blocks-for-placemen.patch
 Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch
 Runtime-query-external-buffer-requirements-via-vkCre.patch
+Runtime-test-default-AFBC-on-XRing-O3-r56p0.patch

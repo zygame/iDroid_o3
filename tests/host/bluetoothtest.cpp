@@ -18,9 +18,10 @@
 #include <vector>
 
 #include "../../kernel/bluetooth.h"
-#include "../../kernel/signals.h"
+#include "../../kernel/host_thread.h"
 
 namespace idroid {
+void logf(const char*, ...) {}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
 }
@@ -52,6 +53,10 @@ int main() {
   signal(SIGPIPE, SIG_IGN);
   assert(!socket_path && daemon("/usr/sbin/bluetoothd") && !daemon("/tmp/bluetoothd"));
   assert(supported("iPhone14,7", "24B156", "/tmp/bt"));
+  assert(supported("iPhone19,4", "24B91034", "/tmp/bt"));
+  assert(!supported("iPhone19,4", "other", "/tmp/bt"));
+  assert(!supported("iPhone19,4", "24B156", "/tmp/bt"));
+  assert(!supported("iPhone14,7", "24B91034", "/tmp/bt"));
   assert(!supported("iPad14,1", "24B156", "/tmp/bt"));
   assert(!supported("iPhone14,7", "other", "/tmp/bt"));
   assert(!supported("iPhone14,7", "24B156", nullptr));

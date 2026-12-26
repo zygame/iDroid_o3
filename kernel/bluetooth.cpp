@@ -21,13 +21,15 @@
 #include <mutex>
 #include <utility>
 
-#include "signals.h"
+#include "host_thread.h"
+#include "log.h"
 
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
-  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
-         socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
+  const bool model = (!strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156")) ||
+                     (!strcmp(machine, "iPhone19,4") && !strcmp(build, "24B91034"));
+  return model && socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }
 
 namespace {
@@ -265,7 +267,13 @@ struct Controller {
       case 0xfe3b:
         if (required(1)) event[2] += 248;
         break;
-      default: status = 1;  // Unknown HCI Command
+      default: {
+        static std::atomic<unsigned> unknown_logged{0};
+        if (unknown_logged.fetch_add(1, std::memory_order_relaxed) < 32)
+          logf("ikernel: bt unknown HCI opcode=0x%04x len=%u", opcode, n);
+        status = 1;  // Unknown HCI Command
+        break;
+      }
     }
     return 3u + event[2];
   }
@@ -1058,10 +1066,18 @@ int open_endpoint(bool commands, int flags) {
     errno = error;
     return -1;
   }
+  auto opened = [commands](int fd) {
+    static unsigned logged = 0;  // guarded by endpoints
+    if (logged < 16) {
+      ++logged;
+      logf("ikernel: bt open_endpoint %s -> fd %d", commands ? "in" : "out", fd);
+    }
+    return fd;
+  };
   if (commands) {
     if (pending >= 0) close(pending);
     pending = fds[0];
-    return fds[1];
+    return opened(fds[1]);
   }
   auto* transport = new Transport{std::exchange(pending, -1), fds[1]};
   pthread_t t;
@@ -1075,7 +1091,7 @@ int open_endpoint(bool commands, int flags) {
     return -1;
   }
   pthread_detach(t);
-  return fds[0];
+  return opened(fds[0]);
 }
 
 }  // namespace idroid::bluetooth

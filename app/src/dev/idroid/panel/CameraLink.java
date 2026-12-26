@@ -444,6 +444,12 @@ final class CameraLink implements Closeable {
                 android.widget.Toast.LENGTH_LONG).show();
     }
 
+    // Keep the FPS inventory, camera open and pre-open zoom limit on the same lens.
+    private static boolean preferWide(Context context) {
+        return Device.current(context).iphone()
+                && context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
+    }
+
     private void open(Client client) {
         if (closed || paused || current != client || !granted()) return;
         releaseCamera();
@@ -454,8 +460,7 @@ final class CameraLink implements Closeable {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
         try {
-            boolean preferWide = !client.front && Device.current(activity).iphone()
-                    && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
+            boolean preferWide = !client.front && preferWide(activity);
             Request request = client.front ? Request.FRONT : client.wide ? Request.WIDE
                     : preferWide ? Request.PREFER_WIDE : Request.BACK;
             Source source = sources(activity, manager, request, client.sentCameraId).selected();
@@ -710,8 +715,7 @@ final class CameraLink implements Closeable {
         JSONObject lenses = new JSONObject();
         if (manager == null) return lenses;
         CameraSelection<Source> cameras = sources(context, manager, Request.INVENTORY, null);
-        boolean preferWide = Device.current(context) == Device.PHONE
-                && context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
+        boolean preferWide = preferWide(context);
         Source backFpsSource = CameraSelection.rearCapabilitySource(preferWide, cameras.back, cameras.wide);
         if (cameras.front != null) lenses.put("Front Camera", lens(context, cameras.front, cameras.front));
         if (cameras.back != null) lenses.put("Back Camera", lens(context, cameras.back, backFpsSource));
@@ -914,8 +918,7 @@ final class CameraLink implements Closeable {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) return 1.0f;
         try {
-            boolean preferWide = Device.current(activity) == Device.PHONE
-                    && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
+            boolean preferWide = preferWide(activity);
             Request req = (owner != null && !owner.front && owner.wide) ? Request.WIDE
                     : preferWide ? Request.PREFER_WIDE : Request.BACK;
             Source source = sources(activity, manager, req, owner != null ? owner.sentCameraId : null).selected();

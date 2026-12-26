@@ -7,6 +7,8 @@
 #include <pthread.h>
 #include <ucontext.h>
 
+#include "host_thread.h"
+
 namespace idroid {
 
 // Darwin arm64 siginfo_t, bsd/sys/signal.h. Shared by signal delivery and waitid.
@@ -230,10 +232,7 @@ void guest_signals_reset_default(uint32_t dmask);
 void guest_signals_on_fork(ThreadHost* th);
 void guest_signals_on_exec(ThreadHost* th);
 
-// pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
-// thread that will run guest code takes it in thread_prepare).
-int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
-// The same for a thread that will run guest code, which sets its own niceness (threads.cpp).
+// Like create_host_thread for a thread that will run guest code, which sets its own niceness (threads.cpp).
 int create_guest_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
 
 // Installs the signal handlers (process-wide) and the seccomp filter that traps every

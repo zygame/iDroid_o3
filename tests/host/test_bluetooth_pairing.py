@@ -247,6 +247,8 @@ STUBS = {
     """,
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
+        static final Device DUO = new Device();
+        boolean iphone() { return this == PHONE || this == DUO; }
         static final Device WATCH = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
@@ -328,6 +330,18 @@ public final class PairingReplay {
     }
 
     public static void main(String[] args) throws Exception {
+        // Duo can request ordinary Classic visibility. Other guests still cannot.
+        for (Device device : new Device[]{Device.DUO, Device.WATCH}) {
+            Device.active = device;
+            Activity guest = new Activity();
+            BluetoothPairing visibility = new BluetoothPairing(guest);
+            visibility.focus(true);
+            visibility.request(new LocalSocket());
+            check(guest.discoverableRequests == (device == Device.DUO ? 1 : 0), "guest visibility gate");
+            visibility.stop();
+        }
+        Device.active = Device.PHONE;
+
         // 1. Focus loss without any visibility/pairing dialog must close carInquiry immediately.
         Activity act = new Activity();
         BluetoothPairing pairing = new BluetoothPairing(act);
