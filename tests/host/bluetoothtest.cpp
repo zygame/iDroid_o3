@@ -775,7 +775,7 @@ int main() {
   };
   command(0xfff8, {}, 1);
   setup();
-  command(0xfff8, Bytes(1), 0x12);
+  command(0xfff8, Bytes(1), 1);
   command(0xfff8, {}, 1);
   setup();
   command(0xfdf3, Bytes(1), 1);
@@ -795,8 +795,9 @@ int main() {
     {0xfeec,33},{0xfe8a,1},{0xfdad,1},{0xfd10,9},{0xfd10,2},{0xfd73,0}
   };
   for (auto [opcode, length] : sequence) {
-    assert(command(opcode, Bytes(length, 0xa5)).size() == 7);
-    command(0x1001);  // ordinary reads do not advance the vendor sequence
+    // A successful status without the expected reply can abort bluetoothd.
+    assert(command(opcode, Bytes(length, 0xa5), 1).size() == 7);
+    command(0x1001);  // standard commands still work after Unknown Command
   }
   command(0xfd73, {}, 1);
   command(0xfff8, {}, 1);

@@ -171,10 +171,14 @@ bool camera_interesting_path(const char* p) {
 
 void log_camera_fs(const char* op, const char* path, int err, int64_t val) {
   if (!is_cameracaptured() || !camera_interesting_path(path)) return;
-  static std::atomic<unsigned> n{0};
-  const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
+  // Camera.app directory scans exhausted the shared budget on V68.
+  const std::string_view file(path);
+  const bool framework = file.starts_with("/System/Library/PrivateFrameworks/CMCapture.framework/") ||
+                         file.starts_with("/System/Library/MediaCapture/");
+  static std::atomic<unsigned> system_files{0}, other_files{0};
+  const unsigned k = (framework ? system_files : other_files).fetch_add(1, std::memory_order_relaxed);
   if (k == 64) {
-    logf("ikernel: cameracaptured fs log capped at 64 entries");
+    logf("ikernel: cameracaptured %s fs log capped at 64 entries", framework ? "framework" : "other");
   } else if (k < 64) {
     logf("ikernel: camera fs %s %.160s -> err %d val %lld", op, path, err, (long long)val);
   }

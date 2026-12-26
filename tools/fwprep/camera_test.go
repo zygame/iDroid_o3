@@ -1078,19 +1078,16 @@ func TestProviderLogLines(t *testing.T) {
 	}
 }
 
-func TestCameraV68SingleRearTrial(t *testing.T) {
+func TestCameraV68RearInventory(t *testing.T) {
 	lens := cameraLens{Width: 4096, Height: 3072}
 	lenses := map[string]cameraLens{"Back Camera": lens, ultraWideCamera: lens, "Front Camera": lens}
 	for _, tt := range []struct {
-		board     string
 		back, mic bool
 		want      string
 	}{
-		{"V68", true, true, "Back Camera,Microphone"},
-		{"V68", true, false, "Back Camera"},
-		{"V68", false, false, ultraWideCamera},
-		{"D27", true, true, "Back Camera,Back Ultra Wide Camera,Microphone"},
-		{"J310", true, false, "Back Camera,Back Ultra Wide Camera"},
+		{true, true, "Back Camera,Back Ultra Wide Camera,Microphone"},
+		{true, false, "Back Camera,Back Ultra Wide Camera"},
+		{false, false, ultraWideCamera},
 	} {
 		var devices []any
 		for _, name := range []string{"Back Camera", ultraWideCamera, "Microphone"} {
@@ -1104,7 +1101,7 @@ func TestCameraV68SingleRearTrial(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := configureBoardCameraProfile(tt.board, src, lenses, tt.mic)
+		out, err := configureCameraProfile(src, lenses, tt.mic)
 		if err != nil {
 			t.Fatal(err)
 		}
