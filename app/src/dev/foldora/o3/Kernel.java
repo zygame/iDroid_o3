@@ -260,6 +260,7 @@ final class Kernel {
                 && android.os.Build.VERSION.SDK_INT >= 33 && Gpu.RefreshMode.current(c) == Gpu.RefreshMode.AUTO
                 ? DuoCadence.selected(c) : null;
         String cadenceFile = device == Device.DUO ? DuoCadence.prepare(home, trial) : null;
+        if (cadenceFile != null) DuoCadence.reduced = panelPrefs.getBoolean(DuoCadence.SCALE, false);
         java.util.List<String> gpu;
         if (safe) {
             guestPrep.run();
@@ -300,8 +301,13 @@ final class Kernel {
             return State.FAILED;
         }
         if (cadenceFile != null && !cpuDisplay && !gpu.contains("backboardd") && gpu.contains("--refresh")) {
+            if (DuoCadence.reduced) {
+                cmd.add("--panel2");
+                cmd.add(DuoCadence.SMALL[0] + "x" + DuoCadence.SMALL[1]);
+            }
             DuoCadence.strongVote = panelPrefs.getBoolean(DuoCadence.VOTE, false);
         } else if (cadenceFile != null) {
+            DuoCadence.reduced = false;
             DisplayLink.beginCadence(null, 0);
             cadenceFile = null;
         }

@@ -1618,15 +1618,20 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  if (home_cores::until && home_cores::needs_watcher(
+  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
+                               (!strcmp(resolved, "/usr/libexec/backboardd") ||
+                                !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"));
+  if (home_cores::until && home_cores::needs_watcher(boost_backboard ||
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     auto* placement = new home_cores::Placement;
+    placement->backboard = boost_backboard;
     pthread_t thread;
     if (int err = create_host_thread(&thread, nullptr, home_cores::watch, placement)) {
       logf("home-cores: cannot start the watcher (error %d)", err);
       delete placement;
     } else {
       home_cores::owner = placement;
+      if (boost_backboard) cd_write(&cd_page->backboard, 1);
       pthread_detach(thread);
       ILOG(kFrames, "home-cores: watching for the first swap after a touch");
     }

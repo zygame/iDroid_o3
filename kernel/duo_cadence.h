@@ -12,7 +12,7 @@
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED, CD_DELAYS };
-enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443135, CD_DRAG_LIMIT = 3 };
+enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443136, CD_DRAG_LIMIT = 3, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -26,9 +26,9 @@ struct CdBucket {
 };
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
-  uint64_t latest;
+  uint64_t latest, inner, backboard, placements;
   struct CdWindow window[CD_WINDOWS];
-  struct CdBucket bucket[CD_RATES * 2];
+  struct CdBucket bucket[CD_BUCKETS];
   uint64_t last[CD_STAGES];
 };
 
@@ -71,7 +71,7 @@ static inline void cd_motion(uint64_t now, int kind, int hz) {
   if (!cd_page) return;
   uint64_t i = cd_read(&cd_page->latest);
   struct CdWindow* w = &cd_page->window[i % CD_WINDOWS];
-  uint64_t bucket = (kind == 2 ? CD_RATES : 0) + cd_rate(hz);
+  uint64_t bucket = (cd_read(&cd_page->inner) ? 2 * CD_RATES : 0) + (kind == 2 ? CD_RATES : 0) + cd_rate(hz);
   if (kind == 1 && now < cd_read(&w->end) && cd_read(&w->bucket) == bucket) {
     cd_write(&w->end, now + 40000000);
     return;
@@ -94,7 +94,7 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
     uint64_t start = cd_read(&w->start);
     if (!start || to < start) continue;
     uint64_t b = cd_read(&w->bucket);
-    if (b >= CD_RATES * 2 || from < start || to >= cd_read(&w->end) || start != cd_read(&w->start))
+    if (b >= CD_BUCKETS || from < start || to >= cd_read(&w->end) || start != cd_read(&w->start))
       return NULL;
     return &cd_page->bucket[b];
   }
@@ -103,7 +103,8 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
 
 // Only the drag bucket for an accepted 120 Hz display qualifies.
 static inline int cd_limit_drag(const struct CdBucket* b) {
-  return cd_page && b == &cd_page->bucket[cd_rate(120)] &&
+  return cd_page && (b == &cd_page->bucket[cd_rate(120)] ||
+                     b == &cd_page->bucket[2 * CD_RATES + cd_rate(120)]) &&
          cd_read(&cd_page->trial) == CD_DRAG_LIMIT && cd_read(&cd_page->kernel_hz) == 120 &&
          !cd_read(&cd_page->capped);
 }

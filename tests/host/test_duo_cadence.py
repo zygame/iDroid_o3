@@ -25,7 +25,7 @@ public class Context {
             test = Path(tmp) / 'Check.java'
             test.write_text("""
 package dev.foldora.o3;
-class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d; } }
+class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d, duo_cadence_e; } }
 class DisplayLink {
     static boolean LOADED;
     static boolean beginCadence(String path, int n) { return false; }
@@ -36,7 +36,10 @@ class WatchSettings {
 }
 class Check {
     public static void main(String[] args) {
+        assert DuoCadence.E.ordinal() == 4;
         assert DuoCadence.D.ordinal() == 3;
+        String gpu = PipelineSummary.read(new java.io.File(args[0]), 4096);
+        assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1}");
         WatchSettings.pick = "unknown";
         assert DuoCadence.selected(null) == DuoCadence.A;
         for (DuoCadence trial : DuoCadence.values()) {
@@ -56,8 +59,12 @@ class Check {
 }
 """)
             subprocess.run(['javac', '-d', tmp, ctx, test,
+                            ROOT / 'app/src/dev/foldora/o3/PipelineSummary.java',
                             ROOT / 'app/src/dev/foldora/o3/DuoCadence.java'], check=True)
-            subprocess.run(['java', '-ea', '-cp', tmp, 'dev.foldora.o3.Check'], check=True)
+            log = Path(tmp) / 'gpu-host.log'
+            log.write_text('driver ended vkCreateGraphicsPipelines with signal 11: error\n'
+                           'metal2vulkan: pipeline not made: modules [address] colors [91, 97] depth 0\n')
+            subprocess.run(['java', '-ea', '-cp', tmp, 'dev.foldora.o3.Check', log], check=True)
 
     def test_shared_page(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,6 +121,16 @@ int main(int argc, char** argv) {
   cd_write(&cd_page->capped, 0);
   cd_motion(60000000, 2, 120);
   assert(!cd_limit_drag(cd_at(60000000, 61000000)));
+  cd_write(&cd_page->inner, 1);
+  cd_motion(70000000, 1, 120);
+  auto inner = cd_at(70000000, 71000000);
+  assert(inner != drag && cd_limit_drag(inner));
+  cd_write(&cd_page->trial, CD_BACKBOARD);
+  assert(!cd_limit_drag(inner));
+  cd_tick(CD_BEGIN, 71000000);
+  cd_tick(CD_BEGIN, 79000000);
+  assert(inner->gap[CD_BEGIN].count == 1 && !drag->gap[CD_BEGIN].count);
+  cd_write(&cd_page->trial, CD_DRAG_LIMIT);
   cd_write(&cd_page->kernel_hz, 90);
   assert(!cd_limit_drag(drag));
 }

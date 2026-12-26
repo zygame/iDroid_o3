@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include "cpu_topo.h"
+#include "duo_cadence.h"
 #include "shm.h"
 
 namespace idroid::home_cores {
@@ -97,7 +98,7 @@ struct Placement {
   std::mutex lock;
   const pid_t main = getpid();
   cpu_set_t saved{}, fast{};
-  bool enabled = true, placed = false;
+  bool enabled = true, placed = false, backboard = false;
 
   void restore() {
     if (!placed) return;
@@ -147,10 +148,13 @@ inline void* watch(void* arg) {
     }
     {
       std::lock_guard guard(p.lock);
-      if (p.enabled && !p.placed && remaining(end, now_ms()) && until->load() == end &&
+      if (p.enabled && !p.placed && (!p.backboard || !cd_read(&cd_page->capped)) &&
+          remaining(end, now_ms()) && until->load() == end &&
           !sched_getaffinity(p.main, sizeof p.saved, &p.saved) &&
-          choose(cpu_topo::info(), p.saved, &p.fast))
+          choose(cpu_topo::info(), p.saved, &p.fast)) {
         p.placed = sched_setaffinity(p.main, sizeof p.fast, &p.fast) == 0;
+        if (p.placed && p.backboard) cd_add(&cd_page->placements, 1);
+      }
     }
     while (until->load() == end) {
       uint32_t left = remaining(end, now_ms());

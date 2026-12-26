@@ -46,7 +46,7 @@ final class DuoDisplay {
 
     /** The panel iOS shows now: the inner one on the unfolded screen, the outer one on the folded. */
     static int[] shown(Context c) {
-        return onUnfoldedScreen(c) ? INNER : OUTER;
+        return onUnfoldedScreen(c) ? (DuoCadence.reduced ? DuoCadence.SMALL : INNER) : OUTER;
     }
 
     /**

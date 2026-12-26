@@ -2038,6 +2038,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (hz > 0) applyRate(hz, DuoCadence.strongVote);
     }
 
+    void retryDuoRate(int hz) {
+        if (hz != localDuoRate()) return;
+        // Renew the GPU child even with a seamless parent vote.
+        applyRate(hz, DuoCadence.strongVote, true);
+    }
+
     void voteSurfaceRate(int hz) {
         voteSurfaceRate(hz, false);
     }
@@ -2065,7 +2071,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void applyRate(int hz, boolean renew) {
         if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz, renew);
+        applyRate(hz, renew, renew);
+    }
+
+    private void applyRate(int hz, boolean renew, boolean renewChild) {
+        DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz, renewChild);
         post(() -> {
             if (duo) {
                 if (hz != effectiveHz(saverOn)) return;

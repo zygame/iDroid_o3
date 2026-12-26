@@ -66,7 +66,8 @@ final class LogShare {
                     + "\n- Panel bitmap draws (process)=" + PanelView.bitmapDraws.get()
                     + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + (guest == Device.DUO && DisplayLink.LOADED
-                            ? DisplayLink.cadenceSummary() + DuoCadence.summary() + "\n- Duo strong_vote=" + DuoCadence.strongVote
+                            ? "\n- GPU log tail: " + PipelineSummary.read(new File(home, "gpu-host.log"), LOG_TAIL)
+                              + DisplayLink.cadenceSummary() + DuoCadence.summary() + "\n- Duo strong_vote=" + DuoCadence.strongVote
                               + " overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));

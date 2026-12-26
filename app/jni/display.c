@@ -706,7 +706,7 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
     JNIEnv* env, jclass cls, jstring path, jint trial) {
   (void)cls;
   struct CdPage* next = NULL;
-  if (path && trial >= 0 && trial <= CD_DRAG_LIMIT) {
+  if (path && trial >= 0 && trial <= CD_BACKBOARD) {
     const char* name = (*env)->GetStringUTFChars(env, path, NULL);
     if (name) {
       int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -736,7 +736,7 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
   static const char* const labels[] = {"begin", "asked", "queued", "host", "submit", "glass",
                                        "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture",
                                        "ready_to_latch", "latch_to_glass", "desired_ahead"};
-  char report[12288] = {0};
+  char report[24576] = {0};
   size_t pos = 0;
 #define CD_APPEND(...) do { \
     int len = snprintf(report + pos, sizeof report - pos, __VA_ARGS__); \
@@ -748,10 +748,13 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND("\n- Duo cadence trial=%c kernel_hz=%llu gpu_attached=%llu (count/sum_us/over22_5/over33)",
               (int)('A' + cd_read(&cd_page->trial)), (unsigned long long)cd_read(&cd_page->kernel_hz),
               (unsigned long long)cd_read(&cd_page->gpu));
-    for (int i = 0; i < 2 * CD_RATES; i++) {
+    CD_APPEND(" backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
+              (unsigned long long)cd_read(&cd_page->placements));
+    for (int i = 0; i < CD_BUCKETS; i++) {
       const struct CdBucket* b = &cd_page->bucket[i];
-      CD_APPEND("\n  %s accepted_hz=%s admissions=%llu advanced=%llu skips=%llu",
-                i < CD_RATES ? "drag" : "fling240", rates[i % CD_RATES],
+      CD_APPEND("\n  panel=%s %s accepted_hz=%s admissions=%llu advanced=%llu skips=%llu",
+                i < 2 * CD_RATES ? "outer" : "inner",
+                i % (2 * CD_RATES) < CD_RATES ? "drag" : "fling240", rates[i % CD_RATES],
                 (unsigned long long)cd_read(&b->admissions), (unsigned long long)cd_read(&b->advanced),
                 (unsigned long long)cd_read(&b->skips));
       CD_APPEND(" depth_0_1_2_3plus=%llu/%llu/%llu/%llu shortened=%llu untimed=%llu",

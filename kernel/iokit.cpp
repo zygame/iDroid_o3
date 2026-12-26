@@ -3056,6 +3056,7 @@ bool shows(int display) {
       return false;
     }
     g_displays->shown.store(display, std::memory_order_release);
+    if (cd_page) cd_write(&cd_page->inner, display == 1);
     hostlink::power(true);
     hinge_said = hinged >= 0;
   }
@@ -3553,6 +3554,7 @@ void display_power(int d, bool on) {
     moved = want != shown;
     if (moved) {
       g_displays->shown.store(want, std::memory_order_release);
+      if (cd_page) cd_write(&cd_page->inner, want == 1);
       hostlink::power(g_displays->on[want].load(std::memory_order_acquire));
     } else if (d == shown) {
       hostlink::power(on);

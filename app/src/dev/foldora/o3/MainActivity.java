@@ -1461,7 +1461,7 @@ public class MainActivity extends Activity {
         a.runOnUiThread(a::applyPanelBrightness);
     }
 
-    private long nextRateCheck;
+    private long nextRateCheck, nextInnerRenew;
     private int rateLogs;
     private final RateCheck rateCheck = new RateCheck();
 
@@ -1513,6 +1513,16 @@ public class MainActivity extends Activity {
                         + " ceiling=" + lastRefreshModeHz + " vsyncNs=" + shortest + ".." + longest
                         + " recovery=" + observed);
             syncDisplayRefreshRate(d, observed);
+            // Only retry a genuine, stable 60 Hz fallback. Do not report a
+            // faster cadence until Android or a new VSync sample confirms it.
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now >= nextInnerRenew && live < 65 && request >= 115 && lastRefreshModeHz >= 115
+                    && shortest >= 15_500_000 && longest <= 17_800_000
+                    && canCheckRate() && DuoDisplay.onUnfoldedScreen(MainActivity.this)) {
+                nextInnerRenew = now + 10_000;
+                panel.retryDuoRate(request);
+                android.util.Log.i("iDroidDisplay", "Duo inner retry at 60 Hz");
+            }
             nextRateCheck = android.os.SystemClock.uptimeMillis()
                     + DuoRecovery.checkDelay(request, lastRefreshLiveHz);
         }
