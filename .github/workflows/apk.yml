@@ -335,6 +335,7 @@ jobs:
       - name: APK
         id: apk
         run: |
+          sh tests/host/apk-version.sh
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
@@ -358,7 +359,7 @@ jobs:
 
       - name: Android HID tests
         run: |
-          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/hid-tests
           for test in GamepadAudio GamepadInput GamepadPairing GamepadRumble GamepadTouch KeyboardUsage MouseState; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/hid-tests "tests/host/${test}Test.java"
@@ -369,6 +370,7 @@ jobs:
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -d build/panel-tests tests/android/stubs/android/util/Log.java
           for test in GpuDriver ExitArchive; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.foldora.o3.${test}Test"
@@ -427,8 +429,10 @@ jobs:
   # A build of main as the beta: the APK first, then the name that says its version, so the
   # app never offers a version whose APK is not there yet. Its notes, in English and Chinese
   # as a release's (UpdateCheck.notes), list main's commits since the latest release.
+  # O3 releases use a private Drive APK and a manually created prerelease.
   beta:
     if: >-
+      github.repository != 'zygame/iDroid_o3' &&
       !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main'
       && needs.build.outputs.signed == 'true'
     needs: build

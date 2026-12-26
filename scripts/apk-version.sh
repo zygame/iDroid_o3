@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Sourced by build-apk.sh. An O3 build between releases keeps its base code
+# so that installing the next release never requires a version downgrade.
+if [ -z "${VERSION_NAME:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
+  description=$(git describe --tags --match 'o3-[0-9]*' --match 'v[0-9]*' --dirty 2>/dev/null) || description=
+  case "$description" in
+    o3-*)
+      number=${description#o3-}
+      number=${number%%-*}
+      case "$number" in
+        ''|0*|*[!0-9]*) echo "Invalid O3 version: $description" >&2; exit 1 ;;
+      esac
+      : "${VERSION_NAME:=0.12.0-$number-o3${description#o3-$number}}"
+      : "${VERSION_CODE:=$number}"
+      ;;
+    v*) : "${VERSION_NAME:=${description#v}}" ;;
+  esac
+fi
+if [ -z "${VERSION_NAME:-}" ]; then
+  VERSION_NAME=0.0-unknown
+  echo "build-apk.sh: no git tag: version $VERSION_NAME"
+fi
+if [ -z "${VERSION_CODE:-}" ]; then
+  VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)" || VERSION_CODE=
+  [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
+fi
