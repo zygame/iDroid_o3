@@ -603,13 +603,36 @@ static int64_t fence_time(int fd) {
 
 // Two distinct clocks: buffers applied to the layer vs. measured presentations.
 // Each counter has one writer. Export through JNI even when Android drops logcat.
+// Keep recent gesture boundaries because presentation fences arrive asynchronously.
+// Count only gaps wholly inside one drag or the first 240 ms of a fling.
+struct MotionWindow { int64_t start, end; int kind; };
+static struct MotionWindow motion[16];
+static unsigned latest_motion;
+struct MotionStats { unsigned count, over22, over33; int64_t sum; };
+
 struct Intervals {
+  struct MotionStats gesture[2];
   uint32_t generation;
   int64_t last, max;
   unsigned intervals, over33, over50, over100, idle, missing;
 };
 static struct Intervals applied, presented;
 static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void note_motion(int64_t now, int kind) {
+  pthread_mutex_lock(&interval_lock);
+  struct MotionWindow* w = &motion[latest_motion];
+  if (kind == 1 && w->kind == 1 && now <= w->end) {
+    w->end = now + 40000000;
+  } else {
+    if (w->end > now) w->end = now;
+    if (kind) {
+      latest_motion = (latest_motion + 1) % 16;
+      motion[latest_motion] = (struct MotionWindow){now, now + (kind == 1 ? 40000000 : 240000000), kind};
+    }
+  }
+  pthread_mutex_unlock(&interval_lock);
+}
 
 static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_lock(&interval_lock);
@@ -619,6 +642,19 @@ static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
     int64_t delta = ns - s->last;
     if (s->last && delta > 1000000000LL) ++s->idle;
     else if (s->last) {
+      for (unsigned i = 0; i < 16; ++i) {
+        struct MotionWindow w = motion[(latest_motion - i) % 16];
+        if (!w.kind || ns > w.end) break;
+        if (ns <= w.start) continue;
+        if (s->last >= w.start) {
+          struct MotionStats* m = &s->gesture[w.kind - 1];
+          ++m->count;
+          m->sum += delta;
+          m->over22 += delta > 22500000;
+          m->over33 += delta > 33333333;
+        }
+        break;
+      }
       ++s->intervals;
       s->over33 += delta > 33333333;
       s->over50 += delta > 50000000;
@@ -635,7 +671,7 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_frameSummary(JNIEnv* e
   pthread_mutex_lock(&interval_lock);
   struct Intervals samples[] = {applied, presented};
   pthread_mutex_unlock(&interval_lock);
-  char report[768];
+  char report[1536];
   const int64_t now = mono_ns();
   size_t pos = 0;
   for (int i = 0; i < 2; ++i) {
@@ -647,6 +683,14 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_frameSummary(JNIEnv* e
         s.last > 0 && now >= s.last ? (long long)((now - s.last) / 1000000) : -1LL);
     if (n < 0 || (size_t)n >= sizeof report - pos) break;
     pos += n;
+    for (int j = 0; j < 2; ++j) {
+      struct MotionStats m = s.gesture[j];
+      n = snprintf(report + pos, sizeof report - pos,
+          "\n  %s intervals=%u sum_us=%lld over22_5=%u over33=%u",
+          j ? "fling240" : "drag", m.count, (long long)(m.sum / 1000), m.over22, m.over33);
+      if (n < 0 || (size_t)n >= sizeof report - pos) break;
+      pos += n;
+    }
   }
   report[pos] = 0;
   return (*env)->NewStringUTF(env, report);
@@ -1634,6 +1678,7 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setSurface(JNIEnv* env, j
 JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onPress(JNIEnv* env, jclass cls, jlong period_ns) {
   (void)env;
   (void)cls;
+  note_motion(mono_ns(), 0);
   if (g_on_commit) press(period_ns);
 }
 
@@ -1641,6 +1686,7 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setPacing(JNIEnv* env, jc
                                                                    jlong duration_ns, jboolean drag) {
   (void)env;
   (void)cls;
+  note_motion(mono_ns(), drag ? 1 : (period_ns ? 2 : 0));
   if (g_on_commit) pace(period_ns, duration_ns, drag);
 }
 

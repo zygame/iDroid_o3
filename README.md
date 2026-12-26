@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1523 · Duo 滑动抬手后的调度实验
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1523-o3`。可覆盖 1521 和 1522，完全关闭再启动 Duo 后生效。
+
+- 1521 日志中连续短划时三次 VSync 采样约 90 Hz。相邻统计窗口包含手势间的停顿，无法直接推算滑动帧率。
+- Duo 启用 `--home-cores` 时，主指移动达到归一化距离 0.02、最后一次满足条件的移动距抬手不超过 40 ms，SpringBoard 主线程的大核窗口从抬手后 80 ms 延至 240 ms。轻点仍为 80 ms，取消立即结束。可能增加功耗，帧率收益待实测。保留现有刷新率、分辨率和 GPU 策略。
+- 日志 `device.txt` 分别在 Layer submit 和 Present fence 下记录拖动（drag）与系统识别为甩动后前 240 ms（fling240）的帧间隔。只统计起止都在同一窗口的间隔，短手势可能没有样本。可用 `sum_us / intervals` 比较平均间隔，并检查超过 22.5 和 33.33 ms 的占比。请在同一屏幕连续左右划动十次后导出。
+
 ## O3 1522 · Foldora O3 独立标识与横屏方向修正
 
 - Android 应用名改为 **Foldora O3**。安装 ID 保留 `dev.idroid.o3`，版本 `0.12.0-1522-o3`，可覆盖 1521。Java、JNI 和应用组件迁至 `dev.foldora.o3`，ADB 启动组件为 `dev.idroid.o3/dev.foldora.o3.MainActivity`。

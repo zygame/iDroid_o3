@@ -19,6 +19,30 @@ namespace idroid::home_cores {
 
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
+constexpr uint32_t kSwipeMs = 240;
+
+// Only the primary Duo contact uses this, on the same path as g_fingers.
+// Coordinates are normalized. Ignore tap jitter and a lift after a pause.
+struct Swipe {
+  float start_x, start_y;
+  uint64_t moved;
+
+  uint32_t window(uint32_t phase, float x, float y, uint64_t ns) {
+    if (phase == 0) {
+      start_x = x;
+      start_y = y;
+      moved = 0;
+    } else if (phase == 1) {
+      const float dx = x - start_x, dy = y - start_y;
+      if (dx * dx + dy * dy >= 0.02f * 0.02f) moved = ns;
+    } else {
+      const bool fresh = moved && ns >= moved && ns - moved <= 40000000;
+      moved = 0;
+      if (phase == 2 && fresh) return kSwipeMs;
+    }
+    return kLimitMs;
+  }
+};
 inline bool continuous_drag = false;  // Duo only, set before launchd forks
 
 inline uint32_t now_ms() {
@@ -28,18 +52,18 @@ inline uint32_t now_ms() {
 
 inline uint32_t remaining(uint32_t end, uint32_t now) {
   const uint32_t left = end - now;  // monotonic milliseconds wrap
-  return end && left <= kLimitMs ? left : 0;
+  return end && left <= kSwipeMs ? left : 0;
 }
 
 inline bool renew_drag(uint32_t phase, uint32_t left) {
   return phase == 1 && left <= kLimitMs / 2;
 }
 
-inline void begin() {
+inline void begin(uint32_t duration) {
   if (!until) return;
   // An active Duo watcher will recheck the deadline at its original expiry.
   const uint32_t now = now_ms();
-  const auto old = until->exchange(now + kLimitMs);
+  const auto old = until->exchange(now + duration);
   if (!continuous_drag || !remaining(old, now)) shm::futex_wake_all(until);
 }
 
@@ -54,10 +78,13 @@ inline constexpr bool touch_cancels(uint32_t phase) { return phase == 3; }
 // finger lift (2) refreshes it so tap recognition, App launch, and fling start stay on P-cores
 // until SwapBegin. Duo keeps the timed window across swaps during scrolling.
 // Cancel (3) ends the window immediately.
-inline void on_touch_phase(uint32_t phase) {
-  if (touch_starts(phase)) begin();
+inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
+  if (!until) return;
+  static Swipe primary{};
+  const auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
+  if (touch_starts(phase)) begin(duration);
   else if (touch_cancels(phase)) end();
-  else if (continuous_drag && until && renew_drag(phase, remaining(until->load(), now_ms()))) begin();
+  else if (continuous_drag && renew_drag(phase, remaining(until->load(), now_ms()))) begin(kLimitMs);
 }
 
 inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set_t* fast) {
