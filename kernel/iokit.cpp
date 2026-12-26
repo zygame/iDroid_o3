@@ -3425,11 +3425,21 @@ void* show_swaps(void*) {
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
+    CdBucket* motion = cd_page && !composed && swap.display == g_displays->shown.load(std::memory_order_acquire)
+                           ? cd_at(swap.queued_ns, frames_now_ns()) : nullptr;
+    if (motion && !asked_ns) cd_add(&motion->untimed, 1);
     if (asked_ns) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
-      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
-      kept = fi.pace.later();
+      const uint32_t limit = cd_limit_drag(motion) && period_ns == 1000000000ull / 120
+                                 ? 1u : FramePace::kDeepest;
+      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns, limit);
+      const uint32_t depth = fi.pace.later();
+      kept = std::min(depth, limit);
+      if (motion && not_before_ns) {
+        cd_add(&motion->depth[std::min(depth, 3u)], 1);
+        if (depth > kept) cd_add(&motion->shortened, 1);
+      }
     }
     if (composed) {
       for (const SwapEvent& e : swap.waits)

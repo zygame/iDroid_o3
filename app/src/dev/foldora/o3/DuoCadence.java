@@ -6,7 +6,8 @@ import java.io.File;
 
 /** Preferences are sampled once per Duo GPU boot. A pending choice never changes a live guest. */
 enum DuoCadence {
-    A(R.string.duo_cadence_a), B(R.string.duo_cadence_b), C(R.string.duo_cadence_c);
+    A(R.string.duo_cadence_a), B(R.string.duo_cadence_b), C(R.string.duo_cadence_c),
+    D(R.string.duo_cadence_d);
 
     static final String VOTE = "duo_vote_renew";
     private static final String PREF = "duo_cadence";

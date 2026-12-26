@@ -51,6 +51,20 @@ struct Stream {
 
 int main() {
   {
+    Stream s(k120);
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    for (int i = 0; i < 20; ++i) {
+      s.beat += k120;
+      const auto asked = s.beat + k120 + kLead;
+      const auto due = s.pace.not_before(++s.swap, asked, s.beat, kLead, k120, 1);
+      check(due == asked + k120 - k120 / 4, "drag trims two extra refreshes");
+      s.pace.shown(s.swap, asked + k120, 2 * k120 + kLead, k120 / 6);
+    }
+    check(s.pace.budget_ns() == k120 / 6, "drag still updates transit");
+    const auto next = s.issue();
+    check(next == s.beat + 4 * k120 + kLead - k120 / 4, "lift restores the learned depth");
+  }
+  {
     using namespace idroid::gpulink;
     Shown out[kShownMax]{};
     for (unsigned flags : {0u, kTimeline, kTransit, kTimeline | kTransit}) {

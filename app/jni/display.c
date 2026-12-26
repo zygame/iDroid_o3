@@ -706,7 +706,7 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
     JNIEnv* env, jclass cls, jstring path, jint trial) {
   (void)cls;
   struct CdPage* next = NULL;
-  if (path && trial >= 0 && trial <= 2) {
+  if (path && trial >= 0 && trial <= CD_DRAG_LIMIT) {
     const char* name = (*env)->GetStringUTFChars(env, path, NULL);
     if (name) {
       int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -734,7 +734,8 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
   (void)cls;
   static const char* const rates[] = {"120", "90", "60", "other"};
   static const char* const labels[] = {"begin", "asked", "queued", "host", "submit", "glass",
-                                       "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture"};
+                                       "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture",
+                                       "ready_to_latch", "latch_to_glass", "desired_ahead"};
   char report[12288] = {0};
   size_t pos = 0;
 #define CD_APPEND(...) do { \
@@ -753,6 +754,10 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
                 i < CD_RATES ? "drag" : "fling240", rates[i % CD_RATES],
                 (unsigned long long)cd_read(&b->admissions), (unsigned long long)cd_read(&b->advanced),
                 (unsigned long long)cd_read(&b->skips));
+      CD_APPEND(" depth_0_1_2_3plus=%llu/%llu/%llu/%llu shortened=%llu untimed=%llu",
+                (unsigned long long)cd_read(&b->depth[0]), (unsigned long long)cd_read(&b->depth[1]),
+                (unsigned long long)cd_read(&b->depth[2]), (unsigned long long)cd_read(&b->depth[3]),
+                (unsigned long long)cd_read(&b->shortened), (unsigned long long)cd_read(&b->untimed));
       for (int j = 0; j < CD_STAGES + CD_DELAYS; ++j) {
         const struct CdMetric* m = j < CD_STAGES ? &b->gap[j] : &b->delay[j - CD_STAGES];
         const unsigned long long count = cd_read(&m->count);
@@ -834,6 +839,10 @@ static void* glass_main(void* arg) {
       pthread_mutex_lock(&interval_lock);
       cd_delay(CD_ACQUIRE, frame.timing.submitted, ready);
       cd_delay(CD_TO_GLASS, ready, glass_ns);
+      if (frame.latch_ns >= ready && frame.latch_ns <= glass_ns) {
+        cd_delay(CD_TO_LATCH, ready, frame.latch_ns);
+        cd_delay(CD_FROM_LATCH, frame.latch_ns, glass_ns);
+      }
       pthread_mutex_unlock(&interval_lock);
     }
     interval(&presented, frame.generation, glass_ns);
@@ -1431,6 +1440,8 @@ static void serve(int fd) {
       if (before_wait) {
         pthread_mutex_lock(&interval_lock);
         cd_delay(CD_LISTENER, before_wait, t0);
+        if (!skip && not_before_ns)
+          cd_delay(CD_DESIRED, t0, not_before_ns > t0 ? not_before_ns : t0);
         struct CdBucket* sample = skip ? cd_at(before_wait, before_wait) : NULL;
         if (sample) cd_add(&sample->skips, 1);
         pthread_mutex_unlock(&interval_lock);

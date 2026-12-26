@@ -25,7 +25,7 @@ public class Context {
             test = Path(tmp) / 'Check.java'
             test.write_text("""
 package dev.foldora.o3;
-class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c; } }
+class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d; } }
 class DisplayLink {
     static boolean LOADED;
     static boolean beginCadence(String path, int n) { return false; }
@@ -36,6 +36,7 @@ class WatchSettings {
 }
 class Check {
     public static void main(String[] args) {
+        assert DuoCadence.D.ordinal() == 3;
         WatchSettings.pick = "unknown";
         assert DuoCadence.selected(null) == DuoCadence.A;
         for (DuoCadence trial : DuoCadence.values()) {
@@ -99,6 +100,22 @@ int main(int argc, char** argv) {
   cd_tick(CD_HOST, 23000000);
   cd_tick(CD_HOST, 45000000);
   cd_delay(CD_DEFER, 15000000, 18000000);
+  cd_motion(50000000, 1, 120);
+  auto drag = cd_at(50000000, 51000000);
+  cd_write(&cd_page->kernel_hz, 120);
+  assert(!cd_limit_drag(drag));
+  cd_write(&cd_page->trial, CD_DRAG_LIMIT);
+  assert(cd_limit_drag(drag));
+  assert(!cd_limit_drag(cd_at(20000000, 25000000)));
+  assert(!cd_limit_drag(cd_at(49000000, 51000000)));
+  assert(!cd_limit_drag(cd_at(90000000, 90000000)));
+  cd_write(&cd_page->capped, 1);
+  assert(!cd_limit_drag(drag));
+  cd_write(&cd_page->capped, 0);
+  cd_motion(60000000, 2, 120);
+  assert(!cd_limit_drag(cd_at(60000000, 61000000)));
+  cd_write(&cd_page->kernel_hz, 90);
+  assert(!cd_limit_drag(drag));
 }
 ''', text=True, check=True)
             subprocess.run([writer, path], check=True)

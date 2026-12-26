@@ -11,8 +11,8 @@
 #include <unistd.h>
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
-enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_DELAYS };
-enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443134 };
+enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED, CD_DELAYS };
+enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443135, CD_DRAG_LIMIT = 3 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -22,6 +22,7 @@ struct CdMetric {
 struct CdBucket {
   struct CdMetric gap[CD_STAGES], delay[CD_DELAYS];
   uint64_t skips, admissions, advanced;
+  uint64_t depth[4], shortened, untimed;
 };
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
@@ -98,6 +99,13 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
     return &cd_page->bucket[b];
   }
   return NULL;
+}
+
+// Only the drag bucket for an accepted 120 Hz display qualifies.
+static inline int cd_limit_drag(const struct CdBucket* b) {
+  return cd_page && b == &cd_page->bucket[cd_rate(120)] &&
+         cd_read(&cd_page->trial) == CD_DRAG_LIMIT && cd_read(&cd_page->kernel_hz) == 120 &&
+         !cd_read(&cd_page->capped);
 }
 
 static inline void cd_record(struct CdMetric* m, uint64_t delta) {
