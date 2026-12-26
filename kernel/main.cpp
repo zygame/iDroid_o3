@@ -28,6 +28,7 @@
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
+#include "duo_cadence.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -361,6 +362,14 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  if (!strcmp(identity::get().machine, "iPhone19,4")) {
+    cd_page = cd_map(getenv("FOLDORA_CADENCE"));
+    if (cd_page) {
+      cd_write(&cd_page->kernel_hz, hostlink::g_refresh_hz);
+      logf("Duo cadence: CA_HEARTBEAT_RATE=%d trial=%c", hostlink::g_refresh_hz,
+           (int)('A' + cd_read(&cd_page->trial)));
+    }
+  }
   if (bluetooth::duo_setup) bluetooth::trace = shm::make<bluetooth::TraceBudget>();
   home_cores::continuous_drag = home_placement && !strcmp(identity::get().machine, "iPhone19,4");
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)

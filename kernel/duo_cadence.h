@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// One private, fresh mapping per Duo boot. No guest ABI changes or per-frame
+// IPC. Addresses stay local. All clocks are CLOCK_MONOTONIC nanoseconds.
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
+enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_DELAYS };
+enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443134 };
+struct CdWindow {
+  uint64_t start, end, bucket;
+};
+struct CdMetric {
+  uint64_t count, ns, over22, over33;
+};
+struct CdBucket {
+  struct CdMetric gap[CD_STAGES], delay[CD_DELAYS];
+  uint64_t skips, admissions, advanced;
+};
+struct CdPage {
+  uint64_t magic, trial, kernel_hz, gpu, capped;
+  uint64_t latest;
+  struct CdWindow window[CD_WINDOWS];
+  struct CdBucket bucket[CD_RATES * 2];
+  uint64_t last[CD_STAGES];
+};
+
+#ifdef __cplusplus
+inline CdPage* cd_page = nullptr;
+#else
+// The APK swaps its mapping under interval_lock. Host and kernel attach
+// before worker creation and keep their own mappings until process exit.
+static struct CdPage* cd_page;
+#endif
+
+static inline uint64_t cd_read(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void cd_write(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static inline void cd_add(uint64_t* p, uint64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+
+static inline struct CdPage* cd_map(const char* path) {
+  if (!path || !*path) return NULL;
+  int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return NULL;
+  struct stat st;
+  void* mem = MAP_FAILED;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+      st.st_size == (off_t)sizeof(struct CdPage))
+    mem = mmap(NULL, sizeof(struct CdPage), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (mem == MAP_FAILED) return NULL;
+  struct CdPage* p = (struct CdPage*)mem;
+  if (cd_read(&p->magic) == CD_MAGIC) return p;
+  munmap(mem, sizeof(*p));
+  return NULL;
+}
+
+static inline int cd_rate(int hz) {
+  return hz == 120 ? 0 : hz == 90 ? 1 : hz == 60 ? 2 : 3;
+}
+
+// Serialized by the APK. Split an ongoing drag when the accepted rate changes.
+// Retain preceding windows so a late fence still belongs to its own gesture.
+static inline void cd_motion(uint64_t now, int kind, int hz) {
+  if (!cd_page) return;
+  uint64_t i = cd_read(&cd_page->latest);
+  struct CdWindow* w = &cd_page->window[i % CD_WINDOWS];
+  uint64_t bucket = (kind == 2 ? CD_RATES : 0) + cd_rate(hz);
+  if (kind == 1 && now < cd_read(&w->end) && cd_read(&w->bucket) == bucket) {
+    cd_write(&w->end, now + 40000000);
+    return;
+  }
+  if (cd_read(&w->end) > now) cd_write(&w->end, now);
+  if (!kind) return;
+  w = &cd_page->window[(i + 1) % CD_WINDOWS];
+  cd_write(&w->start, 0);
+  cd_write(&w->bucket, bucket);
+  cd_write(&w->end, now + (kind == 1 ? 40000000 : 240000000));
+  cd_write(&w->start, now);
+  cd_write(&cd_page->latest, i + 1);
+}
+
+static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
+  if (!cd_page || !from || to < from) return NULL;
+  uint64_t i = cd_read(&cd_page->latest);
+  for (unsigned n = 0; n < CD_WINDOWS && i > n; ++n) {
+    const struct CdWindow* w = &cd_page->window[(i - n) % CD_WINDOWS];
+    uint64_t start = cd_read(&w->start);
+    if (!start || to < start) continue;
+    uint64_t b = cd_read(&w->bucket);
+    if (b >= CD_RATES * 2 || from < start || to >= cd_read(&w->end) || start != cd_read(&w->start))
+      return NULL;
+    return &cd_page->bucket[b];
+  }
+  return NULL;
+}
+
+static inline void cd_record(struct CdMetric* m, uint64_t delta) {
+  cd_add(&m->count, 1);
+  cd_add(&m->ns, delta);
+  if (delta > 22500000) cd_add(&m->over22, 1);
+  if (delta > 33333333) cd_add(&m->over33, 1);
+}
+
+static inline void cd_tick(int stage, uint64_t now) {
+  if (!cd_page || !now) return;
+  uint64_t* last = &cd_page->last[stage];
+  uint64_t prev = cd_read(last);
+  // Do not count duplicate glass times, reversed timestamps or racing producers.
+  if (prev >= now || !__atomic_compare_exchange_n(last, &prev, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    return;
+  struct CdBucket* b = cd_at(prev, now);
+  if (b) cd_record(&b->gap[stage], now - prev);
+}
+
+static inline void cd_delay(int stage, uint64_t start, uint64_t end) {
+  struct CdBucket* b = cd_at(start, start);
+  if (b && end >= start) cd_record(&b->delay[stage], end - start);
+}

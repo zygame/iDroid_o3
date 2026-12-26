@@ -45,6 +45,7 @@
 #include "frame_phase.h"
 #include "gen/island_phones.inc"
 #include "gpu.h"
+#include "duo_cadence.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "iokit_package.h"
@@ -3613,6 +3614,16 @@ void swap_end(Swap swap) {
   }
   swap.presentable = presentable_surface;
   swap.queued_ns = frames_now_ns();
+  if (cd_page) {
+    cd_tick(CD_QUEUE, swap.queued_ns);
+    // Count only plausible presentation targets. Missing timestamps must
+    // not push the previous target arbitrarily far into the future.
+    if (swap.requested) {
+      const uint64_t ask = ns_of_mach_time(swap.requested);
+      const uint64_t apart = ask > swap.queued_ns ? ask - swap.queued_ns : swap.queued_ns - ask;
+      if (apart < 100000000) cd_tick(CD_ASK, ask);
+    }
+  }
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
   // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
   // Only coalesce when the incoming swap is also eventless so an evented swap's
@@ -7713,6 +7724,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
+          if (cd_page) cd_tick(CD_BEGIN, frames_now_ns());
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host

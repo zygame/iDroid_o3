@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/duo_cadence.h"
 
 class DisplayPace {
  public:
@@ -35,6 +36,18 @@ class DisplayPace {
   // nominal rate (>12.5%, e.g. 120 -> 90/60 Hz, ignoring minor refresh jitter).
   static constexpr bool is_throttled(int64_t guest_period_ns, int64_t live_period_ns) {
     return guest_period_ns > 0 && live_period_ns > guest_period_ns + guest_period_ns / 8;
+  }
+
+  // Trial C shifts a queued release by at most one 120/90 period
+  // difference. Keep the nominal anchor: no cumulative speedup or
+  // bypass of signal ordering, admission, shutdown or fence handling.
+  static int64_t lead_ns(int64_t guest, int64_t live, uint64_t queued, uint64_t now) {
+    if (!cd_page || guest < 8300000 || guest > 8400000 || live < 11000000 || live > 11200000 ||
+        cd_read(&cd_page->trial) != 2 || cd_read(&cd_page->capped) || cd_read(&cd_page->kernel_hz) != 120)
+      return 0;
+    auto* bucket = cd_at(queued, now);
+    if (!bucket || (bucket - cd_page->bucket) % CD_RATES != cd_rate(90)) return 0;
+    return std::min<int64_t>(live - guest, 2777778);
   }
 
   void set_release_callback(ReleaseFn fn, void* ctx, AdmitFn admit = nullptr) {
@@ -96,6 +109,8 @@ class DisplayPace {
       return false;
     }
     const auto now = Clock::now();
+    const uint64_t queued = stamp(now);
+    if (auto* bucket = cd_at(queued, queued)) cd_add(&bucket->admissions, 1);
     const auto period = std::chrono::nanoseconds(live_period_ns_);
     if (pending_.empty() &&
         (last_release_ == Clock::time_point{} || now - last_release_ >= period)) {
@@ -112,7 +127,7 @@ class DisplayPace {
         return false;
       }
     }
-    pending_.push_back({guest_ns, name, value});
+    pending_.push_back({guest_ns, name, value, queued});
     ensure_worker_locked();
     changed_.notify_all();
     return true;
@@ -162,10 +177,14 @@ class DisplayPace {
 
  private:
   using Clock = std::chrono::steady_clock;
+  static uint64_t stamp(Clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+  }
   struct Item {
     int64_t guest_ns;
     uint64_t name;
     uint64_t value;
+    uint64_t queued;
   };
 
   bool name_in_flight_locked(uint64_t name) const {
@@ -187,7 +206,10 @@ class DisplayPace {
     ++in_flight_;
     for (const Item& item : items) in_flight_names_.push_back(item.name);
     hold.unlock();
-    for (const Item& item : items) fn(ctx, item.name, item.value);
+    for (const Item& item : items) {
+      if (cd_page) cd_delay(CD_DEFER, item.queued, stamp(Clock::now()));
+      fn(ctx, item.name, item.value);
+    }
     hold.lock();
     for (const Item& item : items) {
       auto it = std::find(in_flight_names_.begin(), in_flight_names_.end(), item.name);
@@ -231,9 +253,13 @@ class DisplayPace {
 
       const auto period = std::chrono::nanoseconds(live_period_ns_);
       const auto now = Clock::now();
-      const auto due =
-          last_release_ == Clock::time_point{} ? now : (last_release_ + period);
+      const auto nominal = last_release_ == Clock::time_point{} ? now : last_release_ + period;
+      const auto lead = lead_ns(front.guest_ns, live_period_ns_, front.queued, stamp(now));
+      const auto due = nominal - std::chrono::nanoseconds(lead);
       if (now >= due) {
+        if (now < nominal) {
+          if (auto* bucket = cd_at(front.queued, front.queued)) cd_add(&bucket->advanced, 1);
+        }
         pending_.pop_front();
         if (last_release_ == Clock::time_point{} || now - last_release_ >= period * 2) {
           last_release_ = now;

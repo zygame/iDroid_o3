@@ -28,4 +28,11 @@
     <string name="settings_lock_screen_detail">Locks iOS when you leave iDroid or Android\'s screen turns off, and wakes it to its own Lock Screen when you return. Swipe up to unlock. There is no guest passcode, so this is not protection; Android\'s lock is. Restart iOS after turning this on or off.</string>
     <string name="settings_duo_lock_landscape">Lock host window to landscape</string>
     <string name="settings_duo_lock_landscape_detail">Keep the Android window in landscape on iPhone Duo and let iOS rotate via gravity alone, avoiding multi-step window rotations.</string>
+    <string name="duo_cadence">Duo swipe timing</string>
+    <string name="duo_cadence_a">A · Original timing (automatic)</string>
+    <string name="duo_cadence_b">B · Limit the guest to 90 Hz</string>
+    <string name="duo_cadence_c">C · Earlier release at 120 → 90 Hz</string>
+    <string name="duo_cadence_help">Requires automatic refresh and a normal Duo GPU boot. Restart Duo after changing the selection. C advances queued releases during swipes by up to 2.78 ms. Choose A to restore the original timing.</string>
+    <string name="duo_vote">Renew the Duo refresh request</string>
+    <string name="duo_vote_detail">With automatic refresh, request the selected rate again on resume and when switching screens. This may briefly interrupt the picture.</string>
 </resources>

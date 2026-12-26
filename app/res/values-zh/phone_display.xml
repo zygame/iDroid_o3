@@ -28,4 +28,11 @@
     <string name="phone_immersive_detail">在比 21:9 更修长（最高 22.5:9）的手机上为 iPhone 布局提供更多纵向空间，使画面保持比例并填满屏幕，避免黑边。iPhone 14 界面尺寸预设仍保持 390 × 844 pt，因此该选项仍可能出现黑边。将在下次启动 iPhone 时生效。点对点显示仍按 1:1 居中，可能保留黑边。</string>
     <string name="settings_duo_lock_landscape">锁定宿主窗口为横屏</string>
     <string name="settings_duo_lock_landscape_detail">在 iPhone Duo 上固定 Android 窗口为横屏，仅由重力驱动 iOS 旋转，避免旋转时多重翻转。</string>
+    <string name="duo_cadence">Duo 滑动节奏</string>
+    <string name="duo_cadence_a">A · 原有节奏（自动）</string>
+    <string name="duo_cadence_b">B · 客体最高 90 Hz</string>
+    <string name="duo_cadence_c">C · 120 → 90 Hz 提前释放</string>
+    <string name="duo_cadence_help">需将刷新率设为自动，使用正常 GPU 模式并重启 Duo。C 仅在滑动时将已排队的释放信号最多提前 2.78 毫秒。选 A 可恢复原有节奏。</string>
+    <string name="duo_vote">加强 Duo 刷新率请求</string>
+    <string name="duo_vote_detail">刷新率为自动时，切屏或回到前台会重新请求目标刷新率。切换时画面可能短暂闪烁。</string>
 </resources>

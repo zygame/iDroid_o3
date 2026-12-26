@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/duo_cadence.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -150,6 +151,7 @@ static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_guest_period_ns;             // nominal guest boot cadence, unaffected by battery saver (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
+static _Atomic int cadence_active, cadence_capped;
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 static const int64_t kHintIdleGapNs = 250000000LL;  // 250 ms: matches FrameHint::kIdleGapNs
 
@@ -621,6 +623,7 @@ static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void note_motion(int64_t now, int kind) {
   pthread_mutex_lock(&interval_lock);
+  cd_motion(now, kind, (int)(atomic_load(&g_display_rate) + 0.5f));
   struct MotionWindow* w = &motion[latest_motion];
   if (kind == 1 && w->kind == 1 && now <= w->end) {
     w->end = now + 40000000;
@@ -637,6 +640,7 @@ static void note_motion(int64_t now, int kind) {
 static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_lock(&interval_lock);
   if (generation != s->generation) *s = (struct Intervals){.generation = generation};
+  if (ns > 0) cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
   if (ns <= 0) ++s->missing;
   else if (ns > s->last) {
     int64_t delta = ns - s->last;
@@ -693,6 +697,74 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_frameSummary(JNIEnv* e
     }
   }
   report[pos] = 0;
+  return (*env)->NewStringUTF(env, report);
+}
+
+// Create a new inode per boot. A previous host may still have the old file
+// mapped, so never truncate it. No opens, writes or formatting per frame.
+JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
+    JNIEnv* env, jclass cls, jstring path, jint trial) {
+  (void)cls;
+  struct CdPage* next = NULL;
+  if (path && trial >= 0 && trial <= 2) {
+    const char* name = (*env)->GetStringUTFChars(env, path, NULL);
+    if (name) {
+      int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+      if (fd >= 0) {
+        struct CdPage initial = {.magic = CD_MAGIC, .trial = (uint64_t)trial};
+        if (write(fd, &initial, sizeof initial) == (ssize_t)sizeof initial) next = cd_map(name);
+        close(fd);
+      }
+      (*env)->ReleaseStringUTFChars(env, path, name);
+    }
+  }
+  pthread_mutex_lock(&interval_lock);
+  struct CdPage* old = cd_page;
+  cd_page = next;
+  atomic_store(&cadence_active, next != NULL);
+  if (next) cd_write(&next->capped, atomic_load(&cadence_capped));
+  memset(motion, 0, sizeof motion);
+  latest_motion = 0;
+  pthread_mutex_unlock(&interval_lock);
+  if (old) munmap(old, sizeof *old);
+  return next != NULL;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv* env, jclass cls) {
+  (void)cls;
+  static const char* const rates[] = {"120", "90", "60", "other"};
+  static const char* const labels[] = {"begin", "asked", "queued", "host", "submit", "glass",
+                                       "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture"};
+  char report[12288] = {0};
+  size_t pos = 0;
+#define CD_APPEND(...) do { \
+    int len = snprintf(report + pos, sizeof report - pos, __VA_ARGS__); \
+    if (len < 0 || (size_t)len >= sizeof report - pos) goto done; \
+    pos += len; \
+  } while (0)
+  pthread_mutex_lock(&interval_lock);
+  if (cd_page) {
+    CD_APPEND("\n- Duo cadence trial=%c kernel_hz=%llu gpu_attached=%llu (count/sum_us/over22_5/over33)",
+              (int)('A' + cd_read(&cd_page->trial)), (unsigned long long)cd_read(&cd_page->kernel_hz),
+              (unsigned long long)cd_read(&cd_page->gpu));
+    for (int i = 0; i < 2 * CD_RATES; i++) {
+      const struct CdBucket* b = &cd_page->bucket[i];
+      CD_APPEND("\n  %s accepted_hz=%s admissions=%llu advanced=%llu skips=%llu",
+                i < CD_RATES ? "drag" : "fling240", rates[i % CD_RATES],
+                (unsigned long long)cd_read(&b->admissions), (unsigned long long)cd_read(&b->advanced),
+                (unsigned long long)cd_read(&b->skips));
+      for (int j = 0; j < CD_STAGES + CD_DELAYS; ++j) {
+        const struct CdMetric* m = j < CD_STAGES ? &b->gap[j] : &b->delay[j - CD_STAGES];
+        const unsigned long long count = cd_read(&m->count);
+        if (count) CD_APPEND(" %s=%llu/%llu/%llu/%llu", labels[j], count,
+                             (unsigned long long)(cd_read(&m->ns) / 1000),
+                             (unsigned long long)cd_read(&m->over22), (unsigned long long)cd_read(&m->over33));
+      }
+    }
+  }
+done:
+  pthread_mutex_unlock(&interval_lock);
+#undef CD_APPEND
   return (*env)->NewStringUTF(env, report);
 }
 
@@ -757,6 +829,12 @@ static void* glass_main(void* arg) {
       generation = frame.generation;
       last = start = longest = 0;
       gaps = over33 = over50 = over100 = missing = 0;
+    }
+    if (atomic_load(&cadence_active) && ready > 0 && glass_ns > 0) {
+      pthread_mutex_lock(&interval_lock);
+      cd_delay(CD_ACQUIRE, frame.timing.submitted, ready);
+      cd_delay(CD_TO_GLASS, ready, glass_ns);
+      pthread_mutex_unlock(&interval_lock);
     }
     interval(&presented, frame.generation, glass_ns);
     if (glass_ns <= 0) {
@@ -1344,11 +1422,19 @@ static void serve(int fd) {
                                                             : (g_rate > 10.0f ? g_hint_target_ns : 0);
       pthread_mutex_unlock(&g_lock);
       if (not_before_ns && display_rate_is_throttled(guest_period_ns, live_period_ns)) not_before_ns = 0;
+      const int64_t before_wait = atomic_load(&cadence_active) ? mono_ns() : 0;
       int skip = not_before_ns
                      ? display_should_skip_late_frame(not_before_ns, t0,
                                                       peek_next_frame(fd, &timed_seq, &timed_ns))
                      : superseded(fd);
       t0 = mono_ns();
+      if (before_wait) {
+        pthread_mutex_lock(&interval_lock);
+        cd_delay(CD_LISTENER, before_wait, t0);
+        struct CdBucket* sample = skip ? cd_at(before_wait, before_wait) : NULL;
+        if (sample) cd_add(&sample->skips, 1);
+        pthread_mutex_unlock(&interval_lock);
+      }
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
@@ -1693,10 +1779,11 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setPacing(JNIEnv* env, jc
 // How many pictures a second the layer asks for (`hz`, possibly capped by battery saver) and
 // the guest's nominal boot cadence (`guest_hz`).
 JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setFrameRate(
-    JNIEnv* env, jclass cls, jfloat hz, jfloat guest_hz) {
+    JNIEnv* env, jclass cls, jfloat hz, jfloat guest_hz, jboolean renew) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
+  if (renew && hz > 0 && !atomic_load(&cadence_capped)) g_rate_set = 0;
   g_rate = hz;
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
@@ -1893,6 +1980,10 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setDisplayRefreshRate(
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_client_lock);
+  atomic_store(&cadence_capped, !!capped);
+  pthread_mutex_lock(&interval_lock);
+  if (cd_page) cd_write(&cd_page->capped, !!capped);
+  pthread_mutex_unlock(&interval_lock);
   int switched = 0;
   const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
                                                 capped ? 1 : 0, frames_flowing_locked(mono_ns()),
@@ -1902,7 +1993,12 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setDisplayRefreshRate(
     g_frame_idx = 0;
   }
   if (display_refresh_period_ns(hz) > 0) {
+    pthread_mutex_lock(&interval_lock);
+    // Don't attribute the rest of an old fling to a different display or rate.
+    if (switched || cd_rate((int)(atomic_load(&g_display_rate) + 0.5f)) != cd_rate((int)(hz + 0.5f)))
+      cd_motion(mono_ns(), 0, 0);
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
+    pthread_mutex_unlock(&interval_lock);
     send_display_refresh_locked();
   }
   pthread_mutex_unlock(&g_client_lock);

@@ -65,6 +65,9 @@ final class LogShare {
                     + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
                     + "\n- Panel bitmap draws (process)=" + PanelView.bitmapDraws.get()
                     + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
+                    + (guest == Device.DUO && DisplayLink.LOADED
+                            ? DisplayLink.cadenceSummary() + DuoCadence.summary() + "\n- Duo strong_vote=" + DuoCadence.strongVote
+                              + " overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);

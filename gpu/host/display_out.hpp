@@ -475,6 +475,7 @@ class DisplayOut {
       shown_locked({swap, 0, 0});
     }
     ++frames_;
+    if (cd_page) cd_tick(CD_HOST, mono_ns());
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {

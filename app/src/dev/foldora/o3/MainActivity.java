@@ -1506,6 +1506,7 @@ public class MainActivity extends Activity {
             if (d == null || d.getDisplayId() != lastRefreshDisplayId) return;
             int request = panel.localDuoRate();
             float live = d.getRefreshRate();
+            DuoCadence.sample(request, live, shortest, longest);
             int observed = DuoRecovery.fasterCadence(shortest, longest, request, live, lastRefreshModeHz);
             if (rateLogs++ < 40)
                 android.util.Log.i("iDroidDisplay", "Duo request=" + request + " live=" + live
@@ -1517,7 +1518,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean canCheckRate() {
+    boolean canCheckRate() {
         return duo && resumed && panel != null && hasWindowFocus() && !isInPictureInPictureMode()
                 && !isDisplayRateCapped() && panel.localDuoRate() >= 90;
     }
@@ -1529,10 +1530,11 @@ public class MainActivity extends Activity {
         if (duo && android.os.SystemClock.uptimeMillis() >= nextRateCheck && canCheckRate()) {
             nextRateCheck = android.os.SystemClock.uptimeMillis() + 3000;
             int request = panel.localDuoRate();
-            if (reportedHz < request - 1) {
-                if (lastRefreshLiveHz < request - 1) panel.voteSurfaceRate(request);
-                rateCheck.start();
-            }
+            if (reportedHz < request - 1 && lastRefreshLiveHz < request - 1)
+                panel.voteSurfaceRate(request);
+            // Also sample when Android reports the requested rate. This is a
+            // measurement only: a slow app callback cannot lower the display's rate.
+            rateCheck.start();
         }
     }
 
@@ -1648,6 +1650,10 @@ public class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
         if (hasFocus) {
+            if (duo && panel != null && DuoCadence.strongVote) {
+                panel.removeCallbacks(renewDuoRate);
+                panel.postOnAnimation(renewDuoRate);
+            }
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {

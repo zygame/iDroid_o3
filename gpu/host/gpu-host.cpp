@@ -4144,6 +4144,7 @@ class Host {
         (void)write(placement_fd_, &request, sizeof request);
       }
     }
+    if (cd_page && drawn && actual_ns) cd_delay(CD_PICTURE, since_ns, now);
     if (actual_ns && period_ns && g_frame_hint)
       frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
     return kIOReturnSuccess;
@@ -4508,6 +4509,8 @@ static bool parse_wait_ms(const char* text, int* out) {
 }
 
 int main(int argc, char** argv) {
+  cd_page = cd_map(getenv("FOLDORA_CADENCE"));
+  if (cd_page) cd_write(&cd_page->gpu, 1);
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;

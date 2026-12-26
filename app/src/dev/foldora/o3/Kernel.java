@@ -256,6 +256,10 @@ final class Kernel {
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
+        DuoCadence trial = device == Device.DUO && !safe && !customArgs && program.isEmpty()
+                && android.os.Build.VERSION.SDK_INT >= 33 && Gpu.RefreshMode.current(c) == Gpu.RefreshMode.AUTO
+                ? DuoCadence.selected(c) : null;
+        String cadenceFile = device == Device.DUO ? DuoCadence.prepare(home, trial) : null;
         java.util.List<String> gpu;
         if (safe) {
             guestPrep.run();
@@ -265,7 +269,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, cadenceFile, trial);
             } finally {
                 awaitPrep.run();
             }
@@ -294,6 +298,12 @@ final class Kernel {
             gpuRequired = true;
             Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
             return State.FAILED;
+        }
+        if (cadenceFile != null && !cpuDisplay && !gpu.contains("backboardd") && gpu.contains("--refresh")) {
+            DuoCadence.strongVote = panelPrefs.getBoolean(DuoCadence.VOTE, false);
+        } else if (cadenceFile != null) {
+            DisplayLink.beginCadence(null, 0);
+            cadenceFile = null;
         }
         cmd.addAll(gpu);
         if (device == Device.DUO && android.os.Build.VERSION.SDK_INT >= 33) {
@@ -407,6 +417,7 @@ final class Kernel {
             ProcessBuilder builder = new ProcessBuilder(cmd);
             String hole = device == Device.PHONE && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;
+            if (cadenceFile != null) builder.environment().put("FOLDORA_CADENCE", cadenceFile);
             if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
             process = builder
                     .directory(home)

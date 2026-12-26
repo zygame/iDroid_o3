@@ -195,7 +195,7 @@ final class Gpu {
      * host for the wallpapers alone is told of.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
-        return start(c, home, display, lighter, enableCamera, null);
+        return start(c, home, display, lighter, enableCamera, null, null, null);
     }
 
     /**
@@ -205,7 +205,7 @@ final class Gpu {
      * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
-            boolean enableCamera, Runnable beforeOptions) {
+            boolean enableCamera, Runnable beforeOptions, String cadenceFile, DuoCadence trial) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -264,7 +264,7 @@ final class Gpu {
                 String socket = newSocket(false);
                 cmd.add(socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, cadenceFile);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, socket)) {
                     Probe probe = a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -286,7 +286,8 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, socket, true, device.iphone() && enableCamera);
-                    List<String> o = options(c, home, socket, device, a, enableCamera);
+                    List<String> o = options(c, home, socket, device, a, enableCamera,
+                            cadenceFile != null && probe != Probe.APPS ? trial : null);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -399,7 +400,7 @@ final class Gpu {
                 String socket = newSocket(true);
                 Collections.addAll(cmd, "-v", socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, null);
                 boolean up = listens(p, log, from, socket);
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -741,7 +742,8 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small,
+                                  String cadenceFile) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -753,6 +755,7 @@ final class Gpu {
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
+        if (cadenceFile != null) b.environment().put("FOLDORA_CADENCE", cadenceFile);
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
@@ -835,7 +838,8 @@ final class Gpu {
                 "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
     }
 
-    private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
+    private static List<String> options(Context c, File home, String socket, Device device, Attempt a,
+                                        boolean enableCamera, DuoCadence trial) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
         addRenderingEnvironment(o, device, a);
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
@@ -854,7 +858,11 @@ final class Gpu {
         float allowed = allowedRate(c, device, a.small);
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        if (allowed >= 10) {
+            int hz = Math.round(allowed);
+            if (trial != null && limit == 0) hz = trial.bootHz(hz);
+            Collections.addAll(o, "--refresh", String.valueOf(hz));
+        }
         return o;
     }
 

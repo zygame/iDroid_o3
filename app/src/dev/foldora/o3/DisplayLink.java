@@ -130,7 +130,11 @@ final class DisplayLink {
      * nominal boot cadence `guestHz` for native throttle detection.
      */
     static synchronized void frameRate(PanelView view, float hz, float guestHz) {
-        if (view == owner) setFrameRate(hz, guestHz);
+        frameRate(view, hz, guestHz, false);
+    }
+
+    static synchronized void frameRate(PanelView view, float hz, float guestHz, boolean renew) {
+        if (view == owner) setFrameRate(hz, guestHz, renew);
     }
 
     static synchronized void press(PanelView view, int guestHz) {
@@ -162,7 +166,9 @@ final class DisplayLink {
 
     private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion);
 
-    private static native void setFrameRate(float hz, float guestHz);
+    private static native void setFrameRate(float hz, float guestHz, boolean renew);
+    static native boolean beginCadence(String path, int trial);
+    static native String cadenceSummary();
 
     private static native void setAlpha(float alpha);
 

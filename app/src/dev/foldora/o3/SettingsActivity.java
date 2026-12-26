@@ -1099,6 +1099,12 @@ public final class SettingsActivity extends Activity {
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
         }
+        if (current == Device.DUO && Build.VERSION.SDK_INT >= 33) {
+            indexSetting(R.string.duo_cadence, "90 120 Hz Duo 滑动 甩动", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.duo_vote, "Duo refresh vote 刷新率 重投", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
+        }
         if (current == Device.DUO) {
             indexSetting(R.string.settings_duo_lock_landscape,
                     "duo fold landscape rotation lock gravity 横屏 锁定 旋转 重力", Page.DISPLAY,
@@ -1721,6 +1727,23 @@ public final class SettingsActivity extends Activity {
         }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
+        if (current == Device.DUO && Build.VERSION.SDK_INT >= 33) {
+            DuoCadence choice = DuoCadence.selected(this);
+            ui.row(rate, getString(R.string.duo_cadence), getString(choice.label),
+                    R.string.duo_cadence_help, v -> {
+                        DuoCadence[] trials = DuoCadence.values();
+                        String[] labels = new String[trials.length];
+                        for (int i = 0; i < trials.length; i++) labels[i] = getString(trials[i].label);
+                        ui.choose(getString(R.string.duo_cadence), labels, choice.ordinal(), which -> {
+                            trials[which].save(this);
+                            render();
+                        });
+                    });
+            ui.switchRow(rate, getString(R.string.duo_vote), getString(R.string.duo_vote_detail),
+                    WatchSettings.flag(this, DuoCadence.VOTE, false),
+                    (button, checked) -> getSharedPreferences("panel", MODE_PRIVATE).edit()
+                            .putBoolean(DuoCadence.VOTE, checked).apply());
+        }
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
