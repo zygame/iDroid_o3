@@ -3233,11 +3233,18 @@ class Composer {
       if (from.w > 0 && from.h > 0 && to.x < t.p.width && to.y < t.p.height) {
         to.w = std::min<uint32_t>(to.w, uint32_t(t.p.width) - to.x);
         to.h = std::min<uint32_t>(to.h, uint32_t(t.p.height) - to.y);
+        const uint64_t started = cd_page && l.ycbcr ? frames_now_ns() : 0;
         iosurface::cpu_reads(l.surface);
+        if (started && scaler::zero_chroma_grid(lp, static_cast<const uint8_t*>(base)))
+          cd_add(&cd_page->zero_uv_grid, 1);
         // The bottom layer lies on black (the target is one of a swap some frames back: what
         // it showed there is gone); those above it over what is below.
         if (first) black_around(t, to);
         scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
+        if (started) {
+          cd_add(&cd_page->yuv_layers, 1);
+          if (frames_now_ns() - started > 33333333) cd_add(&cd_page->yuv_over33, 1);
+        }
         first = false;
       }
       iosurface::unhold(l.surface);

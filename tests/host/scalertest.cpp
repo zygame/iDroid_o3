@@ -128,6 +128,18 @@ bool converts(uint32_t format, uint32_t y, uint32_t cb, uint32_t cr, int r, int 
 }  // namespace
 
 int main() {
+  for (const auto format : {k420v, k420f, kX420, kXf20}) {
+    auto p = yuv(65, 33, format);
+    std::vector<uint8_t> m(p.alloc_size, 0xff);
+    fill_yuv(p, m, 32, 0, 0);
+    expect(scaler::zero_chroma_grid(p, m.data()), "zero CbCr over a padded chroma grid");
+    fill_yuv(p, m, 32, 0, 128);
+    expect(!scaler::zero_chroma_grid(p, m.data()), "nonzero Cr rules out empty chroma");
+    fill_yuv(p, m, 32, 128, 0);
+    expect(!scaler::zero_chroma_grid(p, m.data()), "nonzero Cb rules out empty chroma");
+    p.alloc_size = 1;
+    expect(!scaler::zero_chroma_grid(p, m.data()), "reject invalid plane before reading");
+  }
   // Layouts: linear ones are taken, any other refused before a pixel is touched.
   expect(scaler::knows(bgra(64, 32)), "knows a linear BGRA surface");
   expect(scaler::knows(yuv(65, 33, k420v)), "knows a linear 420v surface of odd size");

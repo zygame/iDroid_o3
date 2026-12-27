@@ -13,7 +13,7 @@
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443138, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443139, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -31,6 +31,7 @@ struct CdPage {
   // Mode requests include no-op changes. Count boundaries even if a switch never finishes.
   uint64_t mode_sent, mode_received, mode_locked, mode_returned;
   uint64_t resized, late_draw, missed_draw;
+  uint64_t yuv_layers, zero_uv_grid, yuv_over33;
   uint64_t latest, inner, backboard, placements;
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];

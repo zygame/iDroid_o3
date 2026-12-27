@@ -757,6 +757,9 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND(" resize_count=%llu resize_late=%llu resize_timeout=%llu",
               (unsigned long long)cd_read(&cd_page->resized), (unsigned long long)cd_read(&cd_page->late_draw),
               (unsigned long long)cd_read(&cd_page->missed_draw));
+    CD_APPEND("\n  yuv_layers=%llu zero_uv_grid=%llu yuv_over33=%llu",
+              (unsigned long long)cd_read(&cd_page->yuv_layers), (unsigned long long)cd_read(&cd_page->zero_uv_grid),
+              (unsigned long long)cd_read(&cd_page->yuv_over33));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);

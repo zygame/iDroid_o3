@@ -171,6 +171,7 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
 bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
+bool set_display_mode(uint32_t w, uint32_t h) { return available && !excluded && w && h; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 // Echo the first and last scalar and a short, unaligned structure. Deliberately
@@ -423,6 +424,7 @@ namespace scaler {
 static int transfers;
 int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
+bool zero_chroma_grid(const iosurface::Props&, const uint8_t*) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 

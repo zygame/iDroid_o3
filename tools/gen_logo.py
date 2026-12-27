@@ -23,8 +23,29 @@ for mono in (False, True):
 ''')
 for boot in (False, True):
     shapes = ''.join(f'<path fill="{color}" d="{d}"/>' for color, d in panels)
-    motion = ('<animateTransform attributeName="transform" type="scale" values=".15 1;1 1" dur=".7s" fill="freeze"/>'
-              '<animate attributeName="opacity" values="1;.72;1" begin=".7s" dur="2.4s" repeatCount="indefinite"/>') if boot else ''
+    # Same coordinates, cubic unfold and 1.6 s seam sweep as BootAnimation.java.
+    motion = ('<animateTransform attributeName="transform" type="scale" values=".15 1;1 1" '
+              'calcMode="spline" keyTimes="0;1" keySplines=".333333 1 .666667 1" '
+              'dur=".7s" fill="freeze"/>') if boot else ''
+    if boot:
+        shapes += """<defs>
+<clipPath id="seam"><rect x="56" y="44" width="26" height="28"/></clipPath>
+<linearGradient id="light">
+<stop stop-color="#00FF73" stop-opacity="0"/>
+<stop offset=".53" stop-color="#00ED62"/>
+<stop offset=".81" stop-color="#63FF96"/>
+<stop offset=".91" stop-color="#E2FFCD"/>
+<stop offset="1" stop-color="#00FF73" stop-opacity="0"/>
+</linearGradient>
+</defs>
+<g clip-path="url(#seam)"><g transform="translate(56 68) rotate(-36.158)">
+<g transform="translate(-21 0)" fill="url(#light)">
+<animateTransform attributeName="transform" type="translate" from="-21 0" to="35.2025 0"
+    begin=".48s" dur="1.6s" repeatCount="indefinite"/>
+<rect width="18" y="-2.8" height="5.6" opacity=".125"/>
+<rect width="18" y="-1.6" height="3.2" opacity=".345"/>
+<rect width="18" y="-.82" height="1.64"/>
+</g></g></g>"""
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
 <rect width="108" height="108" rx="24" fill="#091125"/>
 <g transform="translate(54 54)"><g>{motion}<g transform="translate(-54 -54)">{shapes}</g></g></g>

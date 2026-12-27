@@ -36,8 +36,6 @@ final class AudioLink {
     private static final int FORMAT = 0x55414449;  // 'IDAU'
     /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
     private static final int IDLE_MS = 50;
-    /** Target jitter cushion ahead of the playback head: absorbs a 21.3 ms guest IO cycle. */
-    private static final int TARGET_MS = 25;
     /** Requested track capacity, subject to Android's minimum. */
     private static final int BUFFER_MS = 60;
     /** Discard oldest queued stream frames if total lag exceeds this threshold. */
@@ -73,6 +71,8 @@ final class AudioLink {
         private static long closedUnderruns, unreadable;
         private static final AtomicLong starts = new AtomicLong();
         private static final AtomicLong joins = new AtomicLong();
+        private static final AtomicLong empty = new AtomicLong();
+        private static final AtomicLong enlarged = new AtomicLong();
 
         private static int underruns(AudioTrack track) {
             try { return track.getUnderrunCount(); }
@@ -98,7 +98,8 @@ final class AudioLink {
                 else missing++;
             }
             return "\n- Guest audio (process) starts=" + starts.get() + " underruns=" + total
-                    + " catch_ups=" + joins.get() + " unreadable_tracks=" + missing;
+                    + " catch_ups=" + joins.get() + " unreadable_tracks=" + missing
+                    + " empty_resumes=" + empty.get() + " larger_target=" + enlarged.get();
         }
     }
 
@@ -485,7 +486,9 @@ final class AudioLink {
                     route();
                 }
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
-                int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
+                boolean duo = app != null && Device.current(app) == Device.DUO;
+                AudioIdlePolicy.Cushion jitter = new AudioIdlePolicy.Cushion(rate, bufFrames, duo);
+                int target = jitter.initial;
                 int holdChunkFrames = Math.min(target, Math.max(1, rate * AudioIdlePolicy.HOLD_CHUNK_MS / 1000));
                 int holdKeepFrames = Math.min(target, Math.max(holdChunkFrames, rate * AudioIdlePolicy.HOLD_KEEP_MS / 1000));
                 // Start as soon as the cushion is queued. A short alert may never fill the
@@ -494,9 +497,8 @@ final class AudioLink {
                 // Reset retry backoff only after format validation and AudioTrack init succeed.
                 attempt = 0;
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
-                int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
-                byte[] cushion = new byte[target * frame];
+                byte[] cushion = new byte[jitter.maximum * frame];
                 // AudioTrack's byte[] overload rejects PCM_FLOAT. Reuse one native buffer for both formats.
                 ByteBuffer pcm = ByteBuffer.allocateDirect(Math.max(buf.length, cushion.length));
                 AudioCatchUp catchUp = new AudioCatchUp(rate, channels, bits, buf);
@@ -539,6 +541,7 @@ final class AudioLink {
                         long aheadFrames = written - played;
                         long totalLagBytes = Math.max(0L, aheadFrames) * frame + avail;
                         if (totalLagBytes > maxLagBytes && avail >= frame) {
+                            int keepBytes = (target + rate * 15 / 1000) * frame;
                             joined = catchUp.readJoin(in, avail, totalLagBytes - keepBytes);
                         }
                     }
@@ -637,7 +640,12 @@ final class AudioLink {
                     long realNow = android.os.SystemClock.uptimeMillis();
                     boolean wasHolding = idlePolicy.isHolding();
                     idlePolicy.onRealAudio(realNow);
-                    if (drainDeadline != 0 || wasHolding) {
+                    boolean resumed = drainDeadline != 0 || wasHolding;
+                    if (!trackActive || resumed) {
+                        jitter.reset();
+                        target = jitter.initial;
+                    }
+                    if (resumed) {
                         drainDeadline = 0;
                         if (trackActive) s.setSoTimeout(IDLE_MS);
                     }
@@ -660,7 +668,7 @@ final class AudioLink {
                         realEndFrame = 0;
                         // Prime <= half the track buffer before play() so start never blocks
                         // and AudioFlinger sees data on its first mixer cycle (zero startup underrun).
-                        int cw = writeFully(track, pcm, cushion, cushion.length);
+                        int cw = writeFully(track, pcm, cushion, target * frame);
                         written += cw / frame;
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
@@ -685,10 +693,15 @@ final class AudioLink {
                             PlaybackStats.joins.incrementAndGet();
                         }
                         if (ahead <= 0) {
-                            // Underrun after a host stall: re-prime a short jitter cushion.
-                            int cw = writeFully(track, pcm, cushion, cushion.length);
-                            written += cw / frame;
-                            ahead = cw / frame;
+                            if (!resumed) {
+                                PlaybackStats.empty.incrementAndGet();
+                                target = jitter.targetAfterEmpty(realNow);
+                                if (target > jitter.initial) PlaybackStats.enlarged.incrementAndGet();
+                            }
+                            int pad = jitter.padding(target, duo ? in.available() / frame : 0);
+                            if (pad > 0) writeFully(track, pcm, cushion, pad * frame);
+                            written += pad;
+                            ahead = pad;
                             level = target;
                         }
                         // Clock drift compensation when AudioTrack allows playback-rate adjustment.

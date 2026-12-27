@@ -23,6 +23,34 @@ final class AudioIdlePolicy {
     /** Upper bound on queued silence kept ahead of the playback head while holding. */
     static final int HOLD_KEEP_MS = 20;
 
+    // Track starvation during a burst separately from normal silence between sounds.
+    // Adapt only when PCM resumes at an empty playback head. Never pause a healthy track.
+    static final class Cushion {
+        final int initial, maximum;
+        private final boolean adaptive;
+        private long lastEmpty = -1;
+
+        Cushion(int rate, int capacity, boolean adaptive) {
+            this.adaptive = adaptive;
+            int half = Math.max(1, capacity / 2);
+            initial = Math.min(rate * 25 / 1000, half);
+            maximum = adaptive ? Math.min(rate * 40 / 1000, half) : initial;
+        }
+
+        void reset() { lastEmpty = -1; }
+
+        int targetAfterEmpty(long nowMs) {
+            boolean repeated = lastEmpty >= 0 && nowMs - lastEmpty <= CHURN_WINDOW_MS;
+            lastEmpty = nowMs;
+            return repeated ? maximum : initial;
+        }
+
+        // PCM already waiting in the socket can fill the cushion without inserted silence.
+        int padding(int target, int queuedFrames) {
+            return adaptive ? Math.max(0, target - queuedFrames) : target;
+        }
+    }
+
     private long holdMs = BASE_HOLD_MS;
     private boolean holding;
     private long holdDeadlineMs;

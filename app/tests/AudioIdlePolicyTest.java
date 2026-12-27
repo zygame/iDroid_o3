@@ -9,6 +9,22 @@ public final class AudioIdlePolicyTest {
     }
 
     public static void main(String[] args) {
+        AudioIdlePolicy.Cushion duo = new AudioIdlePolicy.Cushion(48000, 3844, true);
+        check(duo.initial == 1200 && duo.maximum == 1920, "Duo starts at 25 ms with 40 ms reserve");
+        check(duo.targetAfterEmpty(100) == 1200, "isolated gap keeps short cushion");
+        check(duo.targetAfterEmpty(350) == 1920, "repeat starvation widens cushion");
+        check(duo.targetAfterEmpty(3000) == 1200, "stable playback forgets earlier gaps");
+        duo.reset();
+        check(duo.targetAfterEmpty(3050) == 1200, "new burst resets starvation history");
+        check(duo.padding(1920, 0) == 1920 && duo.padding(1920, 480) == 1440
+                && duo.padding(1920, 3000) == 0, "queued PCM replaces silence up to the target");
+        AudioIdlePolicy.Cushion small = new AudioIdlePolicy.Cushion(44100, 1024, true);
+        check(small.initial == 512 && small.maximum == 512, "never prime over half a track");
+        AudioIdlePolicy.Cushion normal = new AudioIdlePolicy.Cushion(48000, 3844, false);
+        normal.targetAfterEmpty(1);
+        check(normal.targetAfterEmpty(2) == 1200 && normal.padding(1200, 1500) == 1200,
+                "other devices retain their original cushion");
+
         AudioIdlePolicy p = new AudioIdlePolicy();
 
         // Initial hold starts at BASE_HOLD_MS and does not slide forward on repeated calls.

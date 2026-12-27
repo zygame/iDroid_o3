@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "log.h"
-#include "signals.h"
+#include "host_thread.h"
 
 namespace idroid::scaler {
 namespace {
@@ -579,6 +579,22 @@ void copy_rows(void* ctx, int first, int last) {
 }
 
 }  // namespace
+
+bool zero_chroma_grid(const iosurface::Props& p, const uint8_t* base) {
+  if (!base || p.plane_count != 2 || !knows(p)) return false;
+  const Image src = image_of(p, base);
+  const Plane& uv = src.pl[1];
+  // Sample only the validated width and height, ignoring any row padding.
+  // No individual samples leave the scaler. This is a hint, not a frame validity test.
+  for (int y : {1, 2, 3}) {
+    const uint8_t* row = uv.p + (uv.h * y / 4) * uv.stride;
+    for (int x : {1, 2, 3}) {
+      const uint8_t* q = row + (uv.w * x / 4) * uv.bpe;
+      if (texel(q, 0, src.ten()) || texel(q, 1, src.ten())) return false;
+    }
+  }
+  return true;
+}
 
 void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const iosurface::Props& dp, uint8_t* dbase,
           Box to, uint32_t transform, bool over) {
