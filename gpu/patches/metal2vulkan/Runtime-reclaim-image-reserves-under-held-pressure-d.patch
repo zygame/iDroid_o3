@@ -48,10 +48,9 @@ Signed-off-by: iDroid <idroid@localhost>
 ---
  crates/metal2vulkan-runtime/src/device.rs   |  18 +++
  crates/metal2vulkan-runtime/src/diag1498.rs | 144 +++++++++++++++++++-
- crates/metal2vulkan-runtime/src/import.rs   |   2 +-
  crates/metal2vulkan-runtime/src/memory.rs   |  94 ++++++++++++-
  crates/metal2vulkan-runtime/src/places.rs   |  90 +++++++++++-
- 5 files changed, 334 insertions(+), 14 deletions(-)
+ 4 files changed, 333 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 062a6c7e68414c4c8afd20cf4a7c0a829e0e2445..dc08c429c8920ea31c24e5e8dffdd7110428925a 100644
@@ -269,19 +268,6 @@ index 9ed5f9fa0a28bdc2ac93cab83928a2d3b44548f9..76a15848775e2fc8869c83f0758f44ed
 +        }
 +    }
 +}
-diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index ee938e5887738fc5fa04c285bf2535e2a6dabf0f..d2394a01df65202dda9730856278289d8808202a 100644
---- a/crates/metal2vulkan-runtime/src/import.rs
-+++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -928,7 +928,7 @@ pub(crate) unsafe fn probe_non_coherent_host_import_alias(
-         eprintln!("diag1498 import-probe result=false reason=host-pointer-properties-error");
-         return false;
-     }
--    let needs = requirements(device, probe_len, handle, false);
-+    let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
-     if needs.size > probe_len {
-         eprintln!(
-             "diag1498 import-probe result=false reason=requirements-size needs_size={} probe_len={probe_len}",
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 index da34d321320f5648cad99646f273b0c8b28bec3a..ffd4cec2144b918d4fd8041d6e6d145525370592 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs

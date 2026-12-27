@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1531 · GPU 缓存、Duo 双摄预览与线程取消
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1531-o3`（1531）。沿用 1530 的安装 ID 和签名，可直接覆盖升级。保留 Sileo 和 A、E 两种模式，沿用 1530 的显示队列和刷新率策略。
+
+- **GPU**　[weishu (@tiann)](https://github.com/tiann) 的 [#5372](https://github.com/tiann/iDroid/pull/5372)、[#5381](https://github.com/tiann/iDroid/pull/5381) 将 Private 画面资源池的分配单元分步提高到 64 MiB，活跃期保留两个备用单元，空闲回收等待延长至 10 秒。保留 O3 的内存压力回收逻辑。这样可以减少反复分配，但可能增加常驻内存。同一作者的 [#5382](https://github.com/tiann/iDroid/pull/5382)、[#5402](https://github.com/tiann/iDroid/pull/5402) 为解码后的翻译结果和渲染记录加入有容量上限的缓存，并在后台预载常用记录。需在同一模式下对比首次滑动、重复滑动和多次折叠后的帧间隔。
+- **Duo 相机**　纳入本仓库 [#5](https://github.com/zygame/iDroid_o3/pull/5)（[@Huang-LM](https://github.com/Huang-LM)）。针对 `lhasa / 24B91034` 的常规 GPU 启动，准备成功后启用前后摄预览适配，调整前摄方向和内外屏取景裁切。本次验证范围为预览，拍摄和录像能力仍需真机确认。
+- **内核**　[Lakr (@Lakr233)](https://github.com/Lakr233) 的 [#5351](https://github.com/tiann/iDroid/pull/5351)、[#5352](https://github.com/tiann/iDroid/pull/5352)、[#5353](https://github.com/tiann/iDroid/pull/5353)、[#5350](https://github.com/tiann/iDroid/pull/5350)、[#5348](https://github.com/tiann/iDroid/pull/5348) 改进文件描述符关闭、会话创建、套接字信号、线程取消和本地连接身份查询。[weishu (@tiann)](https://github.com/tiann) 的 [#5392](https://github.com/tiann/iDroid/pull/5392) 改用 Android 允许的 `accept4`。O3 另在复制 `iovec` 后、每次调用宿主 `preadv` 前重查取消请求，覆盖首次调用和故障恢复重试。
+- **构建检查**　修正 GPU 补丁栈中间步骤的 Vulkan 参数类型，补齐相机合入后 AirDrop 环境测试需要的设备和 GPU 接口。
+
 ## O3 1530 · 桌面调度、Duo 相机加载与 GPU 呈现
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1530-o3`。沿用 1529 的签名和安装 ID，可直接覆盖升级。

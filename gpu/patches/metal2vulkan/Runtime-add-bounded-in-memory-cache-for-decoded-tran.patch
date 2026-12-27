@@ -29,6 +29,7 @@ Measured on Adreno 840 (warm cache, 120 Hz + 3x):
 
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/cache.rs      | 185 +++++++++++++++++-
  crates/metal2vulkan-runtime/src/pipeline.rs   |  22 ++-

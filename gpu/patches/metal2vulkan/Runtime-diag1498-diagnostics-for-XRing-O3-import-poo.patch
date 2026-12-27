@@ -383,7 +383,7 @@ index b865baec2e11718492c9e70e4488f737f689b857..4834eed890250b5e3b560e982b43e478
          && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if border_swizzle {
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index d29ad4d2e6022780da1944a8b5b054925bae3462..ee938e5887738fc5fa04c285bf2535e2a6dabf0f 100644
+index 3a8813624543ad45ae65749842a43fd220e5d565..d2394a01df65202dda9730856278289d8808202a 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -796,15 +796,28 @@ pub(crate) fn host_type_for(
@@ -438,7 +438,7 @@ index d29ad4d2e6022780da1944a8b5b054925bae3462..ee938e5887738fc5fa04c285bf2535e2
 +        eprintln!("diag1498 import-probe result=false reason=host-pointer-properties-error");
          return false;
      }
-     let needs = requirements(device, probe_len, handle, false);
+     let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
      if needs.size > probe_len {
 +        eprintln!(
 +            "diag1498 import-probe result=false reason=requirements-size needs_size={} probe_len={probe_len}",

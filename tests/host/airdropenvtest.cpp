@@ -38,8 +38,16 @@ void logf(const char* fmt, ...) {
   abort();
 }
 namespace identity {
+const Identity& get() {
+  static const Identity model{};
+  return model;
+}
 bool phone() { return g_is_phone; }
 }  // namespace identity
+namespace gpu {
+bool has_host() { return false; }
+bool kept_from(const char*) { return false; }
+}  // namespace gpu
 namespace path {
 int resolve(const char* gpath, bool, char* host_out, char*, const char*, bool) {
   if (strcmp(gpath, "/usr/libexec/idroid-airdrop.dylib") == 0) {

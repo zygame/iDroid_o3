@@ -29,6 +29,7 @@ from 880 ms to 110 ms (-87%) with identical peak texture-block memory
 
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/memory.rs     | 320 +++++++++++++-----
  crates/metal2vulkan-runtime/src/replay.rs     |   2 +-
@@ -38,7 +39,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  5 files changed, 261 insertions(+), 106 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd5e48b85c 100644
+index 85cbc1c7782aa6cf2479d1f9e0b86d3c4f3b42c3..3d0e8d4109c842cd3dc87244b693f44d4d9d7612 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -43,11 +43,17 @@ use std::time::{Duration, Instant};
@@ -120,7 +121,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
      pub const fn block_len(self) -> u64 {
          match self {
              MemoryClass::Private => PRIVATE_ALLOCATION_LEN,
-@@ -1555,6 +1561,10 @@ struct State {
+@@ -1637,6 +1643,10 @@ struct State {
      /// rule weighs and each idle preprocess region and ring block, whatever its age.
      free_asked: u64,
      free_answered: u64,
@@ -131,7 +132,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
      /// The internals asked of the block-maker thread and not yet taken up, by [`Internal::index`]:
      /// the zero source and the ring's first block from the device's making, and each later ring
      /// block a take asks for.
-@@ -1791,6 +1801,7 @@ impl Pool {
+@@ -1873,6 +1883,7 @@ impl Pool {
                  free_next: 0,
                  free_asked: 0,
                  free_answered: 0,
@@ -139,7 +140,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
                  // The device's fixed-size internals: the block-maker thread's first work.
                  asked: [true; INTERNALS],
                  making: None,
-@@ -3488,21 +3499,27 @@ impl State {
+@@ -3622,21 +3633,27 @@ impl State {
          }
      }
  
@@ -180,7 +181,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
      }
  
      /// Whether the block-maker thread is making a unit of `class`, or is about to begin a pass,
-@@ -3616,33 +3633,68 @@ impl State {
+@@ -3750,33 +3767,68 @@ impl State {
      }
  
      /// The oldest idle allocation the idle rule weighs, as when it became idle and its memory,
@@ -263,10 +264,10 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
      }
  
      /// Whether an allocation of the pool holds a block: the device holds a block of the pool (a
-@@ -4015,20 +4067,24 @@ pub(crate) fn run(core: Arc<Core>) {
-             }
-             false
-         };
+@@ -4171,20 +4223,24 @@ pub(crate) fn run(core: Arc<Core>) {
+         if gave && loose_image_bytes(&state.loose) >= LOOSE_IMAGE_PRESSURE_BYTES {
+             continue;
+         }
 -        // Quiet, the device keeps nothing ahead of need until its next event; and while its
 -        // consumer replays it makes nothing, which could land at the addresses a replay asks for. A
 -        // class whose last make the consumer's host-memory limit refused waits for the charge to
@@ -297,7 +298,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
              (true, _) => Pass::Quiet,
              (false, true) => Pass::Short,
              (false, false) => Pass::At(Stamp { at: clock, events }),
-@@ -4443,6 +4499,27 @@ impl Drop for Freeing<'_> {
+@@ -4615,6 +4671,27 @@ impl Drop for Freeing<'_> {
      }
  }
  
@@ -325,7 +326,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
  /// The pass of an allocation that failed for want of memory ([`allocate_retried`]), on its own
  /// thread: a take's or an execution's preprocess region's on the consumer's thread, the block-maker thread's for its makes and each
  /// class's first allocation in the device's making. It frees here, at once, what a pass of the
-@@ -4554,6 +4631,7 @@ pub(crate) fn allocate_retried(
+@@ -4732,6 +4809,7 @@ pub(crate) fn allocate_retried(
      // The device tests' gate between the failure and the pass, where they set one.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      meet(&core.pool.failed);
@@ -333,7 +334,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..257913d9d9bb7945b64b54f46d8217dd
      free_idle_inline(core);
      if !core.pool.await_frees(done) {
          return result;
-@@ -5939,49 +6017,105 @@ mod dmabuf_fit_tests {
+@@ -6225,49 +6303,105 @@ mod dmabuf_fit_tests {
      }
  
      #[test]

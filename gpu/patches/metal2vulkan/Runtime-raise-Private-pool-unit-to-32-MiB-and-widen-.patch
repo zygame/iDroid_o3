@@ -24,6 +24,7 @@ while QUIET_NANOS (1 s) still reclaims idle allocations once quiet.
 
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/counters.rs   |  7 +-
  crates/metal2vulkan-runtime/src/memory.rs     | 94 +++++++++++++++----
@@ -53,7 +54,7 @@ index 2bd3014358bcf96e270812a8cb2873a07baf0608..7c3a83873e669db9520b5546733d6ccf
              false => {
                  1 + (MAKE_LENS_MIB.iter())
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0500c2254 100644
+index 2a78a7eabf195c2dcc385798760b3175937668a8..85cbc1c7782aa6cf2479d1f9e0b86d3c4f3b42c3 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -43,6 +43,12 @@ use std::time::{Duration, Instant};
@@ -118,7 +119,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
      }
  
      /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
-@@ -2590,7 +2602,7 @@ impl Pool {
+@@ -2672,7 +2684,7 @@ impl Pool {
              if texture
                  && !state.unmapped
                  && state.shares[index].idle >= len
@@ -127,7 +128,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              {
                  fit = state.fit(class, len, align, texture, need_dmabuf);
              }
-@@ -2663,7 +2675,7 @@ impl Pool {
+@@ -2745,7 +2757,7 @@ impl Pool {
          started: u64,
          need_dmabuf: bool,
      ) -> Result<Option<Memory>, Error> {
@@ -136,7 +137,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              return Ok(None);
          }
          let texture = matches!(site, Site::TextureBlock);
-@@ -2743,6 +2755,7 @@ impl Pool {
+@@ -2825,6 +2837,7 @@ impl Pool {
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn stock_for_test(&self, class: MemoryClass, count: u64) {
          use ash::vk::Handle;
@@ -144,7 +145,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          let mut state = self.lock();
          for _ in 0..count {
              let id = allocation_number(&mut state);
-@@ -2751,9 +2764,9 @@ impl Pool {
+@@ -2833,9 +2846,9 @@ impl Pool {
                  class,
                  memory: vk::DeviceMemory::from_raw(id.0),
                  buffer: vk::Buffer::from_raw(id.0),
@@ -156,7 +157,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
-@@ -2761,7 +2774,7 @@ impl Pool {
+@@ -2843,7 +2856,7 @@ impl Pool {
                  memory_type: 0,
                  exported_dmabuf: false,
                  spilled: false,
@@ -165,7 +166,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
                  live: 0,
                  placed: 0,
                  texture: false,
-@@ -2789,7 +2802,7 @@ impl Pool {
+@@ -2871,7 +2884,7 @@ impl Pool {
          site: Site,
      ) -> Result<Memory, Error> {
          let started = make.started;
@@ -174,7 +175,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          let mut allocation =
              make_allocation(core, class, length, Some(site), make.allocation, None)?;
          let made = crate::host_time();
-@@ -3143,11 +3156,11 @@ impl Pool {
+@@ -3225,11 +3238,11 @@ impl Pool {
          let index = class.index();
          // The blocks the pool makes: some bytes at a multiple of the granule, inside a unit
          // allocation, or the whole of a long one ([`own`](Self::own)).
@@ -189,7 +190,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              }
          };
          let granular = [offset, len, alloc_len].map(|bytes| bytes.is_multiple_of(self.granule));
-@@ -3767,7 +3780,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+@@ -3901,7 +3914,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
  fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
      let started = crate::host_time();
      let id = allocation_number(&mut core.pool.lock());
@@ -198,7 +199,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          Ok(allocation) => allocation,
          Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
          Err(_) => return Err(None),
-@@ -5924,4 +5937,51 @@ mod dmabuf_fit_tests {
+@@ -6210,4 +6223,51 @@ mod dmabuf_fit_tests {
          assert_eq!(carve.allocation, AllocationId(3));
          assert!(carve.exported_dmabuf);
      }

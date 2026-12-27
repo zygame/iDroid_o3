@@ -8,6 +8,7 @@ When vkMapMemory on a non-coherent HOST_ALLOCATION_EXT import returns a distinct
 
 Upstream-Status: Pending
 Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/README.md         |   3 +-
  crates/metal2vulkan-runtime/src/device.rs     |   6 +
@@ -49,7 +50,7 @@ index 5353bf4e5d8f89a3831e6f320a537d7b93088b69..cd19f0869a52d79c2e8d62db1175072b
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..d29ad4d2e6022780da1944a8b5b054925bae3462 100644
+index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..3a8813624543ad45ae65749842a43fd220e5d565 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -101,6 +101,9 @@ pub(crate) struct Imports {
@@ -180,7 +181,7 @@ index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..d29ad4d2e6022780da1944a8b5b05492
 +    {
 +        return false;
 +    }
-+    let needs = requirements(device, probe_len, handle, false);
++    let needs = requirements(device, probe_len, handle, vk::BufferCreateFlags::empty());
 +    if needs.size > probe_len {
 +        return false;
 +    }
