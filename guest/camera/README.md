@@ -99,4 +99,14 @@ executable mapping. In Camera switch rear → front → rear. Check for both
 `guest stream connected` and `first frame sent to the guest` in
 `iDroidCamera` for each switch. Visually check the live image as well.
 The front adapter handles a silent preview stitcher after frames arrive.
-Check rear orientation on each display and camera release on exit.
+In Photo mode, switch to the front camera on the cover, then unfold and
+fold again. Check that the preview stays upright and fills the viewfinder
+without stretching. Switch back to the rear camera and check its framing
+and angle on each display. Check camera release on exit.
+
+On the measured V68 profile the front fallback delivers a 1864×1398 sample.
+Camera can size the image queue for a larger stitched output and reset its
+transform after layout. The view adapter keeps the queue's rotation and
+mirror signs and applies the extra uniform scale to the clipped preview's
+sublayers. Filling the viewfinder can crop the edges of the preview.
+The adjustment does not change the capture or recording outputs.

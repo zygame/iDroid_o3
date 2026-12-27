@@ -10,17 +10,21 @@ typedef unsigned long long DispatchTime;
 extern char _dispatch_main_q;
 extern DispatchTime dispatch_time(DispatchTime, long long);
 extern void dispatch_after_f(DispatchTime, void *, void *, void (*)(void *));
+extern const char *class_getName(Obj);
+extern Obj objc_getAssociatedObject(Obj, const void *);
+extern void objc_setAssociatedObject(Obj, const void *, Obj, Count);
 
 static Action layout, start, commit;
 static void (*rotate)(Obj, Obj, double);
-static int queued, settling;
+static int queued, settling, late;
+static char frontAngleKey, frontFitKey;
 
 static int isKind(Obj obj, const char *type) {
   Obj cls = objc_lookUpClass(type);
   return cls && has(obj, "isKindOfClass:") && SEND(signed char, Obj)(obj, SEL("isKindOfClass:"), cls);
 }
 
-static int onlyRearCamera(Obj session) {
+static int cameraPosition(Obj session) {
   Obj outputs = prop(session, "outputs");
   long outputCount = number(outputs, "count");
   if (outputCount < 1 || outputCount > 16) return 0;
@@ -29,22 +33,84 @@ static int onlyRearCamera(Obj session) {
   Obj inputs = prop(session, "inputs");
   long n = number(inputs, "count");
   if (n <= 0 || n > 6) return 0;
-  int rear = 0;
+  int position = 0;
   for (long i = 0; i < n; ++i) {
     Obj device = prop(at(inputs, i), "device");
     if (!device) continue;
     long pos = number(device, "position");
     if (pos == 0) continue;  // Optional microphone.
-    if (pos != 1 || rear) return 0;
-    rear = 1;
+    if ((pos != 1 && pos != 2) || position) return 0;
+    position = (int)pos;
   }
-  return rear;
+  return position;
 }
 
 typedef struct {
-  Obj connection;
-  int angle, remaining;
+  Obj connection, layer;
+  Rect bounds;
+  int angle, remaining, position;
 } MainPreview;
+
+typedef struct { double x, y; } Point;
+
+// On V68 the slot carries a 1864 x 1398 frame even when AVFoundation
+// calculates its scale for a larger stitched image. Read the actual scale
+// after rotation. The controls are outside this clipped preview layer.
+static double frontZoom(const MainPreview *p) {
+  if (p->position != 2 || flag(p->layer, "masksToBounds") != 1) return 1;
+  Obj sub = prop(p->layer, "sublayers"), slot = 0;
+  long n = number(sub, "count");
+  if (n < 1 || n > 16) return 1;
+  for (long i = 0; i < n; ++i) {
+    Obj child = at(sub, i), contents = prop(child, "contents");
+    if (!contents) continue;  // gradient overlays
+    if (slot || strcmp(class_getName(object_getClass(contents)), "CASlotProxy")) return 1;
+    slot = child;
+  }
+  if (!slot || !has(slot, "affineTransform") || !has(slot, "position") || !has(slot, "bounds") ||
+      !equal(prop(slot, "contentsGravity"), string("center"))) return 1;
+  Point center = SEND(Point)(slot, SEL("position"));
+  Rect bounds = SEND(Rect)(slot, SEL("bounds"));
+  if (!(bounds.w == 0 && bounds.h == 0 &&
+        duoMagnitude(center.x - p->bounds.x - p->bounds.w / 2) < 1 &&
+        duoMagnitude(center.y - p->bounds.y - p->bounds.h / 2) < 1)) return 1;
+  return duoPreviewZoom(p->bounds.w, p->bounds.h, SEND(DuoAffine)(slot, SEL("affineTransform")));
+}
+
+// The slot's affineTransform is rewritten by Camera. Apply the ratio to
+// its parent instead. Never multiply a previous fit or overwrite a native
+// nonidentity transform on a reused layer.
+static void fitPreview(const MainPreview *p) {
+  Obj layer = p->layer;
+  Obj data = objc_getAssociatedObject(layer, &frontFitKey);
+  if (!data && p->position != 2) return;
+  if (!has(layer, "sublayerTransform") || !has(layer, "setSublayerTransform:")) return;
+  double *installed = prop(data, "mutableBytes");
+  DuoLayerMatrix current = SEND(DuoLayerMatrix)(layer, SEL("sublayerTransform"));
+  int ours = installed && duoIsZoom(current, *installed);
+  if (!ours && !duoIsZoom(current, 1)) {
+    if (data) objc_setAssociatedObject(layer, &frontFitKey, 0, 1);
+    return;
+  }
+  double scale = frontZoom(p);
+  if (scale > 1) {
+    if (!installed) {
+      data = SEND(Obj, Count)(objc_lookUpClass("NSMutableData"), SEL("dataWithLength:"), sizeof(double));
+      installed = prop(data, "mutableBytes");
+      if (!installed) return;
+      objc_setAssociatedObject(layer, &frontFitKey, data, 1);
+    }
+    *installed = scale;
+  } else if (data) {
+    objc_setAssociatedObject(layer, &frontFitKey, 0, 1);
+  }
+  if (duoIsZoom(current, scale)) return;
+  Obj transaction = objc_lookUpClass("CATransaction");
+  SEND(void)(transaction, SEL("begin"));
+  SEND(void, signed char)(transaction, SEL("setDisableActions:"), 1);
+  SEND(void, DuoLayerMatrix)(layer, SEL("setSublayerTransform:"), duoZoom(scale));
+  SEND(void)(transaction, SEL("commit"));
+}
 
 // Ignore hidden, thumbnail and transition layers. In an ambiguous scene
 // wait for the next layout instead of changing an arbitrary connection.
@@ -58,8 +124,11 @@ static int findLayer(Obj layer, int depth, MainPreview *p) {
     if (angle && flag(layer, "isPreviewing") == 1 && flag(session, "isRunning") == 1 &&
         flag(session, "isInterrupted") == 0 && flag(connection, "isActive") == 1 &&
         flag(connection, "isEnabled") == 1) {
-      if (p->connection || !onlyRearCamera(session)) return 0;
+      if (p->connection) return 0;
+      p->position = cameraPosition(session);
       p->connection = connection;
+      p->layer = layer;
+      p->bounds = bounds;
       p->angle = angle;
     }
     return 1;
@@ -91,7 +160,7 @@ static void adjust(void) {
   Obj device = objc_lookUpClass("AVCaptureDevice");
   if (!has(device, "authorizationStatusForMediaType:") ||
       SEND(long, Obj)(device, SEL("authorizationStatusForMediaType:"), string("vide")) != 3) return;
-  MainPreview p = {0, 0, 1024};
+  MainPreview p = {.remaining = 1024};
   Obj windows = prop(app, "windows");
   if (number(windows, "count") > 0) {
     if (!findWindow(windows, &p)) return;
@@ -105,23 +174,40 @@ static void adjust(void) {
     }
   }
   Obj c = p.connection;
+  if (c) fitPreview(&p);
+  if (!p.position) return;
   if (!c || !has(c, "videoRotationAngle") || !has(c, "isVideoRotationAngleSupported:") ||
       !has(c, "setVideoRotationAngle:")) return;
   double current = SEND(double)(c, SEL("videoRotationAngle"));
-  if (current >= 0 && current < 360 && current != p.angle &&
-      SEND(signed char, double)(c, SEL("isVideoRotationAngleSupported:"), (double)p.angle))
-    SEND(void, double)(c, SEL("setVideoRotationAngle:"), (double)p.angle);
+  Obj previous = objc_getAssociatedObject(c, &frontAngleKey);
+  if (p.position == 2) {
+    p.angle = duoFrontAngle(current, number(previous, "integerValue"));
+    if (p.angle < 0) return;
+  } else if (previous) {
+    objc_setAssociatedObject(c, &frontAngleKey, 0, 1);
+  }
+  if (!(current >= 0 && current < 360) || current == p.angle ||
+      !SEND(signed char, double)(c, SEL("isVideoRotationAngleSupported:"), (double)p.angle)) return;
+  if (p.position == 2) {
+    // Keep only the applied angle on this preview connection. No session,
+    // pixel buffer, mirror setting or capture output is retained or changed.
+    Obj target = SEND(Obj, long)(objc_lookUpClass("NSNumber"), SEL("numberWithInteger:"), (long)p.angle);
+    if (!target) return;
+    objc_setAssociatedObject(c, &frontAngleKey, target, 1);  // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+  }
+  SEND(void, double)(c, SEL("setVideoRotationAngle:"), (double)p.angle);
 }
 
 static void apply(void *slot) {
   Obj pool = objc_autoreleasePoolPush();
+  // A rotation during adjust() can schedule one check of the new slot axes.
+  __atomic_store_n((int *)slot, 0, __ATOMIC_RELEASE);
   adjust();
   objc_autoreleasePoolPop(pool);
-  __atomic_store_n((int *)slot, 0, __ATOMIC_RELEASE);
 }
 
 // Coalesce rapid layout changes. The session can start before its first
-// preview, so take one trailing look after start or reconfiguration. Both
+// preview, so take two trailing looks after start or reconfiguration. All
 // callbacks rediscover the current connection; none retains a former lens.
 static void changed(void) {
   if (!__atomic_exchange_n(&queued, 1, __ATOMIC_ACQ_REL))
@@ -131,6 +217,8 @@ static void sessionChanged(void) {
   changed();
   if (!__atomic_exchange_n(&settling, 1, __ATOMIC_ACQ_REL))
     dispatch_after_f(dispatch_time(0, 650000000LL), &_dispatch_main_q, &settling, apply);
+  if (!__atomic_exchange_n(&late, 1, __ATOMIC_ACQ_REL))
+    dispatch_after_f(dispatch_time(0, 1600000000LL), &_dispatch_main_q, &late, apply);
 }
 
 static void didLayout(Obj self, Obj cmd) { layout(self, cmd); changed(); }

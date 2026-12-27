@@ -41,7 +41,7 @@ static int frontPreview(Obj sample, double *seconds) {
   Obj format = formatOf(sample);
   if (!format || mediaOf(format) != 0x76696465 || subtypeOf(format) != 0x34323066) return 0; // vide / 420f
   Dimensions d = dimensionsOf(format);
-  if (d.w != 1864 || d.h != 1398) return 0;
+  if (d.w != duoFrontWidth || d.h != duoFrontHeight) return 0;
   MediaTime time = timeOf(sample);
   if (!(time.flags & 1) || (time.flags & 28) || time.scale <= 0 || time.value < 0) return 0;
   *seconds = (double)time.value / time.scale;
