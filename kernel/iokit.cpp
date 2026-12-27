@@ -3416,6 +3416,7 @@ void* show_swaps(void*) {
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
+    home_cores::SwapPlacement placement(1);
     const bool composed = Composer::composes(swap);
     bool copied = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
@@ -7739,6 +7740,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (cd_page) cd_tick(CD_BEGIN, frames_now_ns());
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
+          home_cores::SwapPlacement placement(0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
           static thread_local bool frame_thread = false;

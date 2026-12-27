@@ -25,7 +25,7 @@ public class Context {
             test = Path(tmp) / 'Check.java'
             test.write_text("""
 package dev.foldora.o3;
-class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d, duo_cadence_e; } }
+class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d, duo_cadence_e, duo_cadence_f; } }
 class DisplayLink {
     static boolean LOADED;
     static boolean beginCadence(String path, int n) { return false; }
@@ -36,10 +36,11 @@ class WatchSettings {
 }
 class Check {
     public static void main(String[] args) {
+        assert DuoCadence.F.ordinal() == 5;
         assert DuoCadence.E.ordinal() == 4;
         assert DuoCadence.D.ordinal() == 3;
         String gpu = PipelineSummary.read(new java.io.File(args[0]), 4096);
-        assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1}");
+        assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1} format542_lines=1 widget_refusals=1");
         WatchSettings.pick = "unknown";
         assert DuoCadence.selected(null) == DuoCadence.A;
         for (DuoCadence trial : DuoCadence.values()) {
@@ -63,6 +64,8 @@ class Check {
                             ROOT / 'app/src/dev/foldora/o3/DuoCadence.java'], check=True)
             log = Path(tmp) / 'gpu-host.log'
             log.write_text('driver ended vkCreateGraphicsPipelines with signal 11: error\n'
+                           'attachment format 542); refused (rt-refused-translation)\n'
+                           'pipeline refused: client 100 WidgetRenderer_\n'
                            'metal2vulkan: pipeline not made: modules [address] colors [91, 97] depth 0\n')
             subprocess.run(['java', '-ea', '-cp', tmp, 'dev.foldora.o3.Check', log], check=True)
 
@@ -131,6 +134,18 @@ int main(int argc, char** argv) {
   cd_tick(CD_BEGIN, 79000000);
   assert(inner->gap[CD_BEGIN].count == 1 && !drag->gap[CD_BEGIN].count);
   cd_write(&cd_page->trial, CD_DRAG_LIMIT);
+  cd_tick(CD_GLASS, 80000000);
+  cd_motion(300000000, 1, 120);
+  cd_motion(1060000000, 1, 120);
+  cd_tick(CD_GLASS, 1100000000);
+  assert(inner->stalls[0] == 1 && inner->stalls[3] == 1);
+  assert(inner->overlap == 110000000 && inner->longest == 1020000000);
+  cd_tick(CD_GLASS, 3100000000);
+  assert(inner->stalls[0] == 1); // idle gap
+  cd_motion(4000000000, 1, 120);
+  cd_motion(4210000000, 1, 120);
+  cd_tick(CD_GLASS, 4250000000);
+  assert(inner->stalls[0] == 2 && inner->stalls[1] == 1);
   cd_write(&cd_page->kernel_hz, 90);
   assert(!cd_limit_drag(drag));
 }

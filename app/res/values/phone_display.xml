@@ -34,8 +34,7 @@
     <string name="duo_cadence_c">C · Earlier release at 120 → 90 Hz</string>
     <string name="duo_cadence_d">D · Shorter drag queue at 120 Hz</string>
     <string name="duo_cadence_e">E · Prefer fast cores for backboardd during touch</string>
-    <string name="duo_inner85">Duo inner display at 85% (experimental)</string>
-    <string name="duo_inner85_detail">Restart with automatic refresh for 1707×2424. Sharpness, layout and touch may change. Disable and restart to restore native size.</string>
+    <string name="duo_cadence_f">F · E plus fast cores for inner display swaps</string>
     <string name="duo_cadence_help">Requires automatic refresh and a normal Duo GPU boot. Restart Duo after changing the selection. C advances queued releases during swipes by up to 2.78 ms. D targets at most one extra refresh while dragging at 120 Hz. Choose A to restore the original timing.</string>
     <string name="duo_vote">Renew the Duo refresh request</string>
     <string name="duo_vote_detail">With automatic refresh, request the selected rate again on resume and when switching screens. This may briefly interrupt the picture.</string>

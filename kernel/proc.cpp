@@ -1618,7 +1618,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
+  const bool boost_backboard = cd_page && (cd_read(&cd_page->trial) == CD_BACKBOARD ||
+                                            cd_read(&cd_page->trial) == CD_COMPOSITOR) &&
                                (!strcmp(resolved, "/usr/libexec/backboardd") ||
                                 !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"));
   if (home_cores::until && home_cores::needs_watcher(boost_backboard ||

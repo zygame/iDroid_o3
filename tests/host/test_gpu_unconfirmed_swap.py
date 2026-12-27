@@ -147,6 +147,8 @@ HOST_SETUP = r"""
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
 constexpr unsigned kHiddenPresentWaitMs=100;
 static unsigned posts=0,shows=0;
+static void* cd_page=nullptr;
+static uint64_t record_now_ns(){return 0;}
 struct FrameTrace{};
 struct PresentStage{
  explicit PresentStage(FrameTrace*){}
@@ -198,7 +200,7 @@ def host_program(source):
     # Real lifecycle/pacing/publishing prefix, before copy-wait/reporting machinery.
     end = method.index('    const uint64_t seqno = stage.posted(post_present(surface, signal));')
     prefix = method[:end]
-    prefix += ('    stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
+    prefix += ('    (void)acquired; stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
                '    (void)signal;\n    return kIOReturnSuccess;\n  }\n')
     return HOST_SETUP + prefix + HOST_TESTS
 

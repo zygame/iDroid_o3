@@ -114,6 +114,33 @@ struct Placement {
   }
 };
 
+// F: keep placement local to the calling thread and the current swap.
+// No saved TID survives the call. The process main thread already has a watcher.
+class SwapPlacement {
+ public:
+  explicit SwapPlacement(unsigned role) {
+    if (!cd_page || cd_read(&cd_page->trial) != CD_COMPOSITOR || !until ||
+        !remaining(until->load(), now_ms()) || cd_read(&cd_page->capped) ||
+        gettid() == getpid() || !cd_read(&cd_page->inner)) return;
+    if (!sched_getaffinity(0, sizeof saved_, &saved_) &&
+        choose(cpu_topo::info(), saved_, &fast_) && !sched_setaffinity(0, sizeof fast_, &fast_)) {
+      active_ = true;
+      cd_add(&cd_page->boosted[role], 1);
+    }
+  }
+  ~SwapPlacement() {
+    if (!active_) return;
+    cpu_set_t current;
+    if (!sched_getaffinity(0, sizeof current, &current) && !CPU_EQUAL(&current, &fast_)) return;
+    if (sched_setaffinity(0, sizeof saved_, &saved_)) logf("swap affinity restore failed: %d", errno);
+  }
+  SwapPlacement(const SwapPlacement&) = delete;
+  SwapPlacement& operator=(const SwapPlacement&) = delete;
+ private:
+  bool active_ = false;
+  cpu_set_t saved_, fast_;
+};
+
 // Process lifetime, like the watcher. An exec in the same Linux process can
 // leave host threads running, so disable the old placement on an image change.
 inline std::atomic<Placement*> owner;

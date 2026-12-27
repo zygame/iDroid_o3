@@ -807,6 +807,8 @@ class Host {
           }
           if (shown_surface_) post_present(0);
           rp.result = display_out_->resize(w, h) ? kIOReturnSuccess : kIOReturnInternalError;
+          first_after_resize_ = cd_page && rp.result == kIOReturnSuccess;
+          if (first_after_resize_) cd_add(&cd_page->resized, 1);
           break;
         }
         case gpulink::kShown: {
@@ -4095,7 +4097,9 @@ class Host {
       if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
     }
     if (g_frame_hint) frame_hint_.notify_resume();
+    const uint64_t entering = cd_page && since_ns ? record_now_ns() : 0;
     std::unique_lock<std::mutex> hold(present_lock_);
+    const uint64_t acquired = entering ? record_now_ns() : 0;
     PresentStage stage(frame);
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
@@ -4105,9 +4109,16 @@ class Host {
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    const int drawn_ms = present_drawn_ms_ + render_ms;
+    const uint64_t posted = entering ? record_now_ns() : 0;
+    // A new reader may still be rebuilding its swapchain. Only its first
+    // present gets one extra default wait. Preserve explicit driver budgets.
+    const bool rebuilding = first_after_resize_ && present_drawn_ms_ == kPresentDrawnMs;
+    first_after_resize_ = false;
+    const int normal_ms = present_drawn_ms_ + render_ms;
+    const int drawn_ms = normal_ms + (rebuilding ? kPresentDrawnMs : 0);
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
                            [&] { return pending->second != CopyState::kPending; });
+    const uint64_t notified = entering ? record_now_ns() : 0;
     const CopyState state = pending->second;
     if (frame) {
       frame->mark(FrameTrace::Notified);
@@ -4144,7 +4155,16 @@ class Host {
         (void)write(placement_fd_, &request, sizeof request);
       }
     }
-    if (cd_page && drawn && actual_ns) cd_delay(CD_PICTURE, since_ns, now);
+    if (entering) {
+      if (drawn && actual_ns) cd_delay(CD_PICTURE, since_ns, now);
+      cd_delay(CD_PRELOCK, since_ns, entering);
+      cd_delay(CD_LOCK, entering, acquired);
+      cd_delay(CD_POST, acquired, posted);
+      cd_delay(CD_DRAW, posted, notified);
+      if (rebuilding && !drawn) cd_add(&cd_page->missed_draw, 1);
+      if (rebuilding && drawn && notified - posted > uint64_t(normal_ms) * 1000000)
+        cd_add(&cd_page->late_draw, 1);
+    }
     if (actual_ns && period_ns && g_frame_hint)
       frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
     return kIOReturnSuccess;
@@ -4366,6 +4386,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 100;  // paces backgrounded-app presents to ~10 Hz while bounding evented iOS surface bursts well below 1024 MiB surface RAM
+  bool first_after_resize_ = false;  // present_lock_
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say, g_guest_work_hint};

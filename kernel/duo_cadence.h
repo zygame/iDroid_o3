@@ -11,8 +11,9 @@
 #include <unistd.h>
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
-enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED, CD_DELAYS };
-enum { CD_WINDOWS = 16, CD_RATES = 4, CD_MAGIC = 0x43443136, CD_DRAG_LIMIT = 3, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
+       CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_DELAYS };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443137, CD_DRAG_LIMIT = 3, CD_BACKBOARD = 4, CD_COMPOSITOR = 5, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -22,10 +23,12 @@ struct CdMetric {
 struct CdBucket {
   struct CdMetric gap[CD_STAGES], delay[CD_DELAYS];
   uint64_t skips, admissions, advanced;
+  uint64_t stalls[4], longest, overlap;
   uint64_t depth[4], shortened, untimed;
 };
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
+  uint64_t boosted[2], resized, late_draw, missed_draw;
   uint64_t latest, inner, backboard, placements;
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];
@@ -116,6 +119,38 @@ static inline void cd_record(struct CdMetric* m, uint64_t delta) {
   if (delta > 33333333) cd_add(&m->over33, 1);
 }
 
+// App only, under interval_lock. Count a completed glass gap once per
+// affected bucket even if it spans multiple gestures. The overlap counter
+// excludes idle portions. Never count the wait before the first touch.
+static inline void cd_stall(uint64_t prev, uint64_t now) {
+  if (!prev || now <= prev || now - prev <= 100000000) return;
+  const uint64_t limits[] = {100000000, 250000000, 500000000, 1000000000};
+  uint64_t age[CD_BUCKETS] = {0}, last[CD_BUCKETS] = {0};
+  uint64_t latest = cd_read(&cd_page->latest);
+  for (unsigned n = 0; n < CD_WINDOWS && n < latest; ++n) {
+    const struct CdWindow* w = &cd_page->window[(latest - n) % CD_WINDOWS];
+    uint64_t start = cd_read(&w->start), end = cd_read(&w->end), i = cd_read(&w->bucket);
+    if (end <= prev) break;
+    if (start >= now || i >= CD_BUCKETS) continue;
+    if (start < prev) start = prev;
+    if (end > now) end = now;
+    if (end <= start) continue;
+    struct CdBucket* b = &cd_page->bucket[i];
+    cd_add(&b->overlap, end - start);
+    // Exclude idle time after the last gesture, too. Keep the span
+    // between successive attempts during a single unbroken freeze.
+    if (!last[i]) last[i] = end;
+    age[i] = last[i] - start;
+  }
+  for (unsigned i = 0; i < CD_BUCKETS; ++i) {
+    if (!age[i]) continue;
+    struct CdBucket* b = &cd_page->bucket[i];
+    for (unsigned j = 0; j < 4; ++j)
+      if (age[i] > limits[j]) cd_add(&b->stalls[j], 1);
+    if (age[i] > cd_read(&b->longest)) cd_write(&b->longest, age[i]);
+  }
+}
+
 static inline void cd_tick(int stage, uint64_t now) {
   if (!cd_page || !now) return;
   uint64_t* last = &cd_page->last[stage];
@@ -123,6 +158,7 @@ static inline void cd_tick(int stage, uint64_t now) {
   // Do not count duplicate glass times, reversed timestamps or racing producers.
   if (prev >= now || !__atomic_compare_exchange_n(last, &prev, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
     return;
+  if (stage == CD_GLASS) cd_stall(prev, now);
   struct CdBucket* b = cd_at(prev, now);
   if (b) cd_record(&b->gap[stage], now - prev);
 }

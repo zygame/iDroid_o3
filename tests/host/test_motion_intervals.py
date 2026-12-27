@@ -52,9 +52,11 @@ int main(void) {
   assert(page.bucket[CD_RATES + cd_rate(120)].gap[CD_GLASS].ns == 30*ms);
   assert(page.bucket[CD_RATES + cd_rate(120)].gap[CD_GLASS].count == 1);
   for (int i = 0; i < 25; ++i) note_motion((400+50*i)*ms, 1);
-  assert(!cd_at(10*ms, 11*ms));
+  assert(cd_at(10*ms, 11*ms) == &page.bucket[cd_rate(90)]);
   assert(!cd_at(1599*ms, 1601*ms));
   assert(cd_at(1601*ms, 1602*ms) == &page.bucket[cd_rate(120)]);
+  for (int i = 25; i < CD_WINDOWS; ++i) note_motion((400+50*i)*ms, 1);
+  assert(!cd_at(10*ms, 11*ms));
 }
 '''
             subprocess.run(['cc', '-I', str(src_root), '-std=gnu11', '-pthread', '-x', 'c', '-', '-o', binary],

@@ -1739,10 +1739,6 @@ public final class SettingsActivity extends Activity {
                             render();
                         });
                     });
-            ui.switchRow(rate, getString(R.string.duo_inner85), getString(R.string.duo_inner85_detail),
-                    WatchSettings.flag(this, DuoCadence.SCALE, false),
-                    (button, checked) -> getSharedPreferences("panel", MODE_PRIVATE).edit()
-                            .putBoolean(DuoCadence.SCALE, checked).apply());
             ui.switchRow(rate, getString(R.string.duo_vote), getString(R.string.duo_vote_detail),
                     WatchSettings.flag(this, DuoCadence.VOTE, false),
                     (button, checked) -> getSharedPreferences("panel", MODE_PRIVATE).edit()
