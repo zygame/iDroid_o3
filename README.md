@@ -2,13 +2,19 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
-## 1529 之后的上游同步（源码）
+## O3 1530 · 桌面调度、Duo 相机加载与 GPU 呈现
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1530-o3`。沿用 1529 的签名和安装 ID，可直接覆盖升级。
+
+优先复测连续拖动和取消、内外屏反复切换、相机首帧和视频播放。A、E 两种模式均保留。此版包含 GPU 呈现路径变更，帧率和功耗需在相同模式下对比。
+
+### 上游同步
 
 本次合并 [上游 78 个提交](https://github.com/tiann/iDroid/compare/61fc6a95...c265f1a5)。保留 Foldora O3 的安装 ID `dev.idroid.o3`、Java 包 `dev.foldora.o3`、Duo 双屏切换和滑动调度。
 
 - **显示与 GPU**　引入有序共享内存调用、独立呈现队列、AHardwareBuffer 直出和共享显存池。折叠换屏后按新窗口尺寸创建缓冲区。O3 独立显存块和共享池仍通过套接字接收 dma-buf 文件描述符。
 - **启动与内存**　合入应用冷启动预读、ADPF 提示和前台恢复预热。后台回收采用上游按内存与交换空间压力分级的策略，保留 O3 的进程优先级设置。
-- **设备与应用**　合入相机闪光灯、按需定位、音轨音量设置失败后重连、AirDrop 转接 Android 快速分享等改动。Duo 铰链事件和切屏操作使用协议预留编号，避免与定位、GPU 单向调用冲突。新增的客体组件需要随新包一起构建。
+- **设备与应用**　合入相机闪光灯、按需定位、音轨音量设置失败后重连、AirDrop 转接 Android 快速分享等改动。Duo 铰链事件和切屏操作使用协议预留编号，避免与定位、GPU 单向调用冲突。iOS 和 macOS 客体预构建组件取自上游 beta（`fb7fa163`），包含 AirDrop 和定位服务。
 - **验证范围**　上述改动仍需真机验证。上游 [#2892](https://github.com/tiann/iDroid/pull/2892)（TangYuanqing）已在此前的历史中，其视频补丁针对普通 iPhone 固件。未将该补丁的地址套用到 Duo `24B91034`，B 站绿屏仍待验证。
 
 <details>
@@ -38,7 +44,7 @@
 
 </details>
 
-## 1529 之后的 Duo 修复（源码）
+### Duo 修复
 
 感谢 [@Huang-LM](https://github.com/Huang-LM) 提交的两项修复。
 
