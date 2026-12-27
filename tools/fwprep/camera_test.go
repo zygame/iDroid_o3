@@ -115,6 +115,9 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if string(read(filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"))) != "updated" {
 		t.Fatal("provider was not upgraded")
 	}
+	if _, err := os.Stat(filepath.Join(root, duoCameraProvider)); !os.IsNotExist(err) {
+		t.Fatal("a D27 root must not get the Duo-only provider")
+	}
 	var got map[string]any
 	if _, err := plist.Unmarshal(read(profilePath), &got); err != nil {
 		t.Fatal(err)
@@ -787,8 +790,17 @@ func TestCameraDuoProfileAmongCandidates(t *testing.T) {
 		if err := os.WriteFile(d27, []byte("old D27 copy, not a plist"), 0644); err != nil {
 			t.Fatal(err)
 		}
+		want := []byte(fmt.Sprintf("provider revision %d", boot))
+		if err := os.WriteFile(module, want, 0644); err != nil {
+			t.Fatal(err)
+		}
 		if err := cameraCmd([]string{root, module, caps}); err != nil {
 			t.Fatalf("boot %d: %v", boot, err)
+		}
+		for _, path := range []string{"System/Library/MediaCapture/ISP.mediacapture", duoCameraProvider} {
+			if !bytes.Equal(read(filepath.Join(root, path)), want) {
+				t.Fatalf("boot %d: %s provider differs from current module", boot, path)
+			}
 		}
 		if !bytes.Equal(read(v68+".idroid-original"), v68Original) {
 			t.Fatalf("boot %d: the V68 original was not kept", boot)
@@ -996,6 +1008,7 @@ func TestCameraZeroMatchKeepsPreviousConfig(t *testing.T) {
 		board:                              "previous configured V68 profile",
 		filepath.Join(root, cameraProfile): "previous D27 copy",
 		filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture"): "previous provider",
+		filepath.Join(root, duoCameraProvider):                              "previous Duo provider",
 	}
 	for path, contents := range previous {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

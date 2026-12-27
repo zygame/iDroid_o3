@@ -63,6 +63,7 @@
 #include "wifi.h"
 #include "darwin.h"
 #include "download.h"
+#include "duo_camera.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
@@ -143,13 +144,14 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 // and a launchd daemon's stderr goes to /dev/null besides. The syscalls
 // can: an open of the provider, an executable mmap of it, and its close are
 // dyld accepting the slice; an open and close with no executable mmap is
-// dyld refusing it; no open at all is a hang before the factory is reached.
+// dyld refusing it. On V68 a cached provider can also be returned without
+// opening the on-disk file, so count the private provider path as well.
 // cameracaptured's stdout/stderr writes are kept too (capped), since the old
 // binary does say "camera-provider create %d" and dyld says why it refused.
 bool is_cameracaptured() { return !strcmp(g_exe_path, "/usr/libexec/cameracaptured"); }
 
 bool provider_path(const char* p) {
-  return p && std::string_view(p).ends_with("/System/Library/MediaCapture/ISP.mediacapture");
+  return p && duo_camera::provider_path(p);
 }
 
 bool camera_interesting_path(const char* p) {

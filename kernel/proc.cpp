@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "duo_camera.h"
 #include "diskimage.h"
 #include "cred.h"
 #include "cpu_topo.h"
@@ -605,6 +606,18 @@ int guest_env(const char* gpath, const char** out) {
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;
+  }
+  // Match the camera service's GPU gate in iokit.cpp. Keep explicit
+  // developer overrides, non-Duo roots and unprepared boots untouched.
+  if (!strcmp(gpath, duo_camera::kDaemon)) {
+    const auto& model = identity::get();
+    const bool capture = gpu::has_host() && !gpu::kept_from("cameracaptured");
+    char host[path::kMax];
+    if (duo_camera::eligible(gpath, model.machine, model.os_build, capture, out, n) &&
+        path::resolve(duo_camera::kProvider, true, host) == 0 && access(host, R_OK) == 0) {
+      out[n++] = duo_camera::kEnvironment;
+      logf("ikernel: camera Duo provider requested from %s", duo_camera::kProvider);
+    }
   }
   // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
   // stock choice where there is one, and is told where the panel has its camera hole. Respect
