@@ -179,6 +179,22 @@ if [ -f build/camera/ISP.mediacapture ]; then
   mkdir -p "$O/assets/camera"
   cp build/camera/ISP.mediacapture "$O/assets/camera/"
   (cd "$O" && zip -q base.apk assets/camera/ISP.mediacapture)
+  # A prebuilt upstream guest bundle has the ISP and CameraZoom but no
+  # Foldora adapters. Build the pair together, never mix different versions.
+  duo="$O/assets/duo-camera"
+  mkdir -p "$duo"
+  if [ -s build/camera/idroid-duo-preview.dylib ] && [ -s build/camera/idroid-duo-camera-view.dylib ]; then
+    cp build/camera/idroid-duo-preview.dylib build/camera/idroid-duo-camera-view.dylib "$duo/"
+  elif command -v go >/dev/null; then
+    py=python3
+    if ! "$py" -V >/dev/null 2>&1; then py=python; fi
+    "$py" scripts/build-duo-camera.py --ndk "$NDK" --out "$duo"
+  fi
+  if [ -s "$duo/idroid-duo-preview.dylib" ] && [ -s "$duo/idroid-duo-camera-view.dylib" ]; then
+    (cd "$O" && zip -q base.apk assets/duo-camera/*.dylib)
+  else
+    echo "build-apk.sh: no Duo camera adapters: run scripts/build-camera.sh or install Go"
+  fi
 else
   echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
 fi

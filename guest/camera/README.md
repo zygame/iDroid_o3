@@ -73,3 +73,30 @@ Timed ramps step exponentially on a dedicated background queue and honor cancell
 With the phone stationary, switch Video from 720p to 4K and back at
 30 fps. Check both the framing and the zoom label at 1×, then repeat
 at a manually selected zoom. Changing frame rate should also preserve zoom.
+
+## Duo preview on Xiaomi 18 Fold
+
+On lhasa with V68 / 24B91034, a working ISP can publish two rear devices
+without Camera ever connecting to a video stream. The front video presets
+live in separate board files. For the measured 4096×3072 rear and 2304×1728
+front inventory, fwprep validates one of those files and publishes the two
+1920×1440 preview streams, 5 and 7. The reduced profile omits the dedicated
+ultra-wide stream, multi-camera modes, 4K, flash, torch and autofocus flags.
+Camera2's saved inventory is unchanged.
+
+Rebuild ikernel and the APK (including fwprep). With Xcode, run
+`scripts/build-camera.sh` before packaging. When using a prebuilt ISP and
+CameraZoom, `scripts/build-apk.sh` builds the missing pair with Python 3, Go
+and NDK 29. Custom packagers can run
+`python3 scripts/build-duo-camera.py --ndk "$ANDROID_NDK"` and include
+`build/camera/idroid-duo-{preview,camera-view}.dylib` under `assets/duo-camera/`.
+Keep the ISP in `assets/camera/` and CameraZoom in `assets/daemons/`.
+
+Test a normal GPU boot with camera enabled and no custom arguments.
+Check `fwprep-camera.log` for fresh inventory and streams 5 and 7, then
+`ikernel.log` for the private provider request with `preview=1` and an
+executable mapping. In Camera switch rear → front → rear. Check for both
+`guest stream connected` and `first frame sent to the guest` in
+`iDroidCamera` for each switch. Visually check the live image as well.
+The front adapter handles a silent preview stitcher after frames arrive.
+Check rear orientation on each display and camera release on exit.

@@ -57,6 +57,7 @@ type cameraProfileChoice struct {
 	reason     string   // what named this board
 	candidates []string // every board directory carrying a profile, D27 included
 	identity   string   // the root identity's machine/board/target_type, or why none
+	duoPreview bool     // the measured iPhone Duo firmware, never inferred from a directory alone
 }
 
 // The boards a machine's CMCapture profile is known to live under, where the
@@ -113,6 +114,8 @@ func selectCameraProfile(root string) (cameraProfileChoice, error) {
 		}
 		choice.identity = fmt.Sprintf("machine=%s board=%s target_type=%s",
 			identity["machine"], identity["board"], identity["target_type"])
+		choice.duoPreview = identity["machine"] == "iPhone19,4" && identity["os_build"] == "24B91034" &&
+			strings.EqualFold(identity["target_type"], "V68")
 	} else if !os.IsNotExist(err) {
 		choice.identity = "unreadable: " + err.Error()
 	}
@@ -170,15 +173,9 @@ const ultraWideCamera = "Back Ultra Wide Camera"
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
-// Deliberately not mapped onto "Front Camera": V68's "Front Ultra Wide
-// Metadata Camera" (and its Reno variant). The name says metadata, not
-// capture, and nothing yet shows it carries session presets, a Fig format
-// or a front port type of its own; the provider would accept any device
-// fwprep stamps stream 7 / PortTypeFront with one synthesized Fig format,
-// so provider acceptance is no evidence CMCapture would open it as the
-// front camera. It stays unmapped (and logged with its preset/Fig counts)
-// until a profile dump shows capture fields; the back lenses configure
-// without it meanwhile.
+// The Duo's front devices reference separate board profiles. Only video
+// devices with matching base files may supply the generic Camera2 front
+// stream. Metadata and composite devices are never candidates.
 
 var cameraLensKinds = map[string]struct {
 	stream int
@@ -270,7 +267,12 @@ func cameraCmd(args []string) error {
 		cameraLogf("configuring from %s (%d bytes), not from a configured copy",
 			rel(original), len(source))
 	}
-	profile, err := configureCameraProfile(source, lenses, withMic)
+	var duoDir string
+	host := os.Getenv("IDROID_CAMERA_DEVICE")
+	if choice.board == "V68" && choice.duoPreview {
+		duoDir = filepath.Dir(choice.path)
+	}
+	profile, err := configureCameraProfileAt(source, lenses, withMic, duoDir, host)
 	if err != nil {
 		cameraLogf("configuring the %s profile failed: %v", choice.board, err)
 		return err
@@ -544,6 +546,10 @@ func verifyCameraServices(path string) error {
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
+	return configureCameraProfileAt(source, lenses, withMic, "", "")
+}
+
+func configureCameraProfileAt(source []byte, lenses map[string]cameraLens, withMic bool, duoDir, host string) ([]byte, error) {
 	var profile map[string]any
 	if _, err := plist.Unmarshal(source, &profile); err != nil {
 		return nil, err
@@ -563,6 +569,14 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 	}
 	cameraLogf("profile carries %d devices: %s", len(devices), strings.Join(carried, ", "))
+	duoBasic := false
+	if duoDir != "" && useDuoBasicCamera(host, lenses, devices) {
+		if candidate := duoFrontCamera(duoDir, devices); candidate != nil {
+			devices = append(devices, candidate)
+			duoBasic = true
+			cameraLogf("Duo preview: one rear and one front stream at %dx%d", duoSensorWidth, duoSensorHeight)
+		}
+	}
 	var active []any
 	var streams []string
 	var configured []string
@@ -604,6 +618,13 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			delete(device, "GeometricDistortionCorrectionExpandsImageDimensions")
 		}
 		lens, ok := lenses[name]
+		if duoBasic && ok {
+			if name == ultraWideCamera {
+				skipped[name] = "Duo single rear stream"
+				continue
+			}
+			lens.Width, lens.Height = duoSensorWidth, duoSensorHeight
+		}
 		if !ok || seen[name] {
 			// Why this device makes no stream: the microphone is kept apart
 			// below, a name profileLensName does not know is unmapped, a mapped
@@ -702,7 +723,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 		// ARKit world tracking selects a 4:3 MultiCam-capable back-camera format
 		// (1920x1440 or 1440x1080 at 30 fps) from AVCaptureDeviceFormats.
-		if name == "Back Camera" {
+		if name == "Back Camera" && !duoBasic {
 			for _, size := range [][2]int{{1920, 1440}, {1440, 1080}} {
 				w, h := size[0], size[1]
 				if lens.Width < w || lens.Height < h {
@@ -744,6 +765,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port
+		if duoBasic {
+			device = basicDuoDevice(name, device, presets)
+		}
 		active = append(active, device)
 		configured = append(configured, name)
 		delete(skipped, name)
@@ -800,6 +824,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	// Camera2 NV12 passthrough never uses, so cameracaptured fits alongside iOS on 8 GB
 	// phones without pinning hundreds of megabytes or prewarming unused compute shaders.
 	if common, ok := profile["AVCaptureDeviceCommonSettings"].(map[string]any); ok {
+		if duoBasic {
+			trimDuoCameraEffects(common)
+		}
 		if _, ok := common["initialMemoryPoolSizeDistributionsMB"].(map[string]any); ok {
 			common["initialMemoryPoolSizeDistributionsMB"] = map[string]any{
 				"Default": 8, "RealTime": 24, "WriteCombine": 4,

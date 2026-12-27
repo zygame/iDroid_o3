@@ -33,6 +33,15 @@ int main(int argc, char** argv) {
     assert(!provider_path("/tmp/ISP.mediacapture"));
     assert(!provider_path("/usr/libexec/idroid-camera/ISP.mediacapture.old"));
 
+    assert(preview_enabled("1", "iPhone19,4", "V68", "24B91034", true));
+    assert(preview_enabled("1", "iPhone19,4", "v68", "24B91034", true));
+    assert(!preview_enabled(nullptr, "iPhone19,4", "V68", "24B91034", true));
+    assert(!preview_enabled("0", "iPhone19,4", "V68", "24B91034", true));
+    assert(!preview_enabled("1", "iPhone19,4", "D27", "24B91034", true));
+    assert(!preview_enabled("1", "iPhone19,4", "V68", "24B156", true));
+    assert(!preview_enabled("1", "iPhone14,7", "V68", "24B91034", true));
+    assert(!preview_enabled("1", "iPhone19,4", "V68", "24B91034", false));
+
     assert(argc == 3);
     const char *standard = argv[1], *alternate = argv[2];
     auto write = [](const char* path, const std::string& data) {
@@ -70,12 +79,30 @@ int main(int argc, char** argv) {
                             "-x", "c++", "-", "-o", binary], input=harness, text=True, check=True)
             subprocess.run([binary, Path(tmp) / "standard", Path(tmp) / "private"], check=True)
 
+    def test_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / ("preview.exe" if os.name == "nt" else "preview")
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20",
+                            ROOT / "tests/host/duopreviewtest.cpp", "-o", binary], check=True)
+            subprocess.run([binary], check=True)
+
     def test_install_path(self):
         # Both language implementations have to agree even if the directory moves.
         src = (ROOT / 'tools/fwprep/camera.go').read_text(encoding="utf-8")
         header = (ROOT / 'kernel/duo_camera.h').read_text(encoding="utf-8")
         path = src.split('const duoCameraProvider = "', 1)[1].split('"', 1)[0]
         self.assertIn('kProvider[] = "/' + path + '"', header)
+        apple = (ROOT / 'scripts/build-camera.sh').read_text(encoding="utf-8")
+        cross = (ROOT / 'scripts/build-duo-camera.py').read_text(encoding="utf-8")
+        apk = (ROOT / 'scripts/build-apk.sh').read_text(encoding="utf-8")
+        panel = (ROOT / 'app/src/dev/foldora/o3/GuestFiles.java').read_text(encoding="utf-8")
+        self.assertIn("assets/duo-camera/", panel)
+        self.assertIn("assets/duo-camera/", apk)
+        for name in ("preview", "camera-view"):
+            self.assertIn('"/usr/libexec/idroid-duo-' + name + '.dylib"', header)
+            self.assertIn("adapter " + name + " ", apple)
+            self.assertIn('"' + name + '": "Duo', cross)
+            self.assertIn("idroid-duo-" + name + ".dylib", apk)
 
 
 if __name__ == "__main__":

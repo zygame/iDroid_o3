@@ -35,3 +35,15 @@ xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
     -dynamiclib -fno-objc-msgsend-selector-stubs -framework Foundation \
     -install_name /usr/libexec/idroid-camera-zoom.dylib guest/camera/CameraZoom.m -o "$zoom"
 codesign -fs - "$zoom"
+
+# Keep separate install names: the capture service and Camera.app do not
+# share a preview graph. These are plain C, using the Objective-C runtime.
+adapter() {
+    file="build/camera/idroid-duo-$1.dylib"
+    xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -Oz \
+        -dynamiclib -ffreestanding -lobjc -framework Foundation \
+        -install_name "/usr/libexec/idroid-duo-$1.dylib" "guest/camera/$2.c" -o "$file"
+    codesign -fs - "$file"
+}
+adapter preview DuoPreview
+adapter camera-view DuoCameraView

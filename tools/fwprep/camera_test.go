@@ -706,13 +706,18 @@ func TestCameraProfileSelectionBoardIdentity(t *testing.T) {
 		"machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\n",
 		"machine=iPhone19,4\nboard=V68AP\ntarget_type=\n",
 		"machine=iPhone19,4\nboard=\ntarget_type=\n",
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\nos_build=24B91034\n",
+		"machine=iPhone19,4\nboard=V68AP\ntarget_type=V68\nos_build=other\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, identityFile), []byte(identity), 0644); err != nil {
 			t.Fatal(err)
 		}
 		choice, err := selectCameraProfile(root)
-		if err != nil || choice.board != "V68" || !strings.Contains(choice.path, "/V68/") {
+		if err != nil || choice.board != "V68" || choice.path != filepath.Join(framework, "V68", "AVCaptureSession.plist") {
 			t.Fatalf("identity %q: choice = %+v, error %v, want V68's profile", identity, choice, err)
+		}
+		if choice.duoPreview != strings.Contains(identity, "os_build=24B91034\n") {
+			t.Fatalf("identity %q: Duo preview eligibility = %t", identity, choice.duoPreview)
 		}
 	}
 	// An identity naming a board the framework does not carry is an error
