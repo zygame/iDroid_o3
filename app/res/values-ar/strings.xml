@@ -5,6 +5,7 @@
     <string name="status_first_boot">جارٍ تشغيل iOS للمرة الأولى</string>
     <string name="status_first_boot_detail">يستغرق هذا نحو دقيقة. التشغيلات اللاحقة أسرع.</string>
     <string name="status_failed">لم يبدأ iOS</string>
+    <string name="status_stopped">توقف iOS</string>
     <string name="status_failed_detail">سجله في files/ikernel.log</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -149,27 +150,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">تثبيت ملف IPA</string>
     <string name="ipa_pick_detail">اختر ملف ‎.ipa أو ‎.tipa محليًا لتثبيته في %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">مجلد Android مشترك</string>
-    <string name="folder_detail">اختر مجلدًا لتصل إليه تطبيقات iOS للقراءة فقط، ثم اتصل به في iDroid Assistant. تبقى النسخ المنزَّلة في iOS.</string>
+    <string name="folder_detail">اختر مجلدًا لتصل إليه تطبيقات iOS للقراءة فقط، ثم اتصل به في Foldora O3 Assistant. تبقى النسخ المنزَّلة في iOS.</string>
     <string name="folder_selected">تجري مشاركة %1$s. تبقى النسخ المنزَّلة في iOS عند إيقاف المشاركة.</string>
     <string name="folder_choose">اختيار مجلد</string>
     <string name="folder_stop">إيقاف المشاركة</string>
-    <string name="folder_ready">اعتُمد المجلد. اتصل به من iDroid Assistant في iOS.</string>
+    <string name="folder_ready">اعتُمد المجلد. اتصل به من Foldora O3 Assistant في iOS.</string>
     <string name="folder_failed">تعذّر الاحتفاظ بإذن القراءة لهذا المجلد</string>
     <string name="share_detail">إدارة تطبيق iOS لملفات IPA وTIPA المشتركة ونقل الحافظة</string>
     <string name="share_detail_pad">إدارة تطبيق iPad لتثبيت ملفات IPA وTIPA المشتركة</string>
-    <string name="helper_install_pad">تثبيت iDroid Assistant لفتح ملفات IPA وTIPA المشتركة على iPad؟</string>
-    <string name="helper_remove_pad">إلغاء تثبيت iDroid Assistant وامتداد المشاركة الخاص به على iPad؟</string>
-    <string name="helper_unavailable">هذا الإصدار لا يتضمن iDroid Assistant.</string>
-    <string name="helper_install_confirm">تثبيت iDroid Assistant في iOS؟ سيحل محل iDroid Clip.</string>
-    <string name="helper_remove_confirm">إلغاء تثبيت iDroid Assistant؟ سيؤدي ذلك إلى إزالة نقل الحافظة وامتداد المشاركة في iOS.</string>
+    <string name="helper_install_pad">تثبيت Foldora O3 Assistant لفتح ملفات IPA وTIPA المشتركة على iPad؟</string>
+    <string name="helper_remove_pad">إلغاء تثبيت Foldora O3 Assistant وامتداد المشاركة الخاص به على iPad؟</string>
+    <string name="helper_unavailable">هذا الإصدار لا يتضمن Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">تثبيت Foldora O3 Assistant في iOS؟ سيحل محل Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">إلغاء تثبيت Foldora O3 Assistant؟ سيؤدي ذلك إلى إزالة نقل الحافظة وامتداد المشاركة في iOS.</string>
     <string name="helper_install">تثبيت</string>
     <string name="helper_update">تحديث المساعد</string>
     <string name="helper_remove">إلغاء التثبيت</string>
     <string name="helper_offline">شغّل iOS قبل إلغاء تثبيت المساعد</string>
     <string name="share_pending">جارٍ التثبيت في iOS. انتظر ظهور أيقونة Foldora O3.</string>
-    <string name="share_failed">تعذّر تحميل iDroid Assistant</string>
+    <string name="share_failed">تعذّر تحميل Foldora O3 Assistant</string>
     <string name="ipa_no_picker">لا يتوفر منتقي ملفات.</string>
     <string name="ipa_invalid_selection">تعذّرت قراءة التحديد. اختر ملف IPA محليًا.</string>
     <string name="ipa_target">تثبيت IPA عبر Foldora O3</string>

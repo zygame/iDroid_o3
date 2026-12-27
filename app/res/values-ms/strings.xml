@@ -5,6 +5,7 @@
     <string name="status_first_boot">Memulakan iOS buat kali pertama</string>
     <string name="status_first_boot_detail">Ini mengambil masa kira-kira seminit. Permulaan seterusnya lebih pantas.</string>
     <string name="status_failed">iOS tidak dapat dimulakan</string>
+    <string name="status_stopped">iOS telah berhenti</string>
     <string name="status_failed_detail">Lognya berada di files/ikernel.log</string>
     <string name="status_failed_phantom">Kemungkinan dihentikan oleh had 32 proses anak Android. Angkat had tersebut dalam Pilihan pembangun atau dengan ADB.</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Pasang IPA</string>
     <string name="ipa_pick_detail">Pilih fail .ipa atau .tipa tempatan untuk dipasang dalam %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Folder Android yang dikongsi</string>
-    <string name="folder_detail">Pilih folder untuk akses baca sahaja oleh aplikasi iOS, kemudian sambung dalam iDroid Assistant. Salinan yang dimuat turun kekal dalam iOS.</string>
+    <string name="folder_detail">Pilih folder untuk akses baca sahaja oleh aplikasi iOS, kemudian sambung dalam Foldora O3 Assistant. Salinan yang dimuat turun kekal dalam iOS.</string>
     <string name="folder_selected">Berkongsi %1$s. Salinan yang dimuat turun kekal dalam iOS apabila perkongsian dihentikan.</string>
     <string name="folder_choose">Pilih folder</string>
     <string name="folder_stop">Hentikan perkongsian</string>
-    <string name="folder_ready">Folder diluluskan. Sambung dalam iDroid Assistant dalam iOS.</string>
+    <string name="folder_ready">Folder diluluskan. Sambung dalam Foldora O3 Assistant dalam iOS.</string>
     <string name="folder_failed">Tidak dapat mengekalkan akses baca ke folder ini</string>
     <string name="share_detail">Urus aplikasi iOS untuk fail IPA dan TIPA yang dikongsi serta pemindahan papan keratan</string>
     <string name="share_detail_pad">Urus aplikasi iPad untuk memasang fail IPA dan TIPA yang dikongsi</string>
-    <string name="helper_install_pad">Pasang iDroid Assistant untuk membuka fail IPA dan TIPA yang dikongsi pada iPad?</string>
-    <string name="helper_remove_pad">Nyahpasang iDroid Assistant dan sambungan kongsi iPad-nya?</string>
-    <string name="helper_unavailable">Binaan ini tidak menyertakan iDroid Assistant.</string>
-    <string name="helper_install_confirm">Pasang iDroid Assistant dalam iOS? Ia menggantikan iDroid Clip.</string>
-    <string name="helper_remove_confirm">Nyahpasang iDroid Assistant? Ini mengalih keluar pemindahan papan keratan dan sambungan kongsi iOS.</string>
+    <string name="helper_install_pad">Pasang Foldora O3 Assistant untuk membuka fail IPA dan TIPA yang dikongsi pada iPad?</string>
+    <string name="helper_remove_pad">Nyahpasang Foldora O3 Assistant dan sambungan kongsi iPad-nya?</string>
+    <string name="helper_unavailable">Binaan ini tidak menyertakan Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Pasang Foldora O3 Assistant dalam iOS? Ia menggantikan Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Nyahpasang Foldora O3 Assistant? Ini mengalih keluar pemindahan papan keratan dan sambungan kongsi iOS.</string>
     <string name="helper_install">Pasang</string>
     <string name="helper_update">Kemas kini pembantu</string>
     <string name="helper_remove">Nyahpasang</string>
     <string name="helper_offline">Mulakan iOS sebelum menyahpasang pembantu</string>
     <string name="share_pending">Memasang dalam iOS. Tunggu ikon Foldora O3.</string>
-    <string name="share_failed">Tidak dapat memuatkan iDroid Assistant</string>
+    <string name="share_failed">Tidak dapat memuatkan Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Tiada pemilih fail tersedia.</string>
     <string name="ipa_invalid_selection">Tidak dapat membaca pilihan. Pilih fail IPA tempatan.</string>
     <string name="ipa_target">Pasang IPA dengan Foldora O3</string>

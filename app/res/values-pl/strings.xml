@@ -5,6 +5,7 @@
     <string name="status_first_boot">Uruchamianie iOS po raz pierwszy</string>
     <string name="status_first_boot_detail">To zajmuje około minuty. Kolejne uruchomienia są szybsze.</string>
     <string name="status_failed">iOS nie uruchomił się</string>
+    <string name="status_stopped">iOS zatrzymał się</string>
     <string name="status_failed_detail">Jego dziennik to files/ikernel.log</string>
     <string name="status_failed_phantom">Prawdopodobnie zatrzymany przez limit 32 procesów potomnych Androida. Znieś go w Opcjach programisty lub przez ADB.</string>
 
@@ -150,27 +151,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Zainstaluj IPA</string>
     <string name="ipa_pick_detail">Wybierz lokalny plik .ipa lub .tipa do zainstalowania w %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Udostępniony folder Androida</string>
-    <string name="folder_detail">Wybierz folder do odczytu dla aplikacji iOS, a następnie połącz się w iDroid Assistant. Pobrane kopie pozostają w iOS.</string>
+    <string name="folder_detail">Wybierz folder do odczytu dla aplikacji iOS, a następnie połącz się w Foldora O3 Assistant. Pobrane kopie pozostają w iOS.</string>
     <string name="folder_selected">Udostępnianie %1$s. Pobrane kopie pozostają w iOS po zakończeniu udostępniania.</string>
     <string name="folder_choose">Wybierz folder</string>
     <string name="folder_stop">Zatrzymaj udostępnianie</string>
-    <string name="folder_ready">Folder zatwierdzony. Połącz się w iDroid Assistant w iOS.</string>
+    <string name="folder_ready">Folder zatwierdzony. Połącz się w Foldora O3 Assistant w iOS.</string>
     <string name="folder_failed">Nie można zachować dostępu do odczytu dla tego folderu</string>
     <string name="share_detail">Zarządzaj aplikacją iOS do udostępnionych plików IPA i TIPA oraz przesyłania schowka</string>
     <string name="share_detail_pad">Zarządzaj aplikacją iPad do instalowania udostępnionych plików IPA i TIPA</string>
-    <string name="helper_install_pad">Zainstalować iDroid Assistant do otwierania udostępnionych plików IPA i TIPA na iPadzie?</string>
-    <string name="helper_remove_pad">Odinstalować iDroid Assistant i jego rozszerzenie udostępniania na iPadzie?</string>
-    <string name="helper_unavailable">Ta kompilacja nie zawiera iDroid Assistant.</string>
-    <string name="helper_install_confirm">Zainstalować iDroid Assistant w iOS? Zastąpi on iDroid Clip.</string>
-    <string name="helper_remove_confirm">Odinstalować iDroid Assistant? Spowoduje to usunięcie przesyłania schowka i rozszerzenia udostępniania iOS.</string>
+    <string name="helper_install_pad">Zainstalować Foldora O3 Assistant do otwierania udostępnionych plików IPA i TIPA na iPadzie?</string>
+    <string name="helper_remove_pad">Odinstalować Foldora O3 Assistant i jego rozszerzenie udostępniania na iPadzie?</string>
+    <string name="helper_unavailable">Ta kompilacja nie zawiera Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Zainstalować Foldora O3 Assistant w iOS? Zastąpi on Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Odinstalować Foldora O3 Assistant? Spowoduje to usunięcie przesyłania schowka i rozszerzenia udostępniania iOS.</string>
     <string name="helper_install">Zainstaluj</string>
     <string name="helper_update">Zaktualizuj asystenta</string>
     <string name="helper_remove">Odinstaluj</string>
     <string name="helper_offline">Uruchom iOS przed odinstalowaniem asystenta</string>
     <string name="share_pending">Instalowanie w iOS. Poczekaj na ikonę Foldora O3.</string>
-    <string name="share_failed">Nie można załadować iDroid Assistant</string>
+    <string name="share_failed">Nie można załadować Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Brak dostępnego selektora plików.</string>
     <string name="ipa_invalid_selection">Nie można odczytać wyboru. Wybierz lokalny plik IPA.</string>
     <string name="ipa_target">Zainstaluj IPA w Foldora O3</string>

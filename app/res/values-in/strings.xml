@@ -5,6 +5,7 @@
     <string name="status_first_boot">Memulai iOS untuk pertama kalinya</string>
     <string name="status_first_boot_detail">Butuh sekitar satu menit. Selanjutnya akan lebih cepat.</string>
     <string name="status_failed">iOS gagal dimulai</string>
+    <string name="status_stopped">iOS berhenti</string>
     <string name="status_failed_detail">Lognya berada di files/ikernel.log</string>
     <string name="status_failed_phantom">Kemungkinan dihentikan oleh batas 32 proses turunan Android. Cabut batas ini di Opsi pengembang atau lewat ADB.</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instal IPA</string>
     <string name="ipa_pick_detail">Pilih file .ipa atau .tipa lokal untuk diinstal di %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Folder Android bersama</string>
-    <string name="folder_detail">Pilih folder untuk akses hanya baca oleh aplikasi iOS, lalu hubungkan di iDroid Assistant. Salinan yang diunduh tetap tersimpan di iOS.</string>
+    <string name="folder_detail">Pilih folder untuk akses hanya baca oleh aplikasi iOS, lalu hubungkan di Foldora O3 Assistant. Salinan yang diunduh tetap tersimpan di iOS.</string>
     <string name="folder_selected">Berbagi %1$s. Salinan yang diunduh tetap tersimpan di iOS saat berbagi dihentikan.</string>
     <string name="folder_choose">Pilih folder</string>
     <string name="folder_stop">Hentikan berbagi</string>
-    <string name="folder_ready">Folder disetujui. Hubungkan di iDroid Assistant pada iOS.</string>
+    <string name="folder_ready">Folder disetujui. Hubungkan di Foldora O3 Assistant pada iOS.</string>
     <string name="folder_failed">Tidak dapat mempertahankan akses baca ke folder ini</string>
     <string name="share_detail">Kelola aplikasi iOS untuk file IPA dan TIPA yang dibagikan serta transfer papan klip</string>
     <string name="share_detail_pad">Kelola aplikasi iPad untuk menginstal file IPA dan TIPA yang dibagikan</string>
-    <string name="helper_install_pad">Instal iDroid Assistant untuk membuka file IPA dan TIPA yang dibagikan di iPad?</string>
-    <string name="helper_remove_pad">Uninstal iDroid Assistant dan ekstensi berbagi iPad-nya?</string>
-    <string name="helper_unavailable">Build ini tidak menyertakan iDroid Assistant.</string>
-    <string name="helper_install_confirm">Instal iDroid Assistant di iOS? Ini menggantikan iDroid Clip.</string>
-    <string name="helper_remove_confirm">Uninstal iDroid Assistant? Ini akan menghapus transfer papan klip dan ekstensi berbagi iOS.</string>
+    <string name="helper_install_pad">Instal Foldora O3 Assistant untuk membuka file IPA dan TIPA yang dibagikan di iPad?</string>
+    <string name="helper_remove_pad">Uninstal Foldora O3 Assistant dan ekstensi berbagi iPad-nya?</string>
+    <string name="helper_unavailable">Build ini tidak menyertakan Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Instal Foldora O3 Assistant di iOS? Ini menggantikan Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Uninstal Foldora O3 Assistant? Ini akan menghapus transfer papan klip dan ekstensi berbagi iOS.</string>
     <string name="helper_install">Instal</string>
     <string name="helper_update">Perbarui asisten</string>
     <string name="helper_remove">Uninstal</string>
     <string name="helper_offline">Mulai iOS sebelum menguninstal asisten</string>
     <string name="share_pending">Menginstal di iOS. Tunggu ikon Foldora O3 muncul.</string>
-    <string name="share_failed">Tidak dapat memuat iDroid Assistant</string>
+    <string name="share_failed">Tidak dapat memuat Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Pemilih file tidak tersedia.</string>
     <string name="ipa_invalid_selection">Tidak dapat membaca pilihan. Pilih file IPA lokal.</string>
     <string name="ipa_target">Instal IPA dengan Foldora O3</string>
@@ -436,4 +437,7 @@
     <string name="settings_priv_status_shizuku_root">Aktif (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Aktif (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Ketuk untuk menghubungkan atau mengubah mode</string>
+    <string name="settings_mac_orientation">Orientasi layar</string>
+    <string name="settings_mac_orientation_landscape">Lanskap</string>
+    <string name="settings_mac_orientation_portrait">Potret</string>
 </resources>

@@ -113,6 +113,12 @@
             android:authorities="dev.idroid.o3.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- What iOS's AirDrop shares, to Quick Share (GuestAirDrop). -->
+        <provider
+            android:name="dev.foldora.o3.AirDropProvider"
+            android:authorities="dev.idroid.o3.airdrop"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <provider
             android:name="dev.foldora.o3.PrivilegeBinderProvider"
             android:authorities="dev.idroid.o3.privilege"

@@ -5,6 +5,7 @@
     <string name="status_first_boot">กำลังเริ่ม iOS เป็นครั้งแรก</string>
     <string name="status_first_boot_detail">ใช้เวลาประมาณหนึ่งนาที การเริ่มครั้งถัดไปจะเร็วขึ้น</string>
     <string name="status_failed">iOS ไม่สามารถเริ่มทำงานได้</string>
+    <string name="status_stopped">iOS หยุดทำงานแล้ว</string>
     <string name="status_failed_detail">บันทึกอยู่ที่ files/ikernel.log</string>
     <string name="status_failed_phantom">อาจถูกหยุดโดยขีดจำกัด 32 กระบวนการย่อยของ Android โปรดยกเลิกขีดจำกัดในตัวเลือกสำหรับนักพัฒนาหรือด้วย ADB</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">ติดตั้ง IPA</string>
     <string name="ipa_pick_detail">เลือกไฟล์ .ipa หรือ .tipa ในเครื่องเพื่อติดตั้งใน %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">โฟลเดอร์ Android ที่แชร์</string>
-    <string name="folder_detail">เลือกโฟลเดอร์เพื่อให้แอป iOS อ่านได้อย่างเดียว จากนั้นเชื่อมต่อใน iDroid Assistant สำเนาที่ดาวน์โหลดจะยังคงอยู่ใน iOS</string>
+    <string name="folder_detail">เลือกโฟลเดอร์เพื่อให้แอป iOS อ่านได้อย่างเดียว จากนั้นเชื่อมต่อใน Foldora O3 Assistant สำเนาที่ดาวน์โหลดจะยังคงอยู่ใน iOS</string>
     <string name="folder_selected">กำลังแชร์ %1$s สำเนาที่ดาวน์โหลดจะยังคงอยู่ใน iOS เมื่อหยุดแชร์</string>
     <string name="folder_choose">เลือกโฟลเดอร์</string>
     <string name="folder_stop">หยุดแชร์</string>
-    <string name="folder_ready">อนุมัติโฟลเดอร์แล้ว เชื่อมต่อใน iDroid Assistant ใน iOS</string>
+    <string name="folder_ready">อนุมัติโฟลเดอร์แล้ว เชื่อมต่อใน Foldora O3 Assistant ใน iOS</string>
     <string name="folder_failed">ไม่สามารถคงสิทธิ์การอ่านโฟลเดอร์นี้ได้</string>
     <string name="share_detail">จัดการแอป iOS สำหรับไฟล์ IPA และ TIPA ที่แชร์และการถ่ายโอนคลิปบอร์ด</string>
     <string name="share_detail_pad">จัดการแอป iPad สำหรับติดตั้งไฟล์ IPA และ TIPA ที่แชร์</string>
-    <string name="helper_install_pad">ติดตั้ง iDroid Assistant เพื่อเปิดไฟล์ IPA และ TIPA ที่แชร์บน iPad หรือไม่</string>
-    <string name="helper_remove_pad">ถอนการติดตั้ง iDroid Assistant และส่วนขยายการแชร์ของ iPad หรือไม่</string>
-    <string name="helper_unavailable">บิลด์นี้ไม่มี iDroid Assistant</string>
-    <string name="helper_install_confirm">ติดตั้ง iDroid Assistant ใน iOS หรือไม่ โดยจะแทนที่ iDroid Clip</string>
-    <string name="helper_remove_confirm">ถอนการติดตั้ง iDroid Assistant หรือไม่ การดำเนินการนี้จะลบการถ่ายโอนคลิปบอร์ดและส่วนขยายการแชร์ของ iOS</string>
+    <string name="helper_install_pad">ติดตั้ง Foldora O3 Assistant เพื่อเปิดไฟล์ IPA และ TIPA ที่แชร์บน iPad หรือไม่</string>
+    <string name="helper_remove_pad">ถอนการติดตั้ง Foldora O3 Assistant และส่วนขยายการแชร์ของ iPad หรือไม่</string>
+    <string name="helper_unavailable">บิลด์นี้ไม่มี Foldora O3 Assistant</string>
+    <string name="helper_install_confirm">ติดตั้ง Foldora O3 Assistant ใน iOS หรือไม่ โดยจะแทนที่ Foldora O3 Clip</string>
+    <string name="helper_remove_confirm">ถอนการติดตั้ง Foldora O3 Assistant หรือไม่ การดำเนินการนี้จะลบการถ่ายโอนคลิปบอร์ดและส่วนขยายการแชร์ของ iOS</string>
     <string name="helper_install">ติดตั้ง</string>
     <string name="helper_update">อัปเดตตัวช่วย</string>
     <string name="helper_remove">ถอนการติดตั้ง</string>
     <string name="helper_offline">เริ่ม iOS ก่อนถอนการติดตั้งตัวช่วย</string>
     <string name="share_pending">กำลังติดตั้งใน iOS โปรดรอไอคอน Foldora O3</string>
-    <string name="share_failed">ไม่สามารถโหลด iDroid Assistant ได้</string>
+    <string name="share_failed">ไม่สามารถโหลด Foldora O3 Assistant ได้</string>
     <string name="ipa_no_picker">ไม่มีตัวเลือกไฟล์</string>
     <string name="ipa_invalid_selection">ไม่สามารถอ่านรายการที่เลือกได้ โปรดเลือกไฟล์ IPA ในเครื่อง</string>
     <string name="ipa_target">ติดตั้ง IPA ด้วย Foldora O3</string>

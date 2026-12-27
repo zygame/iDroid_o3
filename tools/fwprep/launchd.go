@@ -162,7 +162,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
-	"com.apple.fitcore",
 	"com.apple.fitcore.session",
 	"com.apple.activityawardsd",
 	"com.apple.activitysharingd",
@@ -387,7 +386,12 @@ var accountServiceLabels = []string{
 //	as it signs in to an Apple Account, for the two-factor step. With imagent disabled the
 //	lookup fails (#1627). iOS itself asks for one of its services soon after a boot, so it
 //	runs from then on (about 30 MB of its own).
+//	com.apple.fitcore: Fitness asks it (com.apple.seymour) at its start whether Fitness+ can be
+//	had here, and shows nothing until it knows: a query that fails is only logged, so without
+//	the daemon the app stays black. Nothing else asks for it: it starts when Fitness is opened
+//	(pruneLaunchdDocWith leaves out the service apsd would start it by at every boot).
 var launchdReenabledLabels = append([]string{
+	"com.apple.fitcore",
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
@@ -770,6 +774,7 @@ var watchDisabledLabels = []string{
 	"com.apple.rapportd",
 	"com.apple.locationd",
 	"com.apple.passd",
+	"com.apple.fitcore",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -848,6 +853,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 			// storage detail".
 			if label == "com.apple.spaceattributiond" {
 				delete(job, "_LimitLoadToDeviceTree")
+			}
+			// fitcored registers for pushes when it runs, and apsd wakes at every boot whoever
+			// has registered: opened once, Fitness would leave a daemon that starts with iOS
+			// from then on. Without the service for it ApplePushService says so in the log and
+			// keeps no registration beyond the process.
+			if services, ok := job["MachServices"].(map[string]any); ok && label == "com.apple.fitcore" {
+				delete(services, "com.apple.aps.seymour")
 			}
 		}
 	}
@@ -1327,6 +1339,9 @@ func jobCmd(args []string) (result error) {
 			return err
 		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := disableTVEnhanceDialogue(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
+		}
 		if err := quarantineZeroedContainerDBs(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
 		}
@@ -1406,22 +1421,18 @@ func jobCmd(args []string) (result error) {
 	if err := seedWatchRestore(*root); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot initialize watch restore status: %v\n", err)
 	}
-	if !isWatch(*root) && (*islandFill != "" || *lockscreen != "") {
-		// One write for both keys, so neither sync undoes the other. An empty
-		// -lockscreen keeps the recovery behaviour (SBDontLockEver restored where an
-		// earlier build left the plist without it); an empty -island-fill leaves the
-		// Dynamic Island key as it is.
-		var err error
-		if *lockscreen != "" {
-			var fill *bool
-			if *islandFill != "" {
-				fill = boolPtr(*islandFill == "yes")
-			}
-			err = syncSpringBoardManagedPrefs(*root, true, *lockscreen == "yes", fill)
-		} else {
-			err = syncSpringBoardIslandFill(*root, *islandFill == "yes")
+	if !isWatch(*root) && !isTV(*root) {
+		// One write for SpringBoard managed preferences, so neither sync undoes the
+		// other. An empty -lockscreen with -island-fill keeps the recovery behaviour
+		// (SBDontLockEver restored where an earlier build left the plist without it);
+		// an empty -island-fill leaves the Dynamic Island key as it is. Always ensure
+		// SBDisableHomeButtonDoublePress so virtual Home presses do not wait 300 ms
+		// for a double-press timeout.
+		var fill *bool
+		if *islandFill != "" {
+			fill = boolPtr(*islandFill == "yes")
 		}
-		if err != nil {
+		if err := syncSpringBoardManagedPrefs(*root, *lockscreen != "", *lockscreen == "yes", fill, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set SpringBoard preferences: %v\n", err)
 		}
 	}

@@ -5,6 +5,7 @@
     <string name="status_first_boot">První spuštění iOS</string>
     <string name="status_first_boot_detail">Trvá to asi minutu. Další spuštění jsou rychlejší.</string>
     <string name="status_failed">iOS se nespustil</string>
+    <string name="status_stopped">iOS se zastavil</string>
     <string name="status_failed_detail">Jeho protokol je v files/ikernel.log</string>
     <string name="status_failed_phantom">Pravděpodobně zastaveno limitem 32 podřízených procesů Androidu. Zrušte jej v Možnostech pro vývojáře nebo přes ADB.</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instalovat IPA</string>
     <string name="ipa_pick_detail">Vyberte místní soubor .ipa nebo .tipa k instalaci do %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Sdílená složka Androidu</string>
-    <string name="folder_detail">Vyberte složku pro přístup jen pro čtení z aplikací iOS a poté se připojte v iDroid Assistant. Stažené kopie zůstanou v iOS.</string>
+    <string name="folder_detail">Vyberte složku pro přístup jen pro čtení z aplikací iOS a poté se připojte v Foldora O3 Assistant. Stažené kopie zůstanou v iOS.</string>
     <string name="folder_selected">Sdílí se %1$s. Po ukončení sdílení zůstanou stažené kopie v iOS.</string>
     <string name="folder_choose">Vybrat složku</string>
     <string name="folder_stop">Ukončit sdílení</string>
-    <string name="folder_ready">Složka schválena. Připojte se v iDroid Assistant v iOS.</string>
+    <string name="folder_ready">Složka schválena. Připojte se v Foldora O3 Assistant v iOS.</string>
     <string name="folder_failed">Nelze zachovat přístup ke čtení pro tuto složku</string>
     <string name="share_detail">Spravovat aplikaci iOS pro sdílené soubory IPA a TIPA a přenosy schránky</string>
     <string name="share_detail_pad">Spravovat aplikaci pro iPad k instalaci sdílených souborů IPA a TIPA</string>
-    <string name="helper_install_pad">Nainstalovat iDroid Assistant pro otevírání sdílených souborů IPA a TIPA na iPadu?</string>
-    <string name="helper_remove_pad">Odinstalovat iDroid Assistant a jeho rozšíření pro sdílení na iPadu?</string>
-    <string name="helper_unavailable">Toto sestavení neobsahuje iDroid Assistant.</string>
-    <string name="helper_install_confirm">Nainstalovat iDroid Assistant do iOS? Nahradí iDroid Clip.</string>
-    <string name="helper_remove_confirm">Odinstalovat iDroid Assistant? Tím odstraníte přenosy schránky a rozšíření sdílení v iOS.</string>
+    <string name="helper_install_pad">Nainstalovat Foldora O3 Assistant pro otevírání sdílených souborů IPA a TIPA na iPadu?</string>
+    <string name="helper_remove_pad">Odinstalovat Foldora O3 Assistant a jeho rozšíření pro sdílení na iPadu?</string>
+    <string name="helper_unavailable">Toto sestavení neobsahuje Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Nainstalovat Foldora O3 Assistant do iOS? Nahradí Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Odinstalovat Foldora O3 Assistant? Tím odstraníte přenosy schránky a rozšíření sdílení v iOS.</string>
     <string name="helper_install">Nainstalovat</string>
     <string name="helper_update">Aktualizovat asistenta</string>
     <string name="helper_remove">Odinstalovat</string>
     <string name="helper_offline">Před odinstalováním asistenta spusťte iOS</string>
     <string name="share_pending">Instalace v iOS. Počkejte na ikonu Foldora O3.</string>
-    <string name="share_failed">Nelze načíst iDroid Assistant</string>
+    <string name="share_failed">Nelze načíst Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Není k dispozici žádný výběr souborů.</string>
     <string name="ipa_invalid_selection">Výběr nelze přečíst. Vyberte místní soubor IPA.</string>
     <string name="ipa_target">Instalovat IPA přes Foldora O3</string>

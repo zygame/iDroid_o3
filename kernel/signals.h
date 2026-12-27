@@ -175,8 +175,6 @@ int thread_resume_port(uint32_t port);
 // pthread's thread (as XNU), and KERN_FAILURE, with nothing changed, if it did not stop in a
 // second (a wait that does not end when interrupted).
 int thread_terminate_port(uint32_t port);
-// This thread is being ended by thread_terminate: a wait should end without taking anything.
-bool thread_ending();
 // Safe points in host waits that do not return through call_leave.
 void end_if_terminating();
 // Request termination of all other guest threads. True once none remain.

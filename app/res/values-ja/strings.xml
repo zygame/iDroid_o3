@@ -5,6 +5,7 @@
     <string name="status_first_boot">iOS を初回起動しています</string>
     <string name="status_first_boot_detail">約 1 分かかります。次回以降はより速く起動します。</string>
     <string name="status_failed">iOS を起動できませんでした</string>
+    <string name="status_stopped">iOS が停止しました</string>
     <string name="status_failed_detail">ログは files/ikernel.log にあります</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -162,7 +163,7 @@
     <string name="helper_install_pad">iPad で共有された IPA・TIPA ファイルを開くために Foldora O3 アシスタントをインストールしますか？</string>
     <string name="helper_remove_pad">Foldora O3 アシスタントと iPad 用の共有拡張機能をアンインストールしますか？</string>
     <string name="helper_unavailable">このビルドには Foldora O3 アシスタントが含まれていません。</string>
-    <string name="helper_install_confirm">iOS に Foldora O3 アシスタントをインストールしますか？従来の iDroid Clip を置き換えます。</string>
+    <string name="helper_install_confirm">iOS に Foldora O3 アシスタントをインストールしますか？従来の Foldora O3 Clip を置き換えます。</string>
     <string name="helper_remove_confirm">Foldora O3 アシスタントをアンインストールしますか？クリップボード転送と iOS 共有拡張機能も削除されます。</string>
     <string name="helper_install">インストール</string>
     <string name="helper_update">アシスタントを更新</string>

@@ -4,6 +4,7 @@
     <string name="status_first_boot">Sinisimulan ang iOS sa unang pagkakataon</string>
     <string name="status_first_boot_detail">Tumatagal ito nang humigit-kumulang isang minuto. Mas mabilis ang mga susunod na pagsisimula.</string>
     <string name="status_failed">Hindi nagsimula ang iOS</string>
+    <string name="status_stopped">Huminto ang iOS</string>
     <string name="status_failed_detail">Ang log nito ay files/ikernel.log</string>
     <string name="status_failed_phantom">Malamang na pinahinto ng limitasyon ng Android sa 32 child process. Alisin ito sa Mga opsyon ng developer o gamit ang ADB.</string>
 
@@ -148,27 +149,27 @@
 
     <string name="ipa_pick">I-install ang IPA</string>
     <string name="ipa_pick_detail">Pumili ng lokal na .ipa o .tipa file upang i-install sa %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Nakabahaging folder ng Android</string>
-    <string name="folder_detail">Pumili ng folder para sa read-only na access ng mga iOS app, pagkatapos ay kumonekta sa iDroid Assistant. Mananatili sa iOS ang mga na-download na kopya.</string>
+    <string name="folder_detail">Pumili ng folder para sa read-only na access ng mga iOS app, pagkatapos ay kumonekta sa Foldora O3 Assistant. Mananatili sa iOS ang mga na-download na kopya.</string>
     <string name="folder_selected">Ibinabahagi ang %1$s. Mananatili sa iOS ang mga na-download na kopya kapag itinigil ang pagbabahagi.</string>
     <string name="folder_choose">Pumili ng folder</string>
     <string name="folder_stop">Itigil ang pagbabahagi</string>
-    <string name="folder_ready">Naaprubahan ang folder. Kumonekta sa iDroid Assistant sa iOS.</string>
+    <string name="folder_ready">Naaprubahan ang folder. Kumonekta sa Foldora O3 Assistant sa iOS.</string>
     <string name="folder_failed">Hindi mapanatili ang read access sa folder na ito</string>
     <string name="share_detail">Pamahalaan ang iOS app para sa mga ibinahaging IPA at TIPA file at paglilipat ng clipboard</string>
     <string name="share_detail_pad">Pamahalaan ang iPad app para sa pag-install ng mga ibinahaging IPA at TIPA file</string>
-    <string name="helper_install_pad">I-install ang iDroid Assistant upang buksan ang mga ibinahaging IPA at TIPA file sa iPad?</string>
-    <string name="helper_remove_pad">I-uninstall ang iDroid Assistant at ang iPad share extension nito?</string>
-    <string name="helper_unavailable">Hindi kasama sa build na ito ang iDroid Assistant.</string>
-    <string name="helper_install_confirm">I-install ang iDroid Assistant sa iOS? Pinapalitan nito ang iDroid Clip.</string>
-    <string name="helper_remove_confirm">I-uninstall ang iDroid Assistant? Tinatanggal nito ang paglilipat ng clipboard at ang iOS share extension.</string>
+    <string name="helper_install_pad">I-install ang Foldora O3 Assistant upang buksan ang mga ibinahaging IPA at TIPA file sa iPad?</string>
+    <string name="helper_remove_pad">I-uninstall ang Foldora O3 Assistant at ang iPad share extension nito?</string>
+    <string name="helper_unavailable">Hindi kasama sa build na ito ang Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">I-install ang Foldora O3 Assistant sa iOS? Pinapalitan nito ang Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">I-uninstall ang Foldora O3 Assistant? Tinatanggal nito ang paglilipat ng clipboard at ang iOS share extension.</string>
     <string name="helper_install">I-install</string>
     <string name="helper_update">I-update ang assistant</string>
     <string name="helper_remove">I-uninstall</string>
     <string name="helper_offline">Simulan muna ang iOS bago i-uninstall ang assistant</string>
     <string name="share_pending">Ini-install sa iOS. Hintayin ang icon ng Foldora O3.</string>
-    <string name="share_failed">Hindi ma-load ang iDroid Assistant</string>
+    <string name="share_failed">Hindi ma-load ang Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Walang magagamit na file picker.</string>
     <string name="ipa_invalid_selection">Hindi mabasa ang napili. Pumili ng lokal na IPA file.</string>
     <string name="ipa_target">I-install ang IPA gamit ang Foldora O3</string>

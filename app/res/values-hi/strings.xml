@@ -5,6 +5,7 @@
     <string name="status_first_boot">पहली बार iOS शुरू हो रहा है</string>
     <string name="status_first_boot_detail">इसमें लगभग एक मिनट लगता है। बाद की शुरुआत तेज़ होती हैं।</string>
     <string name="status_failed">iOS शुरू नहीं हुआ</string>
+    <string name="status_stopped">iOS बंद हो गया</string>
     <string name="status_failed_detail">इसका लॉग files/ikernel.log है</string>
     <string name="status_failed_phantom">संभवतः Android की 32 चाइल्ड-प्रोसेस सीमा द्वारा रोका गया। इसे डेवलपर विकल्पों या ADB से हटाएं।</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA इंस्टॉल करें</string>
     <string name="ipa_pick_detail">%1$s में इंस्टॉल करने के लिए एक स्थानीय .ipa या .tipa फ़ाइल चुनें</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">साझा Android फ़ोल्डर</string>
-    <string name="folder_detail">iOS ऐप्स द्वारा केवल-पढ़ने के एक्सेस के लिए एक फ़ोल्डर चुनें, फिर iDroid Assistant में कनेक्ट करें। डाउनलोड की गई प्रतियां iOS में रहती हैं।</string>
+    <string name="folder_detail">iOS ऐप्स द्वारा केवल-पढ़ने के एक्सेस के लिए एक फ़ोल्डर चुनें, फिर Foldora O3 Assistant में कनेक्ट करें। डाउनलोड की गई प्रतियां iOS में रहती हैं।</string>
     <string name="folder_selected">%1$s साझा किया जा रहा है। साझाकरण बंद होने पर भी डाउनलोड की गई प्रतियां iOS में रहती हैं।</string>
     <string name="folder_choose">फ़ोल्डर चुनें</string>
     <string name="folder_stop">साझा करना बंद करें</string>
-    <string name="folder_ready">फ़ोल्डर स्वीकृत। iOS में iDroid Assistant में कनेक्ट करें।</string>
+    <string name="folder_ready">फ़ोल्डर स्वीकृत। iOS में Foldora O3 Assistant में कनेक्ट करें।</string>
     <string name="folder_failed">इस फ़ोल्डर के लिए पढ़ने का एक्सेस बनाए नहीं रखा जा सका</string>
     <string name="share_detail">साझा की गई IPA और TIPA फ़ाइलों तथा क्लिपबोर्ड ट्रांसफ़र के लिए iOS ऐप प्रबंधित करें</string>
     <string name="share_detail_pad">साझा की गई IPA और TIPA फ़ाइलों को इंस्टॉल करने के लिए iPad ऐप प्रबंधित करें</string>
-    <string name="helper_install_pad">iPad पर साझा की गई IPA और TIPA फ़ाइलों को खोलने के लिए iDroid Assistant इंस्टॉल करें?</string>
-    <string name="helper_remove_pad">iDroid Assistant और इसके iPad शेयर एक्सटेंशन को अनइंस्टॉल करें?</string>
-    <string name="helper_unavailable">इस बिल्ड में iDroid Assistant शामिल नहीं है।</string>
-    <string name="helper_install_confirm">iOS में iDroid Assistant इंस्टॉल करें? यह iDroid Clip की जगह लेता है।</string>
-    <string name="helper_remove_confirm">iDroid Assistant अनइंस्टॉल करें? यह क्लिपबोर्ड ट्रांसफ़र और iOS शेयर एक्सटेंशन को हटा देता है।</string>
+    <string name="helper_install_pad">iPad पर साझा की गई IPA और TIPA फ़ाइलों को खोलने के लिए Foldora O3 Assistant इंस्टॉल करें?</string>
+    <string name="helper_remove_pad">Foldora O3 Assistant और इसके iPad शेयर एक्सटेंशन को अनइंस्टॉल करें?</string>
+    <string name="helper_unavailable">इस बिल्ड में Foldora O3 Assistant शामिल नहीं है।</string>
+    <string name="helper_install_confirm">iOS में Foldora O3 Assistant इंस्टॉल करें? यह Foldora O3 Clip की जगह लेता है।</string>
+    <string name="helper_remove_confirm">Foldora O3 Assistant अनइंस्टॉल करें? यह क्लिपबोर्ड ट्रांसफ़र और iOS शेयर एक्सटेंशन को हटा देता है।</string>
     <string name="helper_install">इंस्टॉल करें</string>
     <string name="helper_update">असिस्टेंट अपडेट करें</string>
     <string name="helper_remove">अनइंस्टॉल करें</string>
     <string name="helper_offline">असिस्टेंट अनइंस्टॉल करने से पहले iOS शुरू करें</string>
     <string name="share_pending">iOS में इंस्टॉल हो रहा है। Foldora O3 आइकन की प्रतीक्षा करें।</string>
-    <string name="share_failed">iDroid Assistant लोड नहीं किया जा सका</string>
+    <string name="share_failed">Foldora O3 Assistant लोड नहीं किया जा सका</string>
     <string name="ipa_no_picker">कोई फ़ाइल पिकर उपलब्ध नहीं है।</string>
     <string name="ipa_invalid_selection">चयन पढ़ा नहीं जा सका। एक स्थानीय IPA फ़ाइल चुनें।</string>
     <string name="ipa_target">Foldora O3 से IPA इंस्टॉल करें</string>

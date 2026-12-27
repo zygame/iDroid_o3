@@ -4,6 +4,7 @@
     <string name="status_first_boot">Iniciando iOS por primera vez</string>
     <string name="status_first_boot_detail">Tarda cerca de un minuto. Los próximos inicios serán más rápidos.</string>
     <string name="status_failed">iOS no se inició</string>
+    <string name="status_stopped">iOS se detuvo</string>
     <string name="status_failed_detail">Su registro está en files/ikernel.log</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -160,7 +161,7 @@
     <string name="helper_install_pad">¿Instalar el Asistente de Foldora O3 para abrir en el iPad archivos IPA y TIPA compartidos?</string>
     <string name="helper_remove_pad">¿Desinstalar el Asistente de Foldora O3 y su extensión para compartir del iPad?</string>
     <string name="helper_unavailable">Esta compilación no incluye el Asistente de Foldora O3.</string>
-    <string name="helper_install_confirm">¿Instalar el Asistente de Foldora O3 en iOS? Reemplaza a iDroid Clip.</string>
+    <string name="helper_install_confirm">¿Instalar el Asistente de Foldora O3 en iOS? Reemplaza a Foldora O3 Clip.</string>
     <string name="helper_remove_confirm">¿Desinstalar el Asistente de Foldora O3? Se quitarán las transferencias del portapapeles y la extensión para compartir de iOS.</string>
     <string name="helper_install">Instalar</string>
     <string name="helper_update">Actualizar el asistente</string>

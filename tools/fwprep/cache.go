@@ -1049,6 +1049,7 @@ var duoCodePatches = []codePatch{
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1).
+const macCacheUUID = "c208f2eb29b03d9eba5645fd90e37b16"
 const macNativeGlyphAddr = 0x18F2F57EC
 
 // libsystem_malloc's xzone pointer-range reservation
@@ -1065,6 +1066,13 @@ var macCodePatches = []codePatch{
 	// Metal path. IconServices then caches just the coloured enclosure.
 	// Choose the scale before CoreUI computes both the transform and the bounds.
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
+
+	// QuartzCore's vibrant text (CA::OGL::render_vibrant_color_matrix) loses its layer's
+	// opacity in a window drawn into a kept copy: copying the backdrop sets the current
+	// color to 1, and the function reads it only after that, so the sidebar labels of an
+	// unfocused Finder window stay bright. Read the color from the graphics state, as the
+	// caller (emit_filter) does: ldr x8, [x19, #0x2d8]; ldr d1, [x8, #0x20].
+	{addr: 0x18DEB6E6C, sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca", words: []uint32{0xF9416E68, 0xFD401101}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1074,7 +1082,7 @@ var patchesByCache = map[string][]codePatch{
 	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
-	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	macCacheUUID:                       macCodePatches,
 	duoCacheUUID:                       duoCodePatches,
 }
 
@@ -1087,6 +1095,7 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
+	macBluetoothAudio = 0
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -1117,6 +1126,12 @@ func selectCodePatches(dir string) {
 	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
+		if id == macCacheUUID {
+			const audio = "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio"
+			if addrs, err := imageAddresses(f.Name(), []string{audio}); err == nil && len(addrs) == 1 {
+				macBluetoothAudio = addrs[0]
+			}
+		}
 		if restoreForGPUByCache[id] {
 			replaced.Lock()
 			replaced.uuid = id
@@ -1346,6 +1361,58 @@ func checkCPUCode(path string, p codePatch) error {
 	return fmt.Errorf("%s: unexpected CPU patch target at %#x", filepath.Base(path), p.addr)
 }
 
+// In BluetoothAudio the controller-error logger returns to a branch back to
+// dispatch_time(NOW, 1s). Only change the delay on that failure path. A minute
+// still permits rediscovery, without polling every second for a pruned daemon.
+// Identify the site by the logger's diagnostic, its caller and the retry edge,
+// not by an address from a different release of macOS.
+func macHFPDelay(text []byte, base uint64) (codePatch, bool) {
+	const diagnostic = "Error getting controller info to determine HFP support\x00"
+	at := bytes.Index(text, []byte(diagnostic))
+	if at < 0 || bytes.Count(text, []byte(diagnostic)) != 1 {
+		return codePatch{}, false
+	}
+	// movz/movk x1, nanoseconds. Round the longer delay down to a multiple of 65536 ns
+	// so it too fits the original two instructions.
+	second := []uint32{0x52800001 | (1_000_000_000&65535)<<5, 0x72a00001 | (1_000_000_000>>16)<<5}
+	minute := []uint32{0xd2a00001 | ((60_000_000_000>>16)&65535)<<5, 0xf2c00001 | (60_000_000_000>>32)<<5}
+	from, to := second, minute
+	if !macDisabledDaemons["com.apple.bluetoothd"] {
+		from, to = to, from
+	}
+	word := func(i int) uint32 { return le.Uint32(text[i:]) }
+	var result codePatch
+	for i := 0; i+16 <= at; i += 4 {
+		// mov x0, #0 (DISPATCH_TIME_NOW), delay in x1, bl dispatch_time
+		if word(i) != 0xd2800000 || word(i+12)>>26 != 0x25 {
+			continue
+		}
+		a, b := word(i+4), word(i+8)
+		if !(a == from[0] && b == from[1] || a == to[0] && b == to[1]) {
+			continue
+		}
+		for j := i + 16; j+8 <= min(i+1024, at); j += 4 {
+			if word(j)>>26 != 0x25 || word(j+4) != branch(base+uint64(j+4), base+uint64(i)) {
+				continue
+			}
+			logger := j + int(int32(word(j)<<6)>>4)
+			if logger < 0 || logger+28 > at {
+				continue
+			}
+			page, add := adrpAdd(base+uint64(logger+20), 3, base+uint64(at))
+			if word(logger+20) != page || word(logger+24) != add {
+				continue
+			}
+			if result.addr != 0 {
+				return codePatch{}, false
+			}
+			result = codePatch{addr: base + uint64(i+4), expect: from, words: to}
+		}
+	}
+	return result, result.addr != 0
+}
+
+var macBluetoothAudio uint64
 var activePatches = codePatches
 
 // applyCodePatches makes the code patches in b. The patches that are not made already
@@ -1364,8 +1431,18 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
-	for i := range activePatches {
-		p := &activePatches[i]
+	patches := activePatches
+	for _, m := range maps {
+		if macBluetoothAudio == 0 || m.initp&4 == 0 || macBluetoothAudio < m.addr || macBluetoothAudio-m.addr >= m.size {
+			continue
+		}
+		start := m.foff + (macBluetoothAudio - m.addr)
+		if p, ok := macHFPDelay(b[start:min(start+65536, m.foff+m.size)], macBluetoothAudio); ok {
+			patches = append(slices.Clone(patches), p)
+		}
+	}
+	for i := range patches {
+		p := &patches[i]
 		if p.cpuSubcache != "" {
 			continue
 		}
@@ -1823,8 +1900,10 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 }
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
-// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-const macCachePatchVersion = "mac-5\n"
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
+// mac-6: opacity of vibrant text.
+// mac-7: back off BluetoothAudio HFP discovery.
+const macCachePatchVersion = "mac-7\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -2015,9 +2094,9 @@ func refreshMacCachePatches(root string) error {
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	// mac-4 already has the data repairs. The icon-only upgrade need not
+	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}
@@ -2034,6 +2113,12 @@ func refreshMacCachePatches(root string) error {
 			if !ready {
 				return nil // keep the old stamp so the retry state can be written next boot
 			}
+		}
+	case "mac-5\n":
+		// The indexes were invalidated by mac-5. Only retry a removal that failed then,
+		// as a boot without an upgrade does.
+		if _, err := refreshMacIconIndexes(root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot retry macOS icon indexes: %v\n", err)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {

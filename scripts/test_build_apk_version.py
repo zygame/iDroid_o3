@@ -14,7 +14,8 @@ class ApkVersion(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         (self.root / "scripts").mkdir()
-        shutil.copy(Path(__file__).with_name("build-apk.sh"), self.root / "scripts")
+        for script in ("build-apk.sh", "apk-version.sh"):
+            shutil.copy(Path(__file__).with_name(script), self.root / "scripts")
         jar = self.root / "sdk/platforms/android-37/android.jar"
         jar.parent.mkdir(parents=True)
         jar.touch()

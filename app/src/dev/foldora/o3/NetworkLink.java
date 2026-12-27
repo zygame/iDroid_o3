@@ -159,11 +159,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 current.releaseLock();
             }
             current = new NetworkLink(cm, home);
-            current.defaultNetwork = cm.getActiveNetwork();
-            if (current.defaultNetwork != null) {
-                try { current.defaultProperties = cm.getLinkProperties(current.defaultNetwork); }
-                catch (RuntimeException ignored) { }
-            }
             // Lock before publishing: a list written before the lock is held
             // is one the kernel reads as a dead publisher's stale snapshot.
             current.acquireLock();
@@ -173,6 +168,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
             cm.registerNetworkCallback(vpnReq, current.vpnCallback);
+            if (current.defaultNetwork == null) {
+                current.defaultNetwork = cm.getActiveNetwork();
+                if (current.defaultNetwork != null) {
+                    try { current.defaultProperties = cm.getLinkProperties(current.defaultNetwork); }
+                    catch (RuntimeException ignored) { }
+                }
+            }
             current.refreshAll();
         } catch (RuntimeException e) {
             if (current != null) {
@@ -265,7 +267,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (Network vpn : vpnNetworks) {
             if (vpn == null || seen.contains(vpn)) continue;
             try {
-                LinkProperties lp = cm.getLinkProperties(vpn);
+                LinkProperties lp = vpn.equals(defaultNetwork)
+                        ? defaultProperties : cm.getLinkProperties(vpn);
                 if (hasFullV4Default(lp)) {
                     seen.add(vpn);
                     out.add(snapshot(vpn, lp));

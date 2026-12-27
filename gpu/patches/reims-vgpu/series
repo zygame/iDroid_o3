@@ -62,3 +62,6 @@ decode-defer-whole-out-across-fence-updates.patch
 diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch
 os-graphics-c-support-direct-dma-buf-backing-for-reg.patch
 os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch
+Android-present-directly-via-AHardwareBuffer-and-SYN.patch
+pool-support-mapping-Shared-pool-pieces-via-exported.patch
+android-size-the-direct-AHB-ring-from-the-active-nat.patch

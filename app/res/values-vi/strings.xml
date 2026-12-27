@@ -5,6 +5,7 @@
     <string name="status_first_boot">Đang khởi động iOS lần đầu tiên</string>
     <string name="status_first_boot_detail">Việc này mất khoảng một phút. Các lần sau sẽ nhanh hơn.</string>
     <string name="status_failed">iOS không thể khởi động</string>
+    <string name="status_stopped">iOS đã dừng</string>
     <string name="status_failed_detail">Nhật ký nằm tại files/ikernel.log</string>
 
     <!-- Hướng dẫn lần đầu (SetupActivity). -->
@@ -149,27 +150,27 @@
     <!-- Cài đặt tệp IPA (InstallActivity, Installer). -->
     <string name="ipa_pick">Cài đặt IPA</string>
     <string name="ipa_pick_detail">Chọn tệp .ipa hoặc .tipa cục bộ để cài vào %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Thư mục Android chia sẻ</string>
-    <string name="folder_detail">Chọn thư mục cho phép ứng dụng iOS đọc (chỉ đọc), sau đó kết nối trong iDroid Assistant. Bản đã tải về vẫn nằm trong iOS.</string>
+    <string name="folder_detail">Chọn thư mục cho phép ứng dụng iOS đọc (chỉ đọc), sau đó kết nối trong Foldora O3 Assistant. Bản đã tải về vẫn nằm trong iOS.</string>
     <string name="folder_selected">Đang chia sẻ %1$s. Các bản đã tải về vẫn nằm trong iOS khi ngừng chia sẻ.</string>
     <string name="folder_choose">Chọn thư mục</string>
     <string name="folder_stop">Ngừng chia sẻ</string>
-    <string name="folder_ready">Đã cấp quyền thư mục. Hãy kết nối trong iDroid Assistant trên iOS.</string>
+    <string name="folder_ready">Đã cấp quyền thư mục. Hãy kết nối trong Foldora O3 Assistant trên iOS.</string>
     <string name="folder_failed">Không thể giữ quyền đọc cho thư mục này</string>
     <string name="share_detail">Quản lý ứng dụng iOS để nhận tệp IPA/TIPA và chuyển bộ nhớ tạm</string>
     <string name="share_detail_pad">Quản lý ứng dụng iPad để cài đặt tệp IPA và TIPA được chia sẻ</string>
-    <string name="helper_install_pad">Cài iDroid Assistant để mở tệp IPA và TIPA chia sẻ trên iPad?</string>
-    <string name="helper_remove_pad">Gỡ cài đặt iDroid Assistant và tiện ích chia sẻ trên iPad?</string>
-    <string name="helper_unavailable">Bản dựng này không kèm iDroid Assistant.</string>
-    <string name="helper_install_confirm">Cài đặt iDroid Assistant trên iOS? Ứng dụng này sẽ thay thế iDroid Clip.</string>
-    <string name="helper_remove_confirm">Gỡ cài đặt iDroid Assistant? Tính năng chuyển bộ nhớ tạm và tiện ích chia sẻ iOS sẽ bị gỡ.</string>
+    <string name="helper_install_pad">Cài Foldora O3 Assistant để mở tệp IPA và TIPA chia sẻ trên iPad?</string>
+    <string name="helper_remove_pad">Gỡ cài đặt Foldora O3 Assistant và tiện ích chia sẻ trên iPad?</string>
+    <string name="helper_unavailable">Bản dựng này không kèm Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Cài đặt Foldora O3 Assistant trên iOS? Ứng dụng này sẽ thay thế Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Gỡ cài đặt Foldora O3 Assistant? Tính năng chuyển bộ nhớ tạm và tiện ích chia sẻ iOS sẽ bị gỡ.</string>
     <string name="helper_install">Cài đặt</string>
     <string name="helper_update">Cập nhật trợ lý</string>
     <string name="helper_remove">Gỡ cài đặt</string>
     <string name="helper_offline">Hãy khởi động iOS trước khi gỡ trình trợ lý</string>
     <string name="share_pending">Đang cài đặt trên iOS. Vui lòng chờ biểu tượng Foldora O3 xuất hiện.</string>
-    <string name="share_failed">Không thể tải iDroid Assistant</string>
+    <string name="share_failed">Không thể tải Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Không có trình chọn tệp khả dụng.</string>
     <string name="ipa_invalid_selection">Không thể đọc mục đã chọn. Hãy chọn tệp IPA cục bộ.</string>
     <string name="ipa_target">Cài IPA bằng Foldora O3</string>

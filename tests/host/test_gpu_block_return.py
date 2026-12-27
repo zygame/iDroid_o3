@@ -67,6 +67,7 @@ struct Host {
   bool release_dma_buf_block(uint64_t, uint64_t, int) { return true; }
 ''' + methods('  struct BlockReturn {', '  void release_loop()') + r'''
   std::array<BlockReturn, kReturnSlots> returns_{};
+  std::vector<PendingSurfaceBlock> pending_surface_blocks_;
 ''' + methods('  struct BlockDeadline', '  // Reclaim detached pages') + methods(
     '  void reclaim_block(', '  static bool in_blocks(') + r'''
 };

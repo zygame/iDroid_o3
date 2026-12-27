@@ -1,6 +1,42 @@
 # Foldora O3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
-本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`61fc6a95`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+
+## 1529 之后的上游同步（源码）
+
+本次合并 [上游 78 个提交](https://github.com/tiann/iDroid/compare/61fc6a95...c265f1a5)。保留 Foldora O3 的安装 ID `dev.idroid.o3`、Java 包 `dev.foldora.o3`、Duo 双屏切换和滑动调度。
+
+- **显示与 GPU**　引入有序共享内存调用、独立呈现队列、AHardwareBuffer 直出和共享显存池。折叠换屏后按新窗口尺寸创建缓冲区。O3 独立显存块和共享池仍通过套接字接收 dma-buf 文件描述符。
+- **启动与内存**　合入应用冷启动预读、ADPF 提示和前台恢复预热。后台回收采用上游按内存与交换空间压力分级的策略，保留 O3 的进程优先级设置。
+- **设备与应用**　合入相机闪光灯、按需定位、音轨音量设置失败后重连、AirDrop 转接 Android 快速分享等改动。Duo 铰链事件和切屏操作使用协议预留编号，避免与定位、GPU 单向调用冲突。新增的客体组件需要随新包一起构建。
+- **验证范围**　上述改动仍需真机验证。上游 [#2892](https://github.com/tiann/iDroid/pull/2892)（TangYuanqing）已在此前的历史中，其视频补丁针对普通 iPhone 固件。未将该补丁的地址套用到 Duo `24B91034`，B 站绿屏仍待验证。
+
+<details>
+<summary>上游 PR 和作者（按 Git 署名）</summary>
+
+保留 O3 网站的发布源，未启用 #5136 和 #5137 中的上游广告配置及其检查。#5020 沿用 O3 已有的同一补丁。
+
+| 作者 | 上游 PR |
+| --- | --- |
+| weishu ([@tiann](https://github.com/tiann)) | [#5136](https://github.com/tiann/iDroid/pull/5136)、[#5129](https://github.com/tiann/iDroid/pull/5129)、[#5137](https://github.com/tiann/iDroid/pull/5137)、[#5139](https://github.com/tiann/iDroid/pull/5139)、[#5143](https://github.com/tiann/iDroid/pull/5143)、[#5146](https://github.com/tiann/iDroid/pull/5146)、[#5145](https://github.com/tiann/iDroid/pull/5145)、[#5150](https://github.com/tiann/iDroid/pull/5150)、[#5158](https://github.com/tiann/iDroid/pull/5158)、[#5168](https://github.com/tiann/iDroid/pull/5168)、[#5175](https://github.com/tiann/iDroid/pull/5175)、[#5182](https://github.com/tiann/iDroid/pull/5182)、[#5184](https://github.com/tiann/iDroid/pull/5184)、[#5186](https://github.com/tiann/iDroid/pull/5186)、[#5179](https://github.com/tiann/iDroid/pull/5179)、[#5192](https://github.com/tiann/iDroid/pull/5192)、[#5198](https://github.com/tiann/iDroid/pull/5198)、[#5199](https://github.com/tiann/iDroid/pull/5199)、[#5226](https://github.com/tiann/iDroid/pull/5226)、[#5233](https://github.com/tiann/iDroid/pull/5233)、[#5301](https://github.com/tiann/iDroid/pull/5301)、[#5318](https://github.com/tiann/iDroid/pull/5318)、[#5328](https://github.com/tiann/iDroid/pull/5328)、[#5334](https://github.com/tiann/iDroid/pull/5334)、[#5339](https://github.com/tiann/iDroid/pull/5339)、[#5340](https://github.com/tiann/iDroid/pull/5340)、[#5338](https://github.com/tiann/iDroid/pull/5338)、[#5365](https://github.com/tiann/iDroid/pull/5365)、[#5366](https://github.com/tiann/iDroid/pull/5366) |
+| Ronald Baker ([@johnson020202](https://github.com/johnson020202)) | [#5001](https://github.com/tiann/iDroid/pull/5001)、[#4570](https://github.com/tiann/iDroid/pull/4570)、[#4643](https://github.com/tiann/iDroid/pull/4643)、[#5083](https://github.com/tiann/iDroid/pull/5083)、[#5087](https://github.com/tiann/iDroid/pull/5087)、[#5099](https://github.com/tiann/iDroid/pull/5099)、[#5062](https://github.com/tiann/iDroid/pull/5062)、[#5069](https://github.com/tiann/iDroid/pull/5069)、[#5126](https://github.com/tiann/iDroid/pull/5126)、[#5162](https://github.com/tiann/iDroid/pull/5162)、[#5122](https://github.com/tiann/iDroid/pull/5122)、[#5079](https://github.com/tiann/iDroid/pull/5079)、[#5224](https://github.com/tiann/iDroid/pull/5224)、[#5200](https://github.com/tiann/iDroid/pull/5200)、[#5033](https://github.com/tiann/iDroid/pull/5033)、[#5181](https://github.com/tiann/iDroid/pull/5181) |
+| DuyKhang | [#4596](https://github.com/tiann/iDroid/pull/4596)、[#5031](https://github.com/tiann/iDroid/pull/5031)、[#5028](https://github.com/tiann/iDroid/pull/5028)、[#5030](https://github.com/tiann/iDroid/pull/5030)、[#5141](https://github.com/tiann/iDroid/pull/5141) |
+| Ádám Hidegkuti | [#4640](https://github.com/tiann/iDroid/pull/4640)、[#5015](https://github.com/tiann/iDroid/pull/5015)、[#5053](https://github.com/tiann/iDroid/pull/5053)、[#5065](https://github.com/tiann/iDroid/pull/5065)、[#5077](https://github.com/tiann/iDroid/pull/5077) |
+| marnekismann | [#5090](https://github.com/tiann/iDroid/pull/5090)、[#5081](https://github.com/tiann/iDroid/pull/5081)、[#5080](https://github.com/tiann/iDroid/pull/5080)、[#5088](https://github.com/tiann/iDroid/pull/5088)、[#5089](https://github.com/tiann/iDroid/pull/5089) |
+| BaranBey1331 ([@BaranBey1331](https://github.com/BaranBey1331)) | [#3726](https://github.com/tiann/iDroid/pull/3726)、[#5007](https://github.com/tiann/iDroid/pull/5007)、[#5005](https://github.com/tiann/iDroid/pull/5005)、[#5040](https://github.com/tiann/iDroid/pull/5040) |
+| Qiu Daomao | [#4994](https://github.com/tiann/iDroid/pull/4994)、[#4883](https://github.com/tiann/iDroid/pull/4883)、[#4877](https://github.com/tiann/iDroid/pull/4877) |
+| TeslaZY | [#4777](https://github.com/tiann/iDroid/pull/4777)、[#4780](https://github.com/tiann/iDroid/pull/4780) |
+| Jean Pierre | [#4671](https://github.com/tiann/iDroid/pull/4671) |
+| Nick B ([@hadobedo](https://github.com/hadobedo)) | [#5043](https://github.com/tiann/iDroid/pull/5043) |
+| tofu ([@eepytofu](https://github.com/eepytofu)) | [#5014](https://github.com/tiann/iDroid/pull/5014) |
+| Leon Wüste ([@Mindstorms123](https://github.com/Mindstorms123)) | [#4026](https://github.com/tiann/iDroid/pull/4026) |
+| 未央摩卡 ([@zzdwymk](https://github.com/zzdwymk)) | [#4901](https://github.com/tiann/iDroid/pull/4901) |
+| Lê Đức ([@leduc2404](https://github.com/leduc2404)) | [#5132](https://github.com/tiann/iDroid/pull/5132) |
+| Arlia Étoile ([@Arlia-Etoile](https://github.com/Arlia-Etoile)) | [#5020](https://github.com/tiann/iDroid/pull/5020) |
+| Lancy | [#5207](https://github.com/tiann/iDroid/pull/5207) |
+| Lakr ([@Lakr233](https://github.com/Lakr233)) | [#5336](https://github.com/tiann/iDroid/pull/5336) |
+
+</details>
 
 ## O3 1529 · 启动扫光动画、Duo 音频缓冲调整与绿屏诊断
 

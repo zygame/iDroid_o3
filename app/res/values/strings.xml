@@ -5,6 +5,7 @@
     <string name="status_first_boot">Starting iOS for the first time</string>
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
     <string name="status_failed">iOS did not start</string>
+    <string name="status_stopped">iOS stopped</string>
     <string name="status_failed_detail">Its log is files/ikernel.log</string>
     <string name="status_failed_phantom">Likely stopped by Android\'s 32 child-process limit. Lift it in Developer options or with ADB.</string>
 
@@ -89,8 +90,13 @@
     <string name="phantom_adb_note">The app cannot read the limit ADB sets. A device restart may undo it; if iOS stops after a restart, run the commands again.</string>
     <string name="battery_item">Battery optimization</string>
     <string name="battery_off">Off for Foldora O3</string>
-    <string name="battery_on">On: Android may stop the download or iOS in the background</string>
+    <string name="battery_on">On: may cause stuttering, slow resumes, or restart iOS in the background</string>
     <string name="battery_allow">Allow running in the background</string>
+    <string name="battery_warn_title">Battery optimization may cause lag</string>
+    <string name="battery_warn_body">Battery optimization is still on for Foldora O3. Android may throttle performance, cause severe stuttering when you switch back, freeze or restart iOS (losing open apps), or interrupt firmware downloads.</string>
+    <string name="battery_skip_confirm">Continue anyway</string>
+    <string name="battery_dont_ask">Don\'t remind me</string>
+    <string name="battery_settings_banner_detail">Tap to turn off battery optimization to avoid stuttering, slow resumes, or unexpected iOS restarts.</string>
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow Foldora O3 to auto-start and to run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
@@ -151,27 +157,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Install IPA</string>
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Shared Android folder</string>
-    <string name="folder_detail">Choose a folder for read-only access by iOS apps, then connect in iDroid Assistant. Downloaded copies stay in iOS.</string>
+    <string name="folder_detail">Choose a folder for read-only access by iOS apps, then connect in Foldora O3 Assistant. Downloaded copies stay in iOS.</string>
     <string name="folder_selected">Sharing %1$s. Downloaded copies stay in iOS when sharing stops.</string>
     <string name="folder_choose">Choose folder</string>
     <string name="folder_stop">Stop sharing</string>
-    <string name="folder_ready">Folder approved. Connect in iDroid Assistant in iOS.</string>
+    <string name="folder_ready">Folder approved. Connect in Foldora O3 Assistant in iOS.</string>
     <string name="folder_failed">Cannot retain read access to this folder</string>
     <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
     <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
-    <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>
-    <string name="helper_remove_pad">Uninstall iDroid Assistant and its iPad share extension?</string>
-    <string name="helper_unavailable">This build does not include iDroid Assistant.</string>
-    <string name="helper_install_confirm">Install iDroid Assistant in iOS? It replaces iDroid Clip.</string>
-    <string name="helper_remove_confirm">Uninstall iDroid Assistant? This removes clipboard transfers and the iOS share extension.</string>
+    <string name="helper_install_pad">Install Foldora O3 Assistant to open shared IPA and TIPA files on iPad?</string>
+    <string name="helper_remove_pad">Uninstall Foldora O3 Assistant and its iPad share extension?</string>
+    <string name="helper_unavailable">This build does not include Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Install Foldora O3 Assistant in iOS? It replaces Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Uninstall Foldora O3 Assistant? This removes clipboard transfers and the iOS share extension.</string>
     <string name="helper_install">Install</string>
     <string name="helper_update">Update assistant</string>
     <string name="helper_remove">Uninstall</string>
     <string name="helper_offline">Start iOS before uninstalling the assistant</string>
     <string name="share_pending">Installing in iOS. Wait for the Foldora O3 icon.</string>
-    <string name="share_failed">Cannot load iDroid Assistant</string>
+    <string name="share_failed">Cannot load Foldora O3 Assistant</string>
     <string name="ipa_no_picker">No file picker available.</string>
     <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install IPA with Foldora O3</string>

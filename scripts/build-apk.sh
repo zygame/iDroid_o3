@@ -221,6 +221,7 @@ mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
               build/camera/idroid-camera-zoom.dylib \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
+              build/guest-installer/idroid-airdrop.dylib \
               build/guest-installer/idroid-status-bar.dylib \
               build/guest-dns/idroid-dns build/guest-location/idroid-location; do
   if [ -f "$daemon" ]; then
@@ -258,6 +259,11 @@ if [ -f build/guest-installer/idroid-mac-input ]; then
   cp build/guest-installer/idroid-mac-input "$O/assets/daemons-mac/"
 else
   echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
+fi
+if [ -f build/guest-location/idroid-location-mac ]; then
+  cp build/guest-location/idroid-location-mac "$O/assets/daemons-mac/idroid-location"
+else
+  echo "build-apk.sh: no build/guest-location/idroid-location-mac"
 fi
 (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 if [ -d build/guest-installer/share ]; then

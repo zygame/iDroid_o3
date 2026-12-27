@@ -5,6 +5,7 @@
     <string name="status_first_boot">Se pornește iOS pentru prima dată</string>
     <string name="status_first_boot_detail">Aceasta durează aproximativ un minut. Pornirile ulterioare sunt mai rapide.</string>
     <string name="status_failed">iOS nu a pornit</string>
+    <string name="status_stopped">iOS s-a oprit</string>
     <string name="status_failed_detail">Jurnalul său este files/ikernel.log</string>
     <string name="status_failed_phantom">Probabil oprit de limita Android de 32 de procese secundare. Elimin-o din Opțiuni pentru dezvoltatori sau cu ADB.</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instalează IPA</string>
     <string name="ipa_pick_detail">Alege un fișier local .ipa sau .tipa pentru a-l instala în %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Folder Android partajat</string>
-    <string name="folder_detail">Alege un folder pentru acces doar în citire de către aplicațiile iOS, apoi conectează-te în iDroid Assistant. Copiile descărcate rămân în iOS.</string>
+    <string name="folder_detail">Alege un folder pentru acces doar în citire de către aplicațiile iOS, apoi conectează-te în Foldora O3 Assistant. Copiile descărcate rămân în iOS.</string>
     <string name="folder_selected">Se partajează %1$s. Copiile descărcate rămân în iOS la oprirea partajării.</string>
     <string name="folder_choose">Alege folderul</string>
     <string name="folder_stop">Oprește partajarea</string>
-    <string name="folder_ready">Folder aprobat. Conectează-te în iDroid Assistant din iOS.</string>
+    <string name="folder_ready">Folder aprobat. Conectează-te în Foldora O3 Assistant din iOS.</string>
     <string name="folder_failed">Nu se poate păstra accesul de citire la acest folder</string>
     <string name="share_detail">Gestionează aplicația iOS pentru fișierele IPA și TIPA partajate și transferurile din clipboard</string>
     <string name="share_detail_pad">Gestionează aplicația iPad pentru instalarea fișierelor IPA și TIPA partajate</string>
-    <string name="helper_install_pad">Instalezi iDroid Assistant pentru a deschide fișiere IPA și TIPA partajate pe iPad?</string>
-    <string name="helper_remove_pad">Dezinstalezi iDroid Assistant și extensia sa de partajare pentru iPad?</string>
-    <string name="helper_unavailable">Această versiune nu include iDroid Assistant.</string>
-    <string name="helper_install_confirm">Instalezi iDroid Assistant în iOS? Înlocuiește iDroid Clip.</string>
-    <string name="helper_remove_confirm">Dezinstalezi iDroid Assistant? Aceasta elimină transferurile prin clipboard și extensia de partajare iOS.</string>
+    <string name="helper_install_pad">Instalezi Foldora O3 Assistant pentru a deschide fișiere IPA și TIPA partajate pe iPad?</string>
+    <string name="helper_remove_pad">Dezinstalezi Foldora O3 Assistant și extensia sa de partajare pentru iPad?</string>
+    <string name="helper_unavailable">Această versiune nu include Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Instalezi Foldora O3 Assistant în iOS? Înlocuiește Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Dezinstalezi Foldora O3 Assistant? Aceasta elimină transferurile prin clipboard și extensia de partajare iOS.</string>
     <string name="helper_install">Instalează</string>
     <string name="helper_update">Actualizează asistentul</string>
     <string name="helper_remove">Dezinstalează</string>
     <string name="helper_offline">Pornește iOS înainte de a dezinstala asistentul</string>
     <string name="share_pending">Se instalează în iOS. Așteaptă pictograma Foldora O3.</string>
-    <string name="share_failed">Nu se poate încărca iDroid Assistant</string>
+    <string name="share_failed">Nu se poate încărca Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Nu este disponibil niciun selector de fișiere.</string>
     <string name="ipa_invalid_selection">Nu se poate citi selecția. Alege un fișier IPA local.</string>
     <string name="ipa_target">Instalează IPA cu Foldora O3</string>

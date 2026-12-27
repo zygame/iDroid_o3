@@ -4,6 +4,7 @@
     <string name="status_first_boot">Первый запуск iOS</string>
     <string name="status_first_boot_detail">Это займёт около минуты. Следующие запуски будут быстрее.</string>
     <string name="status_failed">iOS не запустилась</string>
+    <string name="status_stopped">iOS остановилась</string>
     <string name="status_failed_detail">Журнал: files/ikernel.log</string>
     <string name="setup_step">Шаг %1$d из %2$d</string>
     <string name="next">Далее</string>
@@ -149,7 +150,7 @@
     <string name="helper_install_pad">Установить Помощник Foldora O3 для открытия общих файлов IPA и TIPA на iPad?</string>
     <string name="helper_remove_pad">Удалить Помощник Foldora O3 и его расширение общего доступа iPad?</string>
     <string name="helper_unavailable">Эта сборка не включает Помощник Foldora O3.</string>
-    <string name="helper_install_confirm">Установить Помощник Foldora O3 в iOS? Он заменяет iDroid Clip.</string>
+    <string name="helper_install_confirm">Установить Помощник Foldora O3 в iOS? Он заменяет Foldora O3 Clip.</string>
     <string name="helper_remove_confirm">Удалить Помощник Foldora O3? Это удалит передачу буфера обмена и расширение общего доступа iOS.</string>
     <string name="helper_install">Установить</string>
     <string name="helper_update">Обновить помощник</string>

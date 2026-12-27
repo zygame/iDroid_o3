@@ -140,11 +140,19 @@ jobs:
               app/src/dev/foldora/o3/BluetoothInquiry.java|app/src/dev/foldora/o3/BluetoothDiscovery.java|\
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothRfcomm.java|\
               app/src/dev/foldora/o3/BluetoothHandoff.java|app/src/dev/foldora/o3/BootWait.java|\
+              app/src/dev/foldora/o3/BootStats.java|app/src/dev/foldora/o3/Kernel.java|\
               app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
               app/src/dev/foldora/o3/LocalSocketInput.java|app/src/dev/foldora/o3/LocationLink.java|\
               app/src/dev/foldora/o3/Gpu.java|app/src/dev/foldora/o3/NetworkLink.java|app/src/dev/foldora/o3/PanelView.java|\
               app/src/dev/foldora/o3/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
               tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
+                host_py=true ;;
+            esac
+            # The link numbers' registry and every source that declares one (test_link_numbers.py).
+            case "$f" in
+              docs/contracts/numbers.toml|app/jni/*|app/src/dev/foldora/o3/*Link*.java|\
+              app/src/dev/foldora/o3/PanelOutbox.java|app/src/dev/foldora/o3/PanelOutput.java|\
+              guest/audio/*|tools/*.c)
                 host_py=true ;;
             esac
             case "$f" in
@@ -218,7 +226,7 @@ jobs:
             app/src/dev/foldora/o3/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
             app/src/dev/foldora/o3/BluetoothSbc.java app/src/dev/foldora/o3/BluetoothSink.java \
             app/src/dev/foldora/o3/BluetoothRfcomm.java app/src/dev/foldora/o3/BluetoothRfcommClient.java \
-            tests/android/BluetoothSinkTest.java tests/android/BluetoothSbcTest.java \
+            tests/android/BluetoothSinkTest.java tests/android/BluetoothSbcTest.java tests/android/BluetoothRfcommTest.java \
             app/src/dev/foldora/o3/CarPlayRoute.java app/src/dev/foldora/o3/BluetoothHandoff.java tests/android/BluetoothHandoffTest.java \
             app/src/dev/foldora/o3/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/foldora/o3/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
@@ -229,6 +237,7 @@ jobs:
             app/src/dev/foldora/o3/GamepadRumble.java tests/host/GamepadRumbleTest.java \
             app/src/dev/foldora/o3/GamepadTouch.java tests/host/GamepadTouchTest.java \
             app/src/dev/foldora/o3/MotionAxes.java tests/host/MotionAxesTest.java \
+            app/src/dev/foldora/o3/LocationProviders.java tests/android/LocationProvidersTest.java \
             app/src/dev/foldora/o3/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/foldora/o3/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/foldora/o3/PanelOutbox.java tests/host/PanelOutboxTest.java \
@@ -249,6 +258,7 @@ jobs:
             app/src/dev/foldora/o3/CameraLensGeometry.java tests/android/CameraLensGeometryTest.java \
             app/src/dev/foldora/o3/CameraYuv.java tests/android/CameraYuvTest.java \
             app/src/dev/foldora/o3/CameraMetering.java tests/android/CameraMeteringTest.java \
+            app/src/dev/foldora/o3/CameraFlash.java tests/android/CameraFlashTest.java \
             app/src/dev/foldora/o3/ExitSummary.java tests/android/ExitSummaryTest.java \
             app/src/dev/foldora/o3/HapticDetector.java tests/android/HapticDetectorTest.java \
             app/src/dev/foldora/o3/RichTapWorker.java tests/android/RichTapWorkerTest.java \
@@ -259,6 +269,7 @@ jobs:
             app/src/dev/foldora/o3/ThermalSnapshot.java tests/android/ThermalSnapshotTest.java \
             app/src/dev/foldora/o3/NetworkSummary.java tests/host/NetworkSummaryTest.java \
             app/src/dev/foldora/o3/PhantomGuide.java tests/android/PhantomGuideTest.java \
+            app/src/dev/foldora/o3/BatteryPrompt.java tests/android/BatteryPromptTest.java \
             app/src/dev/foldora/o3/LockScreen.java tests/android/LockScreenTest.java \
             app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java \
             app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java
@@ -268,15 +279,22 @@ jobs:
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      GamepadRumbleTest GamepadTouchTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     InstallJobsTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
                      VolumeKeysTest RimTouchTest TouchSlotsTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \
-                     CameraSelectionTest CameraLensGeometryTest \
+                     CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest LockScreenTest CellularMappingTest BluetoothSbcTest DuoTurnsTest PinTest; do
+                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest DuoTurnsTest PinTest; do
             java -cp build/host/java-classes "dev.foldora.o3.$cls"
           done
+          # Against small stand-ins for Android's classes, which are kept out of the other tests.
+          mkdir -p build/host/airdrop-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/airdrop-classes \
+            $(find tests/host/airdrop-stubs -name '*.java') \
+            app/src/dev/foldora/o3/AirDropProvider.java app/src/dev/foldora/o3/GuestAirDrop.java \
+            tests/host/AirDropProviderTest.java
+          java -cp build/host/airdrop-classes dev.foldora.o3.AirDropProviderTest
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \

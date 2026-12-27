@@ -5,6 +5,7 @@
     <string name="status_first_boot">iOS ilk kez başlatılıyor</string>
     <string name="status_first_boot_detail">Bu yaklaşık bir dakika sürer. Sonraki başlatmalar daha hızlıdır.</string>
     <string name="status_failed">iOS başlatılamadı</string>
+    <string name="status_stopped">iOS durdu</string>
     <string name="status_failed_detail">Günlüğü files/ikernel.log dosyasında</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -161,7 +162,7 @@
     <string name="helper_install_pad">Paylaşılan IPA ve TIPA dosyalarını iPad\'de açmak için Foldora O3 Yardımcısı yüklensin mi?</string>
     <string name="helper_remove_pad">Foldora O3 Yardımcısı ve iPad paylaşım uzantısı kaldırılsın mı?</string>
     <string name="helper_unavailable">Bu derleme Foldora O3 Yardımcısı\'nı içermiyor.</string>
-    <string name="helper_install_confirm">Foldora O3 Yardımcısı iOS\'a yüklensin mi? iDroid Clip\'in yerini alır.</string>
+    <string name="helper_install_confirm">Foldora O3 Yardımcısı iOS\'a yüklensin mi? Foldora O3 Clip\'in yerini alır.</string>
     <string name="helper_remove_confirm">Foldora O3 Yardımcısı kaldırılsın mı? Bu, pano aktarımlarını ve iOS paylaşım uzantısını kaldırır.</string>
     <string name="helper_install">Yükle</string>
     <string name="helper_update">Yardımcıyı güncelle</string>

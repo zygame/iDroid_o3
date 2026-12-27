@@ -4,6 +4,7 @@
     <string name="status_first_boot">正在首次啟動 iOS</string>
     <string name="status_first_boot_detail">大約需要一分鐘，以後啟動會更快。</string>
     <string name="status_failed">iOS 沒有啟動</string>
+    <string name="status_stopped">iOS 已停止執行</string>
     <string name="status_failed_detail">日誌在 files/ikernel.log</string>
     <string name="status_failed_phantom">可能被 Android 的 32 子程序限制終止。請在開發者選項或用 ADB 解除限制。</string>
 
@@ -84,8 +85,13 @@
     <string name="phantom_adb_note">App 讀不到 ADB 設定的限制。重啟手機後設定可能失效；如果重啟後 iOS 被結束，請再執行一次。</string>
     <string name="battery_item">電池最佳化</string>
     <string name="battery_off">已對 Foldora O3 關閉</string>
-    <string name="battery_on">開啟中：Android 可能在後臺結束下載或 iOS</string>
+    <string name="battery_on">開啟中：可能導致卡頓、切回緩慢，或切到後臺後重啟 iOS</string>
     <string name="battery_allow">允許後臺執行</string>
+    <string name="battery_warn_title">電池最佳化可能導致卡頓</string>
+    <string name="battery_warn_body">Foldora O3 的電池最佳化尚未關閉。Android 可能會限制效能並壓縮後臺記憶體，導致切回時嚴重卡頓、回應緩慢，甚至凍結或直接重啟 iOS（遺失未儲存的 App 狀態），也可能中斷韌體下載。</string>
+    <string name="battery_skip_confirm">仍然繼續</string>
+    <string name="battery_dont_ask">不再提醒</string>
+    <string name="battery_settings_banner_detail">點按關閉電池最佳化，避免切回卡頓、回應緩慢或 iOS 被結束重啟。</string>
     <string name="vendor_hint">部分手機（小米、華為、OPPO、vivo 等）還需要在系統的應用設定中允許 Foldora O3 自啟動和後臺執行。</string>
 
     <string name="firmware_title">iOS 韌體</string>
@@ -139,27 +145,27 @@
     <!-- 安裝分享給 Foldora O3 或用它開啟的 IPA 檔案（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安裝 IPA</string>
     <string name="ipa_pick_detail">從安卓本地選擇 .ipa 或 .tipa 檔案並安裝到 %1$s</string>
-    <string name="share_install">iDroid 助手</string>
+    <string name="share_install">Foldora O3 助手</string>
     <string name="folder_title">共用 Android 資料夾</string>
-    <string name="folder_detail">選擇要讓 iOS App 以唯讀方式存取的資料夾，再透過 iDroid 助手連線。已下載的副本會保留在 iOS 中。</string>
+    <string name="folder_detail">選擇要讓 iOS App 以唯讀方式存取的資料夾，再透過 Foldora O3 助手連線。已下載的副本會保留在 iOS 中。</string>
     <string name="folder_selected">正在共用 %1$s。停止共用後，已下載的副本仍會保留在 iOS 中。</string>
     <string name="folder_choose">選擇資料夾</string>
     <string name="folder_stop">停止共用</string>
-    <string name="folder_ready">已取得資料夾的存取權。請在 iOS 中開啟 iDroid 助手並連線。</string>
+    <string name="folder_ready">已取得資料夾的存取權。請在 iOS 中開啟 Foldora O3 助手並連線。</string>
     <string name="folder_failed">無法保留此資料夾的讀取權限</string>
     <string name="share_detail">管理 iOS 助手，用於分享安裝 IPA、TIPA 和傳遞剪貼簿文字</string>
     <string name="share_detail_pad">管理 iPad 助手，用於分享安裝 IPA、TIPA 檔案</string>
-    <string name="helper_install_pad">在 iPad 中安裝 iDroid 助手，以便從分享選單安裝 IPA、TIPA 檔案？</string>
-    <string name="helper_remove_pad">是否解除安裝 iDroid 助手及其 iPad 分享擴充套件？</string>
-    <string name="helper_unavailable">此版本未包含 iDroid 助手。</string>
-    <string name="helper_install_confirm">在 iOS 中安裝 iDroid 助手？助手會替代原有的 iDroid Clip。</string>
-    <string name="helper_remove_confirm">是否解除安裝 iDroid 助手？解除安裝後將無法從 iOS 分享安裝包或傳遞剪貼簿文字。</string>
+    <string name="helper_install_pad">在 iPad 中安裝 Foldora O3 助手，以便從分享選單安裝 IPA、TIPA 檔案？</string>
+    <string name="helper_remove_pad">是否解除安裝 Foldora O3 助手及其 iPad 分享擴充套件？</string>
+    <string name="helper_unavailable">此版本未包含 Foldora O3 助手。</string>
+    <string name="helper_install_confirm">在 iOS 中安裝 Foldora O3 助手？助手會替代原有的 Foldora O3 Clip。</string>
+    <string name="helper_remove_confirm">是否解除安裝 Foldora O3 助手？解除安裝後將無法從 iOS 分享安裝包或傳遞剪貼簿文字。</string>
     <string name="helper_install">安裝</string>
     <string name="helper_update">更新助手</string>
     <string name="helper_remove">解除安裝</string>
     <string name="helper_offline">請先啟動 iOS 再解除安裝助手</string>
     <string name="share_pending">正在安裝，請等待 iOS 桌面出現 Foldora O3 圖示</string>
-    <string name="share_failed">無法載入 iDroid 助手</string>
+    <string name="share_failed">無法載入 Foldora O3 助手</string>
     <string name="ipa_no_picker">無法開啟系統檔案選擇器</string>
     <string name="ipa_invalid_selection">無法讀取所選檔案，請重新選擇本地 IPA 檔案</string>
     <string name="ipa_target">透過 Foldora O3 安裝 IPA</string>
@@ -420,4 +426,21 @@
     <string name="staging_failed">仍有部分暫存檔案未刪除。請再試一次。</string>
     <string name="staging_title">要清除 %1$s 未完成的安裝嗎？</string>
     <string name="staging_working">正在清除暫存安裝檔案…</string>
+    <string name="homeview_zoom_guest">將雙指手勢傳送給 HomeView</string>
+    <string name="homeview_zoom_panel">使用雙指縮放 HomeView 畫面</string>
+    <string name="phantom_step_skip">若已顯示則略過</string>
+    <string name="settings_bottom_room">底部留白</string>
+    <string name="settings_bottom_room_off">iOS 畫面延伸至螢幕最底部；Android 的主畫面手勢可能會攔截該處的上滑操作</string>
+    <string name="settings_bottom_room_on">Android 導覽列保持隱藏，底部保留黑邊，避免從 iOS 底部上滑時觸發 Android 的主畫面手勢</string>
+    <string name="settings_color_style">動態色彩</string>
+    <string name="settings_color_style_detail">使用桌布色彩（Monet）取代預設綠色</string>
+    <string name="settings_mac_orientation">顯示方向</string>
+    <string name="settings_mac_orientation_landscape">橫向</string>
+    <string name="settings_mac_orientation_portrait">直向</string>
+    <string name="settings_pin_screen">鎖定在 Foldora O3 中</string>
+    <string name="settings_pin_screen_off">可用系統手勢離開 Foldora O3</string>
+    <string name="settings_pin_screen_on">開啟時要求 Android 釘選螢幕，阻止返回 Android 主畫面、開啟最近使用的應用程式及下拉通知欄的手勢</string>
+    <string name="settings_right_edge_home">右緣返回手勢回到主畫面</string>
+    <string name="settings_right_edge_home_off">右緣滑動會排除於 Android 返回之外，並轉傳給 iOS</string>
+    <string name="settings_right_edge_home_on">從 Android 右緣向內滑動會按下 iOS 主畫面，而非傳送給 iOS</string>
 </resources>

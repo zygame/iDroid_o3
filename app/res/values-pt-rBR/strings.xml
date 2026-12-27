@@ -5,6 +5,7 @@
     <string name="status_first_boot">Iniciando o iOS pela primeira vez</string>
     <string name="status_first_boot_detail">Leva cerca de um minuto. As próximas inicializações são mais rápidas.</string>
     <string name="status_failed">O iOS não iniciou</string>
+    <string name="status_stopped">O iOS parou</string>
     <string name="status_failed_detail">O log fica em files/ikernel.log</string>
 
     <!-- The first-run guide (SetupActivity). -->
@@ -143,27 +144,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instalar IPA</string>
     <string name="ipa_pick_detail">Escolha um arquivo .ipa ou .tipa local para instalar em %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Pasta compartilhada do Android</string>
-    <string name="folder_detail">Escolha uma pasta para acesso somente leitura por apps do iOS e conecte-se no iDroid Assistant. As cópias baixadas ficam no iOS.</string>
+    <string name="folder_detail">Escolha uma pasta para acesso somente leitura por apps do iOS e conecte-se no Foldora O3 Assistant. As cópias baixadas ficam no iOS.</string>
     <string name="folder_selected">Compartilhando %1$s. As cópias baixadas ficam no iOS quando o compartilhamento termina.</string>
     <string name="folder_choose">Escolher pasta</string>
     <string name="folder_stop">Parar de compartilhar</string>
-    <string name="folder_ready">Pasta aprovada. Conecte-se no iDroid Assistant no iOS.</string>
+    <string name="folder_ready">Pasta aprovada. Conecte-se no Foldora O3 Assistant no iOS.</string>
     <string name="folder_failed">Não é possível manter o acesso de leitura a esta pasta</string>
     <string name="share_detail">Gerencie o app do iOS para arquivos IPA e TIPA compartilhados e transferências da área de transferência</string>
     <string name="share_detail_pad">Gerencie o app do iPad para instalar arquivos IPA e TIPA compartilhados</string>
-    <string name="helper_install_pad">Instalar o iDroid Assistant para abrir arquivos IPA e TIPA compartilhados no iPad?</string>
-    <string name="helper_remove_pad">Desinstalar o iDroid Assistant e sua extensão de compartilhamento do iPad?</string>
-    <string name="helper_unavailable">Esta versão não inclui o iDroid Assistant.</string>
-    <string name="helper_install_confirm">Instalar o iDroid Assistant no iOS? Ele substitui o iDroid Clip.</string>
-    <string name="helper_remove_confirm">Desinstalar o iDroid Assistant? Isso remove as transferências da área de transferência e a extensão de compartilhamento do iOS.</string>
+    <string name="helper_install_pad">Instalar o Foldora O3 Assistant para abrir arquivos IPA e TIPA compartilhados no iPad?</string>
+    <string name="helper_remove_pad">Desinstalar o Foldora O3 Assistant e sua extensão de compartilhamento do iPad?</string>
+    <string name="helper_unavailable">Esta versão não inclui o Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Instalar o Foldora O3 Assistant no iOS? Ele substitui o Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Desinstalar o Foldora O3 Assistant? Isso remove as transferências da área de transferência e a extensão de compartilhamento do iOS.</string>
     <string name="helper_install">Instalar</string>
     <string name="helper_update">Atualizar assistente</string>
     <string name="helper_remove">Desinstalar</string>
     <string name="helper_offline">Inicie o iOS antes de desinstalar o assistente</string>
     <string name="share_pending">Instalando no iOS. Aguarde o ícone do Foldora O3.</string>
-    <string name="share_failed">Não foi possível carregar o iDroid Assistant</string>
+    <string name="share_failed">Não foi possível carregar o Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Nenhum seletor de arquivos disponível.</string>
     <string name="ipa_invalid_selection">Não foi possível ler a seleção. Escolha um arquivo IPA local.</string>
     <string name="ipa_target">Instalar IPA com o Foldora O3</string>

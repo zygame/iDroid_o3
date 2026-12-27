@@ -5,6 +5,7 @@
     <string name="status_first_boot">Перший запуск iOS</string>
     <string name="status_first_boot_detail">Це займе близько хвилини. Наступні запуски будуть швидшими.</string>
     <string name="status_failed">iOS не запустилася</string>
+    <string name="status_stopped">iOS зупинилася</string>
     <string name="status_failed_detail">Її журнал міститься у файлі files/ikernel.log</string>
     <string name="status_failed_phantom">Ймовірно, роботу зупинено обмеженням Android на 32 дочірні процеси. Зніміть його в Параметрах розробника або через ADB.</string>
 
@@ -151,27 +152,27 @@
     <!-- Installing an IPA file shared to Foldora O3 or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Установити IPA</string>
     <string name="ipa_pick_detail">Виберіть локальний файл .ipa або .tipa для встановлення в %1$s</string>
-    <string name="share_install">iDroid Assistant</string>
+    <string name="share_install">Foldora O3 Assistant</string>
     <string name="folder_title">Спільна папка Android</string>
-    <string name="folder_detail">Виберіть папку для доступу лише для читання застосунками iOS, а потім підключіться в iDroid Assistant. Завантажені копії залишаються в iOS.</string>
+    <string name="folder_detail">Виберіть папку для доступу лише для читання застосунками iOS, а потім підключіться в Foldora O3 Assistant. Завантажені копії залишаються в iOS.</string>
     <string name="folder_selected">Надано доступ до %1$s. Завантажені копії залишаться в iOS після припинення спільного доступу.</string>
     <string name="folder_choose">Вибрати папку</string>
     <string name="folder_stop">Припинити спільний доступ</string>
-    <string name="folder_ready">Папку схвалено. Підключіться в iDroid Assistant в iOS.</string>
+    <string name="folder_ready">Папку схвалено. Підключіться в Foldora O3 Assistant в iOS.</string>
     <string name="folder_failed">Не вдалося зберегти доступ для читання до цієї папки</string>
     <string name="share_detail">Керування застосунком iOS для спільних файлів IPA та TIPA і буфера обміну</string>
     <string name="share_detail_pad">Керування застосунком iPad для встановлення спільних файлів IPA та TIPA</string>
-    <string name="helper_install_pad">Установити iDroid Assistant для відкриття спільних файлів IPA та TIPA на iPad?</string>
-    <string name="helper_remove_pad">Видалити iDroid Assistant і його розширення спільного доступу на iPad?</string>
-    <string name="helper_unavailable">Ця збірка не містить iDroid Assistant.</string>
-    <string name="helper_install_confirm">Установити iDroid Assistant в iOS? Він замінить iDroid Clip.</string>
-    <string name="helper_remove_confirm">Видалити iDroid Assistant? Це вилучить передавання буфера обміну та розширення спільного доступу iOS.</string>
+    <string name="helper_install_pad">Установити Foldora O3 Assistant для відкриття спільних файлів IPA та TIPA на iPad?</string>
+    <string name="helper_remove_pad">Видалити Foldora O3 Assistant і його розширення спільного доступу на iPad?</string>
+    <string name="helper_unavailable">Ця збірка не містить Foldora O3 Assistant.</string>
+    <string name="helper_install_confirm">Установити Foldora O3 Assistant в iOS? Він замінить Foldora O3 Clip.</string>
+    <string name="helper_remove_confirm">Видалити Foldora O3 Assistant? Це вилучить передавання буфера обміну та розширення спільного доступу iOS.</string>
     <string name="helper_install">Установити</string>
     <string name="helper_update">Оновити помічник</string>
     <string name="helper_remove">Видалити</string>
     <string name="helper_offline">Запустіть iOS перед видаленням помічника</string>
     <string name="share_pending">Установлення в iOS. Зачекайте появи значка Foldora O3.</string>
-    <string name="share_failed">Не вдалося завантажити iDroid Assistant</string>
+    <string name="share_failed">Не вдалося завантажити Foldora O3 Assistant</string>
     <string name="ipa_no_picker">Немає доступного засобу вибору файлів.</string>
     <string name="ipa_invalid_selection">Не вдалося прочитати вибраний файл. Виберіть локальний файл IPA.</string>
     <string name="ipa_target">Установити IPA через Foldora O3</string>

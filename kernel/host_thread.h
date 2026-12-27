@@ -8,4 +8,7 @@ namespace idroid {
 // thread that will run guest code takes it in thread_prepare).
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
 
+// This thread is being ended by thread_terminate: a wait should end without taking anything.
+bool thread_ending();
+
 }  // namespace idroid
