@@ -18,6 +18,26 @@ inline constexpr char kStandard[] = "/System/Library/MediaCapture/ISP.mediacaptu
 inline constexpr char kProvider[] = "/usr/libexec/idroid-camera/ISP.mediacapture";
 inline constexpr char kEnvironment[] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera/ISP.mediacapture";
 static_assert(std::string_view(kEnvironment).substr(sizeof("DYLD_INSERT_LIBRARIES=") - 1) == kProvider);
+inline constexpr char kPreview[] = "/usr/libexec/idroid-duo-preview.dylib";
+inline constexpr char kView[] = "/usr/libexec/idroid-duo-camera-view.dylib";
+inline constexpr char kZoom[] = "/usr/libexec/idroid-camera-zoom.dylib";
+inline constexpr char kCaptureEnvironment[] =
+    "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera/ISP.mediacapture:/usr/libexec/idroid-duo-preview.dylib";
+inline constexpr char kZoomEnvironment[] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+inline constexpr char kViewEnvironment[] =
+    "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib:/usr/libexec/idroid-duo-camera-view.dylib";
+static_assert(std::string_view(kCaptureEnvironment).starts_with(kEnvironment) &&
+              std::string_view(kCaptureEnvironment).substr(sizeof(kEnvironment)) == kPreview);
+static_assert(std::string_view(kViewEnvironment).starts_with(kZoomEnvironment) &&
+              std::string_view(kViewEnvironment).substr(sizeof(kZoomEnvironment)) == kView);
+
+// Kernel.java sets this for a normal lhasa boot only after fwprep verifies
+// the provider. Keep all other boards and custom environments on their usual path.
+inline bool preview_enabled(const char* setting, std::string_view machine, std::string_view target,
+                            std::string_view build, bool camera_gpu) {
+  return camera_gpu && setting && std::string_view(setting) == "1" &&
+         machine == "iPhone19,4" && (target == "V68" || target == "v68") && build == "24B91034";
+}
 
 inline bool eligible(std::string_view program, std::string_view machine, std::string_view build,
                      bool camera_gpu, const char* const* vars, int count) {

@@ -622,6 +622,16 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
+static bool duo_camera_adapter(const char* adapter) {
+  const auto& model = identity::get();
+  char host[path::kMax];
+  struct stat st;
+  return duo_camera::preview_enabled(getenv("IDROID_DUO_CAMERA_PREVIEW"), model.machine, model.target_type,
+                                     model.os_build, gpu::has_host() && !gpu::kept_from("cameracaptured")) &&
+         path::resolve(adapter, false, host) == 0 && lstat(host, &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_size > 0 && access(host, R_OK) == 0;
+}
+
 // The strings added to a program's environment, into `out` (room for 20): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
@@ -655,8 +665,9 @@ int guest_env(const char* gpath, const char** out) {
       if (path::resolve(duo_camera::kStandard, false, standard) == 0 &&
           path::resolve(duo_camera::kProvider, false, alternate) == 0 &&
           duo_camera::prepared(ready, standard, alternate)) {
-        out[n++] = duo_camera::kEnvironment;
-        logf("ikernel: camera Duo provider requested from %s", duo_camera::kProvider);
+        const bool preview = duo_camera_adapter(duo_camera::kPreview);
+        out[n++] = preview ? duo_camera::kCaptureEnvironment : duo_camera::kEnvironment;
+        logf("ikernel: camera Duo provider requested from %s preview=%d", duo_camera::kProvider, preview);
       } else {
         logf("ikernel: camera Duo provider skipped: %s",
              ready && strcmp(ready, "1") ? "not prepared this boot" : "missing or mismatched copies");
@@ -685,8 +696,11 @@ int guest_env(const char* gpath, const char** out) {
     char identifier[64], host[path::kMax];
     if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
         std::string_view(identifier) == "com.apple.camera" &&
-        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+        path::resolve(duo_camera::kZoom, true, host) == 0 && access(host, R_OK) == 0) {
+      const bool view = duo_camera_adapter(duo_camera::kView);
+      out[n++] = view ? duo_camera::kViewEnvironment : duo_camera::kZoomEnvironment;
+      if (view) logf("ikernel: camera Duo rear preview orientation requested");
+    }
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.

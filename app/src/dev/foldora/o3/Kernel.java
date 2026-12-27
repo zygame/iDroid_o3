@@ -252,13 +252,16 @@ final class Kernel {
         boolean islandFill = "always".equals(islandMode);
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
-        java.util.concurrent.atomic.AtomicBoolean cameraReady = new java.util.concurrent.atomic.AtomicBoolean();
+        boolean duoPreview = device == Device.DUO && camera && !safe && !customArgs && program.isEmpty()
+                && "lhasa".equals(android.os.Build.DEVICE);
+        java.util.concurrent.atomic.AtomicReference<GuestFiles.CameraPrep> cameraReady =
+                new java.util.concurrent.atomic.AtomicReference<>(GuestFiles.CameraPrep.NONE);
         Runnable guestPrep = () -> {
             // A safe boot leaves the Lock Screen off, so recovery is never behind a
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            cameraReady.set(GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen));
+            cameraReady.set(GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen, duoPreview));
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -422,7 +425,13 @@ final class Kernel {
             String hole = device == Device.PHONE && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;
             // A failed preparation may leave two matching files from an older APK.
-            if (device == Device.DUO) builder.environment().put("FOLDORA_DUO_ISP_READY", cameraReady.get() ? "1" : "0");
+            builder.environment().remove("IDROID_DUO_CAMERA_PREVIEW");
+            if (device == Device.DUO) {
+                GuestFiles.CameraPrep prep = cameraReady.get();
+                builder.environment().put("FOLDORA_DUO_ISP_READY", prep != GuestFiles.CameraPrep.NONE ? "1" : "0");
+                if (prep == GuestFiles.CameraPrep.DUO && !cpuDisplay)
+                    builder.environment().put("IDROID_DUO_CAMERA_PREVIEW", "1");
+            }
             if (cadenceFile != null) builder.environment().put("FOLDORA_CADENCE", cadenceFile);
             if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
             process = builder
