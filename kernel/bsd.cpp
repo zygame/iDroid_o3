@@ -4130,18 +4130,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel: {
+      const int fd = static_cast<int>(a[0]);
+      const off_t offset = static_cast<off_t>(a[3]);
       int cnt = static_cast<int>(a[2]);
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      ssize_t r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      // Cancellation can arrive during iovec copy or fault recovery. Check at
+      // syscall entry on both attempts. Linux arm64 takes the full offset in x3.
+      auto do_preadv = [&] {
+        return pthread_cancel::use_cancel_syscall()
+                   ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
+                         SYS_preadv, fd, reinterpret_cast<long>(iovs), cnt, offset))
+                   : preadv(fd, iovs, cnt, offset);
+      };
+      ssize_t r = do_preadv();
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
-        if (hit) r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+        if (hit) r = do_preadv();
       }
-      return transfer(a[0], false, host(r));
+      return transfer(fd, false, host(r));
     }
     case B_pwritev: case B_pwritev_nocancel: {
       int cnt = static_cast<int>(a[2]);
