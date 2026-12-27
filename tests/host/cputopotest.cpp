@@ -49,6 +49,23 @@ int main() {
     check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
     home_cores::owner = nullptr;
   }
+  {
+    // Model the two loads on either side of the watcher's continue.
+    // No thread scheduling or changes to the test process's affinity.
+    struct {
+      std::mutex lock;
+      bool placed = true;
+      void restore() { placed = false; }
+    } state;
+    std::atomic<uint32_t> deadline{180};
+    home_cores::until = &deadline;
+    check(home_cores::watch_deadline(state) == 180 && state.placed,
+          "a renewed drag keeps its placement");
+    deadline.store(0);  // Cancel after the watcher chose to stay placed.
+    check(!home_cores::watch_deadline(state) && !state.placed,
+          "cancel after renewal restores placement before the indefinite wait");
+    home_cores::until = nullptr;
+  }
   // 1. parse_cpu_list: spaces, ranges, commas, duplicates, empty/whitespace
   {
     cpu_set_t s;
