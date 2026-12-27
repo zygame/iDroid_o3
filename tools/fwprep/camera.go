@@ -32,6 +32,10 @@ func lensMaxFrameRate(rate int) int {
 // The phone's capture profile (board D27). The guest provider reads this path on every device.
 const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"
 
+// The Duo caches the system ISP under the canonical name. Keep a second
+// copy of our provider for cameracaptured's private load path (duo_camera.h).
+const duoCameraProvider = "usr/libexec/idroid-camera/ISP.mediacapture"
+
 // The iPad's (iPad14,1, board J310), which CMCapture itself reads there.
 const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J310/AVCaptureSession.plist"
 
@@ -301,6 +305,21 @@ func cameraCmd(args []string) error {
 	if choice.board == "V68" && !slicesContain(slices, "arm64e_x1") {
 		cameraLogf("provider has no arm64e_x1 slice for this V68 (arm64e_x1) guest: " +
 			"whether its cameracaptured loads the arm64e slice is unverified")
+	}
+	// Stage the private copy first. A failed upgrade here must leave the
+	// standard provider and its working profiles together. The kernel checks
+	// both copies before requesting the private one.
+	if choice.board == "V68" {
+		alternate := filepath.Join(root, duoCameraProvider)
+		if err = os.MkdirAll(filepath.Dir(alternate), 0755); err != nil {
+			return fmt.Errorf("creating Duo camera directory: %w", err)
+		}
+		if err = writeCameraFile(alternate, module); err != nil {
+			return fmt.Errorf("staging Duo camera provider: %w", err)
+		}
+		if err = verifyCameraFile("Duo private ISP provider", rel(alternate), alternate, module); err != nil {
+			return err
+		}
 	}
 	target := filepath.Join(root, "System/Library/MediaCapture/ISP.mediacapture")
 	if err = os.MkdirAll(filepath.Dir(target), 0755); err != nil {

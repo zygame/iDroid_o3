@@ -46,7 +46,8 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+    /** True only if this boot successfully prepared the camera provider and profiles. */
+    static boolean install(Context c, File root, boolean enableCamera, boolean enableSileo,
             boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
@@ -55,7 +56,7 @@ final class GuestFiles {
             daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
-            return;
+            return false;
         }
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
@@ -72,7 +73,7 @@ final class GuestFiles {
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root, false, null, null);
             registry(c, root);
-            return;
+            return false;
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -100,7 +101,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
-        if (enableCamera) camera(c, root);
+        boolean cameraReady = enableCamera && camera(c, root);
         File downloads = SileoDownload.dir(root.getParentFile());
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
@@ -112,6 +113,7 @@ final class GuestFiles {
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+        return cameraReady;
     }
 
     /**
@@ -381,7 +383,7 @@ final class GuestFiles {
      * black guest camera with only "paused, no stream" left every one of those
      * indistinguishable, and an old fwprep-camera.log read as this boot's.
      */
-    private static void camera(Context c, File root) {
+    private static boolean camera(Context c, File root) {
         String run = System.currentTimeMillis() + "-"
                 + Integer.toHexString((int) (System.nanoTime() & 0xffff));
         // Beside the root (files/duo/ on an iPhone Duo), where LogShare collects
@@ -389,6 +391,7 @@ final class GuestFiles {
         // archive, so a failed preparation was indistinguishable from success.
         File logFile = new File(root.getParentFile() != null ? root.getParentFile() : c.getFilesDir(),
                 "fwprep-camera.log");
+        boolean ready = false;
         int assets = -1;
         long staged = -1;
         String lenses = "unavailable", inventory = "none", fwprep = "not run", result = "failed";
@@ -407,7 +410,7 @@ final class GuestFiles {
                     + " files, staged provider " + (staged < 0 ? "missing" : staged + " bytes"));
             if (assets == 0) {
                 result = "skipped: no camera provider in this build";
-                return;
+                return false;
             }
             org.json.JSONObject found = null;
             try {
@@ -437,7 +440,7 @@ final class GuestFiles {
                     found, microphone);
             if (command.builder == null) {
                 result = "skipped: " + command.skip;
-                return;
+                return false;
             }
             inventory = command.staleInventory ? "stale (saved from an earlier boot)" : "fresh";
             Log.i(TAG, "Camera preparation run=" + run + ": running fwprep camera with "
@@ -450,7 +453,8 @@ final class GuestFiles {
                 result = "failed: fwprep camera timed out";
             } else {
                 fwprep = "exit " + p.exitValue();
-                result = p.exitValue() == 0 ? "done" : "failed: fwprep camera exit " + p.exitValue();
+                ready = p.exitValue() == 0;
+                result = ready ? "done" : "failed: fwprep camera exit " + p.exitValue();
             }
         } catch (IOException | SecurityException e) {
             fwprep = fwprep.equals("not run") ? "failed to start" : fwprep;
@@ -472,6 +476,7 @@ final class GuestFiles {
                 Log.w(TAG, "Camera preparation run=" + run + ": cannot append to " + logFile, e);
             }
         }
+        return ready;
     }
 
     /**
