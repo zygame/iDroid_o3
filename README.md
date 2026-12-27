@@ -38,6 +38,15 @@
 
 </details>
 
+## 1529 之后的 Duo 修复（源码）
+
+感谢 [@Huang-LM](https://github.com/Huang-LM) 提交的两项修复。
+
+- [#3](https://github.com/zygame/iDroid_o3/pull/3) 在桌面连续拖动被取消时恢复原先的 CPU 亲和性，避免 SpringBoard 在等待下一次触控时仍被限制在大核上。保留其他组件主动设置的新亲和性。
+- [#4](https://github.com/zygame/iDroid_o3/pull/4) 仅对 `iPhone19,4 / 24B91034` 的 `cameracaptured` 优先请求独立路径下的 ISP，避免标准路径可能命中系统共享缓存。Android 启动时要求本轮相机准备成功，内核还会比对两份 ISP 的完整内容。准备失败或副本不一致时跳过预加载。
+
+相机仍需真机验证。按顺序查看 `fwprep-camera.log` 的准备结果、`ikernel.log` 的 `camera Duo provider requested` 或 `skipped`、`camera-provider open`（`copy=private`）和可执行映射、`camera-provider create`，最后核对 `iDroidCamera` 的 `guest stream connected` 与 `first frame sent to the guest`。预加载请求本身不能证明预览成功。
+
 ## O3 1529 · 启动扫光动画、Duo 音频缓冲调整与绿屏诊断
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1529-o3`。同签名可覆盖安装 1528，沿用 A 或 E 的选择。

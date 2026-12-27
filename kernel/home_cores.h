@@ -136,12 +136,24 @@ inline std::unique_lock<std::mutex> before_clone() {
   return guard;
 }
 
+// A drag extension can keep the placement across iterations. Cancel may
+// clear the deadline after that decision but before this load. Restore
+// before sleeping indefinitely, with the lock released for the wait.
+inline uint32_t watch_deadline(auto& placement) {
+  const uint32_t end = until->load();
+  if (!end) {
+    std::lock_guard guard(placement.lock);
+    placement.restore();
+  }
+  return end;
+}
+
 // Sleep in SpringBoard itself. No foreign TID to look up or reuse, no polling,
 // and a bounded wait even on a long press that never produces a swap.
 inline void* watch(void* arg) {
   auto& p = *static_cast<Placement*>(arg);
   for (;;) {
-    uint32_t end = until->load();
+    uint32_t end = watch_deadline(p);
     if (!end) {
       shm::wait_raw(until, 0, -1);
       continue;
