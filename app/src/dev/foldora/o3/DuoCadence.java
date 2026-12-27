@@ -11,7 +11,11 @@ enum DuoCadence {
 
     private static final String PREF = "duo_cadence";
     private static final int[] samples = new int[4];
-    private static int request, reported;
+    private static int request, reported, renewals;
+    private static volatile boolean interactive;
+
+    static boolean interactive() { return interactive; }
+    static synchronized void noteRenewal() { renewals++; }
     private static long shortest, longest;
 
     // The system log can rotate away long before export. Retain summaries
@@ -30,7 +34,7 @@ enum DuoCadence {
     static synchronized String summary() {
         return "\n- Duo app VSync probes 120/90/60/other=" + samples[0] + "/" + samples[1] + "/"
                 + samples[2] + "/" + samples[3] + " last_request=" + request + " last_reported="
-                + reported + " last_gap_ns=" + shortest + ".." + longest;
+                + reported + " last_gap_ns=" + shortest + ".." + longest + " layer_renewals=" + renewals;
     }
     final int label;
     final int id;
@@ -53,13 +57,16 @@ enum DuoCadence {
     static String prepare(File home, DuoCadence trial) {
         synchronized (DuoCadence.class) {
             java.util.Arrays.fill(samples, 0);
-            request = reported = 0;
+            request = reported = renewals = 0;
+            interactive = false;
             shortest = longest = 0;
         }
         if (!DisplayLink.LOADED) return null;
         File f = new File(home, ".duo-cadence-1524");
         // A stale mapping in a finishing process must never see a truncated file.
         String path = trial != null && (!f.exists() || f.delete()) ? f.getAbsolutePath() : null;
-        return DisplayLink.beginCadence(path, trial == null ? 0 : trial.id) ? path : null;
+        if (!DisplayLink.beginCadence(path, trial == null ? 0 : trial.id)) return null;
+        interactive = path != null && trial == E;
+        return path;
     }
 }

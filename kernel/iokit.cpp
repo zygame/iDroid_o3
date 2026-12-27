@@ -2667,6 +2667,15 @@ uint64_t frames_now_ns() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
+thread_local CdSwapTrace swap_trace[2];
+
+uint64_t swap_cpu_ns(uint64_t now) {
+  if (!cd_at(now, now)) return 0;
+  timespec ts;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+  return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
 uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
 // ---- the display's frame info ------------------------------------------------------------------
@@ -3436,13 +3445,18 @@ void* show_swaps(void*) {
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
-    CdBucket* motion = cd_page && !composed && swap.display == g_displays->shown.load(std::memory_order_acquire)
-                           ? cd_at(swap.queued_ns, frames_now_ns()) : nullptr;
+    CdBucket* motion = nullptr;
+    if (cd_page && !composed && swap.display == g_displays->shown.load(std::memory_order_acquire)) {
+      const uint64_t taken = frames_now_ns();
+      motion = cd_at(swap.queued_ns, taken);
+      if (motion) cd_record(&motion->delay[CD_QUEUE_WAIT], taken - swap.queued_ns);
+    }
     if (motion && !asked_ns) cd_add(&motion->untimed, 1);
     if (asked_ns) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
-      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
+      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
+                                         cd_short_pace(motion, swap.display));
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
@@ -7762,7 +7776,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
-          if (cd_page) cd_tick(CD_BEGIN, frames_now_ns());
+          if (cd_page) {
+            const uint64_t now = frames_now_ns();
+            cd_tick(CD_BEGIN, now);
+            swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
+          }
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
@@ -7831,6 +7849,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+          if (cd_page) {
+            const uint64_t now = frames_now_ns();
+            swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
+          }
           swap.requested = delta ? 0 : stamps[0];
           swap.display = display;
           if (log_on(Log::kMissing) && !said_before(0xD15900000ull | (static_cast<uint64_t>(display) << 4)))

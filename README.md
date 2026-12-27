@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1532 · Duo 滑动延迟、折叠后刷新率与 GPU 内存对照
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1532-o3`（1532）。沿用 1531 签名和安装 ID，支持覆盖升级。保留 A、E 选项和原有选择。用正常 GPU 启动和自动刷新率，切换模式后重启 Duo。
+
+- **E 模式滑动**　1531 的一次内屏测试中，120 Hz 拖动期间有 1440 帧带显示时间目标，其中 1273 帧被安排额外等待至少三个刷新周期。1532 在接受 120 Hz、未受限的拖动和抬手后 240 ms 内，将调度器附加的等待限制在一个刷新周期。旧策略下的延迟反馈不参与新策略的升降判断。A 仍用原有等待策略。缩短等待可能增加错过显示时机的次数，实际帧率和功耗待实测。
+- **E 模式刷新率**　折叠或 Surface 重建后合并复查请求，延迟 300 ms 采样。持续滑动也可触发限频复查。内屏请求 120 Hz 且连续四段 VSync 确认为 60 Hz 时，最多每 3 秒重新请求一次图层刷新率。保留省电、热限制、外接屏及画中画保护。
+- **GPU 内存实验**　A、E 共用较小的分配池。暂时回退 [#5381](https://github.com/tiann/iDroid/pull/5381)，恢复 [#5372](https://github.com/tiann/iDroid/pull/5372) 的 Private 32 MiB 分配单元、单个备用单元及 1 秒空闲策略。保留 [#5382](https://github.com/tiann/iDroid/pull/5382)、[#5402](https://github.com/tiann/iDroid/pull/5402) 的缓存与预加载。上述 PR 作者均为 [weishu (@tiann)](https://github.com/tiann)。实际显存峰值与重新分配开销需跨版本对比。
+- **日志**　`device.txt` 新增同线程匹配 SwapBegin 到 SwapEnd 的经过时间 `swap_wall`、线程 CPU 用时 `swap_cpu`、上次 SwapEnd 到下次 SwapBegin 的间隔 `inter_swap` 及入队至显示线程处理的 `queue_wait`。只统计有效交互窗口内的样本。相机摘要另计 `cameracaptured` 的 `signal11`。沿用 [#5](https://github.com/zygame/iDroid_o3/pull/5)（[@Huang-LM](https://github.com/Huang-LM)）的预览适配。1531 日志里相机服务出现过重复崩溃，此版增加计数，未修复崩溃或视频绿屏。
+
 ## O3 1531 · GPU 缓存、Duo 双摄预览与线程取消
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1531-o3`（1531）。沿用 1530 的安装 ID 和签名，可直接覆盖升级。保留 Sileo 和 A、E 两种模式，沿用 1530 的显示队列和刷新率策略。

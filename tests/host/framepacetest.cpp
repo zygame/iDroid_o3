@@ -92,6 +92,42 @@ int main() {
     check(!pace.not_before(3, 0, 40 * kMs, kLead, k60), "untimed swap stays untimed");
     check(!pace.budget_ns(), "no device constant before the first sample");
   }
+  {
+    Stream s(k120);
+    for (int i = 0; i < 12; ++i) s.frame(k120, kMs, 1);
+    check(s.pace.later() == 3, "stock 120 Hz builds a deep queue");
+    const uint32_t old = ++s.swap;
+    s.beat += k120;
+    s.pace.not_before(old, s.beat + k120 + kLead, s.beat, kLead, k120);
+    bool limited = true;
+    for (int i = 0; i < 24; ++i) {
+      s.beat += k120;
+      const auto asked = s.beat + k120 + kLead;
+      const auto target = s.pace.not_before(++s.swap, asked, s.beat, kLead, k120, true);
+      if (!i) s.pace.shown(old, asked + k120, 0, 0);
+      limited &= target == asked + k120 - k120 / 4;
+      s.pace.shown(s.swap, asked + 2 * k120, 0, 0);
+      limited &= s.pace.later() == 1;
+    }
+    check(limited, "interactive target clamps immediately and ignores old depth feedback");
+    // Same depth, different policy: delayed gesture misses must not
+    // immediately raise the post-gesture queue.
+    const unsigned first = s.swap + 1;
+    for (int i = 0; i < 3; ++i) {
+      s.beat += k120;
+      s.pace.not_before(++s.swap, s.beat + k120 + kLead, s.beat, kLead, k120, true);
+    }
+    s.issue();
+    for (unsigned i = 0; i < 3; ++i)
+      s.pace.shown(first + i, s.beat + (i + 1) * k120 + kLead, 0, 0);
+    s.frame(k120, kMs, 1);
+    check(s.pace.later() == 1, "release cannot inherit late votes from touch");
+    for (int i = 0; i < 8; ++i) s.frame(k120, kMs, 1);
+    check(s.pace.later() == 3, "normal queue adapts again after release");
+    s.pace.not_before(++s.swap, s.beat + k120 + kLead, s.beat, kLead, k120, true);
+    s.pace.not_before(++s.swap, s.beat + k60 + kLead, s.beat, kLead, k60);
+    check(!s.pace.later(), "display period transition clears interactive history");
+  }
   for (const auto p : {k60, k120}) {
     Stream s(p);
     const auto first = s.issue();

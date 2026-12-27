@@ -863,6 +863,8 @@ public class MainActivity extends Activity {
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
         boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
         boolean handled = super.dispatchTouchEvent(e);
+        if (duo && DuoCadence.interactive() && e.getActionMasked() == android.view.MotionEvent.ACTION_MOVE)
+            checkInteractionRate();
         if (wakeAfter) macControls.wakeFromBlackout();
         return handled;
     }
@@ -1445,13 +1447,25 @@ public class MainActivity extends Activity {
         if (panel != null) {
             rateCheck.cancel();
             nextRateCheck = 0;
+            panel.removeCallbacks(verifyDuoRate);
             panel.removeCallbacks(renewDuoRate);
             panel.postOnAnimation(renewDuoRate);
         }
     }
 
+    private final Runnable verifyDuoRate = () -> {
+        if (DuoCadence.interactive() && canCheckRate()) this.rateCheck.start();
+    };
+
     private final Runnable renewDuoRate = () -> {
-        if (canCheckRate()) panel.renewDuoMode();
+        if (!canCheckRate()) return;
+        panel.renewDuoMode();
+        if (DuoCadence.interactive()) {
+            // Coalesce hinge, layout and holder callbacks. Android can keep
+            // the same display ID while replacing the child surface.
+            panel.removeCallbacks(verifyDuoRate);
+            panel.postDelayed(verifyDuoRate, 300);
+        }
     };
 
     void duoSurfaceSettled(PanelView view) {
@@ -1564,15 +1578,15 @@ public class MainActivity extends Activity {
             // Only retry a genuine, stable 60 Hz fallback. Do not report a
             // faster cadence until Android or a new VSync sample confirms it.
             long now = android.os.SystemClock.uptimeMillis();
-            if (now >= nextInnerRenew && live < 65 && request >= 115 && lastRefreshModeHz >= 115
-                    && shortest >= 15_500_000 && longest <= 17_800_000
-                    && canCheckRate() && DuoDisplay.onUnfoldedScreen(MainActivity.this)) {
-                nextInnerRenew = now + 10_000;
+            boolean interactive = DuoCadence.interactive();
+            if (now >= nextInnerRenew && DuoRecovery.stableFallback(request, live, lastRefreshModeHz,
+                    shortest, longest) && canCheckRate() && DuoDisplay.onUnfoldedScreen(MainActivity.this)) {
+                nextInnerRenew = now + (interactive ? 3000 : 10_000);
                 panel.retryDuoRate(request);
+                DuoCadence.noteRenewal();
                 android.util.Log.i("iDroidDisplay", "Duo inner retry at 60 Hz");
             }
-            nextRateCheck = android.os.SystemClock.uptimeMillis()
-                    + DuoRecovery.checkDelay(request, lastRefreshLiveHz);
+            nextRateCheck = now + DuoRecovery.interactionDelay(request, lastRefreshLiveHz, interactive);
         }
     }
 
@@ -1585,6 +1599,10 @@ public class MainActivity extends Activity {
     public void onUserInteraction() {
         super.onUserInteraction();
         bluetooth.input();
+        checkInteractionRate();
+    }
+
+    private void checkInteractionRate() {
         if (duo && android.os.SystemClock.uptimeMillis() >= nextRateCheck && canCheckRate()) {
             nextRateCheck = android.os.SystemClock.uptimeMillis() + 3000;
             int request = panel.localDuoRate();
@@ -1678,7 +1696,10 @@ public class MainActivity extends Activity {
         resumed = false;
         if (overlaySensor != null) overlaySensor.disable();
         rateCheck.cancel();
-        if (panel != null) panel.removeCallbacks(renewDuoRate);
+        if (panel != null) {
+            panel.removeCallbacks(renewDuoRate);
+            panel.removeCallbacks(verifyDuoRate);
+        }
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);

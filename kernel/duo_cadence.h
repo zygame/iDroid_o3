@@ -12,8 +12,8 @@
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
-       CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443139, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+       CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_DELAYS };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313a, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -111,6 +111,15 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
   return NULL;
 }
 
+// The app drops requested presentation times under a real 60 Hz cap.
+// Restrict only E on the panel and rate that the touch was recorded on.
+static inline int cd_short_pace(const struct CdBucket* motion, int display) {
+  if (!motion || !cd_page || cd_read(&cd_page->trial) != CD_BACKBOARD ||
+      cd_read(&cd_page->capped) || cd_read(&cd_page->kernel_hz) != 120) return 0;
+  const struct CdBucket* drag = &cd_page->bucket[(display == 1 ? 2 : 0) * CD_RATES + cd_rate(120)];
+  return motion == drag || motion == drag + CD_RATES;
+}
+
 static inline void cd_record(struct CdMetric* m, uint64_t delta) {
   cd_add(&m->count, 1);
   cd_add(&m->ns, delta);
@@ -166,3 +175,34 @@ static inline void cd_delay(int stage, uint64_t start, uint64_t end) {
   struct CdBucket* b = cd_at(start, start);
   if (b && end >= start) cd_record(&b->delay[stage], end - start);
 }
+
+#ifdef __cplusplus
+// A SwapBegin on the compositor thread and its matching SwapEnd. Do not
+// subtract another thread's CPU clock or bridge an idle gap between gestures.
+struct CdSwapTrace {
+  uint64_t start = 0, cpu = 0, end = 0;
+  uint32_t id = 0;
+
+  void begin(uint32_t swap, uint64_t now, uint64_t thread_ns) {
+    if (auto* bucket = cd_at(end, now)) cd_record(&bucket->delay[CD_INTER_SWAP], now - end);
+    id = swap;
+    start = now;
+    cpu = thread_ns;
+    end = 0;
+  }
+
+  void finish(uint32_t swap, uint64_t now, uint64_t thread_ns) {
+    if (swap == id && start) {
+      if (auto* bucket = cd_at(start, now)) {
+        cd_record(&bucket->delay[CD_SWAP_WALL], now - start);
+        if (cpu && thread_ns >= cpu)
+          cd_record(&bucket->delay[CD_SWAP_CPU], thread_ns - cpu);
+      }
+      end = now;
+    } else {
+      end = 0;
+    }
+    start = 0;
+  }
+};
+#endif

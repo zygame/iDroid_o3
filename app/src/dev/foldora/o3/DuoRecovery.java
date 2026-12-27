@@ -35,6 +35,18 @@ final class DuoRecovery {
         return actual >= request - 1 ? 8000 : 3000;
     }
 
+    // A sustained drag may have no new ACTION_DOWN. Limit the extra work
+    // to occasional probes; never infer a higher rate from a vote alone.
+    static long interactionDelay(int request, float actual, boolean interactive) {
+        if (!interactive) return checkDelay(request, actual);
+        return actual >= request - 1 ? 4000 : 1500;
+    }
+
+    static boolean stableFallback(int request, float live, float ceiling, long min, long max) {
+        return request >= 115 && ceiling >= request - 1 && live >= 55 && live < 65
+                && min >= 15_500_000 && max >= min && max <= 17_800_000;
+    }
+
     // A 60 Hz app override can persist after LTPO ramps back up. Verify recovery
     // with four consecutive app vsync intervals, never just a requested mode.
     static int fasterCadence(long shortest, long longest, int request, float live, float ceiling) {

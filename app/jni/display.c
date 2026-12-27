@@ -736,7 +736,9 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
   static const char* const labels[] = {"begin", "asked", "queued", "host", "submit", "glass",
                                        "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture",
                                        "ready_to_latch", "latch_to_glass", "desired_ahead",
-                                       "pre_lock", "present_lock", "post_present", "draw_wait"};
+                                       "pre_lock", "present_lock", "post_present", "draw_wait",
+                                       "swap_wall", "swap_cpu", "inter_swap", "queue_wait"};
+  _Static_assert(sizeof labels / sizeof labels[0] == CD_STAGES + CD_DELAYS, "cadence labels");
   char report[24576] = {0};
   size_t pos = 0;
 #define CD_APPEND(...) do { \

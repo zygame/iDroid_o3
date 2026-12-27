@@ -27,6 +27,14 @@ class Check {
         assert fasterCadence(0, 8333334, 120, 60, 120) == 0;
         assert fasterCadence(16666666, 16666667, 120, 60, 120) == 0;
         assert DuoRecovery.checkDelay(120, 120) > DuoRecovery.checkDelay(120, 90);
+        assert DuoRecovery.interactionDelay(120, 120, false) == 8000;
+        assert DuoRecovery.interactionDelay(120, 60, false) == 3000;
+        assert DuoRecovery.interactionDelay(120, 60, true) == 1500;
+        assert DuoRecovery.stableFallback(120, 60, 120, 16631617, 16643691);
+        assert !DuoRecovery.stableFallback(120, 60, 120, 8333333, 16643691);
+        assert !DuoRecovery.stableFallback(120, 60, 90, 16631617, 16643691);
+        assert !DuoRecovery.stableFallback(90, 60, 120, 16631617, 16643691);
+        assert !DuoRecovery.stableFallback(120, 120, 120, 16631617, 16643691);
         for (int flags=0; flags<256; ++flags) {
             assert DuoRecovery.interactiveBoot((flags&1)!=0, (flags&2)!=0, (flags&4)!=0,
                     (flags&8)!=0, (flags&16)==0, (flags&32)!=0, (flags&64)==0 ? 1 : 2,

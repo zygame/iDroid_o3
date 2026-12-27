@@ -30,6 +30,6 @@
     <string name="settings_duo_lock_landscape_detail">Keep the Android window in landscape on iPhone Duo and let iOS rotate via gravity alone, avoiding multi-step window rotations.</string>
     <string name="duo_cadence">Duo swipe timing</string>
     <string name="duo_cadence_a">A · Original timing (automatic)</string>
-    <string name="duo_cadence_e">E · Prefer fast cores for backboardd during touch</string>
-    <string name="duo_cadence_help">Use automatic refresh and normal GPU mode. Restart Duo to apply. E requests fast cores for backboardd during touch and may use more power. Choose A for standard scheduling.</string>
+    <string name="duo_cadence_e">E · Fast cores and lower swipe latency</string>
+    <string name="duo_cadence_help">Use automatic refresh and normal GPU mode. Restart Duo to apply. E requests fast cores during touch and limits extra frame delay at 120 Hz. It may use more power. Choose A for standard scheduling.</string>
 </resources>

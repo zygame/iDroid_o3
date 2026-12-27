@@ -47,14 +47,20 @@ class Check {
             assert choice == (touch ? DuoCadence.E : DuoCadence.A);
             assert DuoCadence.prepare(home, choice) != null;
             assert DisplayLink.nativeId == (touch ? 4 : 0);
+            assert DuoCadence.interactive() == touch;
+            WatchSettings.pick = "A";
+            assert DuoCadence.interactive() == touch;
         }
         String gpu = PipelineSummary.read(new java.io.File(args[0]), 4096);
         assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1} format542_lines=1 widget_refusals=1");
         DuoCadence.sample(120, 90, 11110000, 11120000);
         DuoCadence.sample(120, 120, 8333333, 16666666);
         assert DuoCadence.summary().contains("=0/1/0/1 ");
+        DuoCadence.noteRenewal();
+        assert DuoCadence.summary().contains("layer_renewals=1");
         assert DuoCadence.prepare(home, null) == null && DisplayLink.nativeId == 0;
         assert DuoCadence.summary().contains("=0/0/0/0 ");
+        assert !DuoCadence.interactive() && DuoCadence.summary().contains("layer_renewals=0");
     }
 }
 """)
@@ -121,6 +127,28 @@ int main(int argc, char** argv) {
   cd_motion(70000000, 1, 120);
   auto inner = cd_at(70000000, 71000000);
   assert(inner == &cd_page->bucket[2 * CD_RATES + cd_rate(120)]);
+  cd_write(&cd_page->kernel_hz, 120);
+  assert(cd_short_pace(inner, 1) && cd_short_pace(drag, 0));
+  assert(!cd_short_pace(nullptr, 1) && !cd_short_pace(drag, 1));
+  assert(cd_short_pace(cd_at(60000000, 61000000), 0));
+  assert(!cd_short_pace(&cd_page->bucket[cd_rate(60)], 0));
+  assert(!cd_short_pace(&cd_page->bucket[cd_rate(90)], 0));
+  cd_write(&cd_page->capped, 1);
+  assert(!cd_short_pace(inner, 1));
+  cd_write(&cd_page->capped, 0);
+  cd_write(&cd_page->trial, CD_AUTO);
+  assert(!cd_short_pace(inner, 1));
+  cd_write(&cd_page->trial, CD_BACKBOARD);
+  CdSwapTrace trace;
+  trace.begin(1, 71000000, 9000);
+  trace.finish(1, 73000000, 19000);
+  trace.begin(2, 78000000, 20000);
+  trace.finish(3, 79000000, 24000);
+  trace.begin(4, 90000000, 25000);
+  trace.finish(4, 112000000, 30000);
+  assert(inner->delay[CD_SWAP_WALL].count == 1 && inner->delay[CD_SWAP_WALL].ns == 2000000);
+  assert(inner->delay[CD_SWAP_CPU].ns == 10000);
+  assert(inner->delay[CD_INTER_SWAP].count == 1 && inner->delay[CD_INTER_SWAP].ns == 5000000);
   cd_tick(CD_BEGIN, 71000000);
   cd_tick(CD_BEGIN, 79000000);
   assert(inner->gap[CD_BEGIN].count == 1 && !drag->gap[CD_BEGIN].count);
