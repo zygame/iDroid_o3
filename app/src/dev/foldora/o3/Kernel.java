@@ -269,7 +269,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, cadenceFile, trial);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, cadenceFile);
             } finally {
                 awaitPrep.run();
             }
@@ -299,9 +299,7 @@ final class Kernel {
             Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
             return State.FAILED;
         }
-        if (cadenceFile != null && !cpuDisplay && !gpu.contains("backboardd") && gpu.contains("--refresh")) {
-            DuoCadence.strongVote = panelPrefs.getBoolean(DuoCadence.VOTE, false);
-        } else if (cadenceFile != null) {
+        if (cadenceFile != null && (cpuDisplay || gpu.contains("backboardd") || !gpu.contains("--refresh"))) {
             DisplayLink.beginCadence(null, 0);
             cadenceFile = null;
         }

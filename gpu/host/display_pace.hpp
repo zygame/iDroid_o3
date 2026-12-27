@@ -38,18 +38,6 @@ class DisplayPace {
     return guest_period_ns > 0 && live_period_ns > guest_period_ns + guest_period_ns / 8;
   }
 
-  // Trial C shifts a queued release by at most one 120/90 period
-  // difference. Keep the nominal anchor: no cumulative speedup or
-  // bypass of signal ordering, admission, shutdown or fence handling.
-  static int64_t lead_ns(int64_t guest, int64_t live, uint64_t queued, uint64_t now) {
-    if (!cd_page || guest < 8300000 || guest > 8400000 || live < 11000000 || live > 11200000 ||
-        cd_read(&cd_page->trial) != 2 || cd_read(&cd_page->capped) || cd_read(&cd_page->kernel_hz) != 120)
-      return 0;
-    auto* bucket = cd_at(queued, now);
-    if (!bucket || (bucket - cd_page->bucket) % CD_RATES != cd_rate(90)) return 0;
-    return std::min<int64_t>(live - guest, 2777778);
-  }
-
   void set_release_callback(ReleaseFn fn, void* ctx, AdmitFn admit = nullptr) {
     std::lock_guard<std::mutex> hold(lock_);
     release_fn_ = fn;
@@ -253,13 +241,8 @@ class DisplayPace {
 
       const auto period = std::chrono::nanoseconds(live_period_ns_);
       const auto now = Clock::now();
-      const auto nominal = last_release_ == Clock::time_point{} ? now : last_release_ + period;
-      const auto lead = lead_ns(front.guest_ns, live_period_ns_, front.queued, stamp(now));
-      const auto due = nominal - std::chrono::nanoseconds(lead);
+      const auto due = last_release_ == Clock::time_point{} ? now : last_release_ + period;
       if (now >= due) {
-        if (now < nominal) {
-          if (auto* bucket = cd_at(front.queued, front.queued)) cd_add(&bucket->advanced, 1);
-        }
         pending_.pop_front();
         if (last_release_ == Clock::time_point{} || now - last_release_ >= period * 2) {
           last_release_ = now;

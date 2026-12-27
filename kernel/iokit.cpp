@@ -3170,7 +3170,10 @@ bool present_on(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap =
   if (swap && panel_width(1) && gpu::present() && !gpu::kept_from_here()) {
     const uint32_t w = panel_width(display), h = panel_height(display);
     if (w != g_gpu_display_w || h != g_gpu_display_h) {
-      if (gpu::set_display_mode(w, h)) {
+      if (cd_page) cd_add(&cd_page->mode_sent, 1);
+      const bool changed = gpu::set_display_mode(w, h);
+      if (cd_page) cd_add(&cd_page->mode_returned, 1);
+      if (changed) {
         g_gpu_display_w = w;
         g_gpu_display_h = h;
         combine = false;
@@ -3416,7 +3419,6 @@ void* show_swaps(void*) {
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
-    home_cores::SwapPlacement placement(1);
     const bool composed = Composer::composes(swap);
     bool copied = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
@@ -3433,15 +3435,9 @@ void* show_swaps(void*) {
     if (asked_ns) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
-      const uint32_t limit = cd_limit_drag(motion) && period_ns == 1000000000ull / 120
-                                 ? 1u : FramePace::kDeepest;
-      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns, limit);
-      const uint32_t depth = fi.pace.later();
-      kept = std::min(depth, limit);
-      if (motion && not_before_ns) {
-        cd_add(&motion->depth[std::min(depth, 3u)], 1);
-        if (depth > kept) cd_add(&motion->shortened, 1);
-      }
+      not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
+      kept = fi.pace.later();
+      if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
     if (composed) {
       for (const SwapEvent& e : swap.waits)
@@ -7740,7 +7736,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (cd_page) cd_tick(CD_BEGIN, frames_now_ns());
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
-          home_cores::SwapPlacement placement(0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
           static thread_local bool frame_thread = false;

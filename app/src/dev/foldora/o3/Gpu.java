@@ -195,7 +195,7 @@ final class Gpu {
      * host for the wallpapers alone is told of.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
-        return start(c, home, display, lighter, enableCamera, null, null, null);
+        return start(c, home, display, lighter, enableCamera, null, null);
     }
 
     /**
@@ -205,7 +205,7 @@ final class Gpu {
      * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
-            boolean enableCamera, Runnable beforeOptions, String cadenceFile, DuoCadence trial) {
+            boolean enableCamera, Runnable beforeOptions, String cadenceFile) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -286,8 +286,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, socket, true, device.iphone() && enableCamera);
-                    List<String> o = options(c, home, socket, device, a, enableCamera,
-                            cadenceFile != null && probe != Probe.APPS ? trial : null);
+                    List<String> o = options(c, home, socket, device, a, enableCamera);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -839,7 +838,7 @@ final class Gpu {
     }
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a,
-                                        boolean enableCamera, DuoCadence trial) {
+                                        boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
         addRenderingEnvironment(o, device, a);
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
@@ -860,7 +859,6 @@ final class Gpu {
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) {
             int hz = Math.round(allowed);
-            if (trial != null && limit == 0) hz = trial.bootHz(hz);
             Collections.addAll(o, "--refresh", String.valueOf(hz));
         }
         return o;

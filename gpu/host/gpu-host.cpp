@@ -800,7 +800,9 @@ class Host {
             break;
           }
           const uint32_t w = static_cast<uint32_t>(rq.in[0]), h = static_cast<uint32_t>(rq.in[1]);
+          if (cd_page) cd_add(&cd_page->mode_received, 1);
           std::lock_guard<std::mutex> hold(present_lock_);
+          if (cd_page) cd_add(&cd_page->mode_locked, 1);
           if (w == display_out_->width() && h == display_out_->height()) {
             rp.result = kIOReturnSuccess;
             break;

@@ -6,12 +6,10 @@ import java.io.File;
 
 /** Preferences are sampled once per Duo GPU boot. A pending choice never changes a live guest. */
 enum DuoCadence {
-    A(R.string.duo_cadence_a), B(R.string.duo_cadence_b), C(R.string.duo_cadence_c),
-    D(R.string.duo_cadence_d), E(R.string.duo_cadence_e), F(R.string.duo_cadence_f);
+    // Keep the native IDs stable when removing choices. Ordinals only index the dialog.
+    A(R.string.duo_cadence_a, 0), E(R.string.duo_cadence_e, 4);
 
-    static final String VOTE = "duo_vote_renew";
     private static final String PREF = "duo_cadence";
-    static volatile boolean strongVote;
     private static final int[] samples = new int[4];
     private static int request, reported;
     private static long shortest, longest;
@@ -30,29 +28,29 @@ enum DuoCadence {
     }
 
     static synchronized String summary() {
-        return "\n- Duo inner85=false\n- Duo app VSync probes 120/90/60/other=" + samples[0] + "/" + samples[1] + "/"
+        return "\n- Duo app VSync probes 120/90/60/other=" + samples[0] + "/" + samples[1] + "/"
                 + samples[2] + "/" + samples[3] + " last_request=" + request + " last_reported="
                 + reported + " last_gap_ns=" + shortest + ".." + longest;
     }
     final int label;
+    final int id;
 
-    DuoCadence(int label) { this.label = label; }
+    DuoCadence(int label, int id) {
+        this.label = label;
+        this.id = id;
+    }
 
     static DuoCadence selected(Context c) {
-        try { return valueOf(WatchSettings.string(c, PREF, "A")); }
-        catch (IllegalArgumentException e) { return A; }
+        String saved = WatchSettings.string(c, PREF, "A");
+        // F extended E. Retain its touch scheduling, drop the per-swap placement.
+        return "E".equals(saved) || "F".equals(saved) ? E : A;
     }
 
     void save(Context c) {
         c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
     }
 
-    int bootHz(int allowed) {
-        return this == B ? Math.min(90, allowed) : allowed;
-    }
-
     static String prepare(File home, DuoCadence trial) {
-        strongVote = false;
         synchronized (DuoCadence.class) {
             java.util.Arrays.fill(samples, 0);
             request = reported = 0;
@@ -62,6 +60,6 @@ enum DuoCadence {
         File f = new File(home, ".duo-cadence-1524");
         // A stale mapping in a finishing process must never see a truncated file.
         String path = trial != null && (!f.exists() || f.delete()) ? f.getAbsolutePath() : null;
-        return DisplayLink.beginCadence(path, trial == null ? 0 : trial.ordinal()) ? path : null;
+        return DisplayLink.beginCadence(path, trial == null ? 0 : trial.id) ? path : null;
     }
 }

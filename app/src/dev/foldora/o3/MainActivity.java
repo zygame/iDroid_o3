@@ -1660,10 +1660,6 @@ public class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
         if (hasFocus) {
-            if (duo && panel != null && DuoCadence.strongVote) {
-                panel.removeCallbacks(renewDuoRate);
-                panel.postOnAnimation(renewDuoRate);
-            }
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {

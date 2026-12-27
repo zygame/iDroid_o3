@@ -18,6 +18,8 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
@@ -63,6 +65,42 @@ final class AudioLink {
     private Thread thread;
     private android.content.Context app;
     private volatile int latencyMs;
+
+    // Across link handoffs and reconnects in this Android process. Read the
+    // platform counter only on export and before release, never per PCM chunk.
+    static final class PlaybackStats {
+        private static final HashSet<AudioTrack> live = new HashSet<>();
+        private static long closedUnderruns, unreadable;
+        private static final AtomicLong starts = new AtomicLong();
+        private static final AtomicLong joins = new AtomicLong();
+
+        private static int underruns(AudioTrack track) {
+            try { return track.getUnderrunCount(); }
+            catch (RuntimeException e) { return -1; }
+        }
+
+        static synchronized void opened(AudioTrack track) {
+            live.add(track);
+        }
+
+        static synchronized void closing(AudioTrack track) {
+            if (!live.remove(track)) return;
+            int count = underruns(track);
+            if (count >= 0) closedUnderruns += count;
+            else unreadable++;
+        }
+
+        static synchronized String summary() {
+            long total = closedUnderruns, missing = unreadable;
+            for (AudioTrack track : live) {
+                int count = underruns(track);
+                if (count >= 0) total += count;
+                else missing++;
+            }
+            return "\n- Guest audio (process) starts=" + starts.get() + " underruns=" + total
+                    + " catch_ups=" + joins.get() + " unreadable_tracks=" + missing;
+        }
+    }
 
     // The guest's speaker stream is a media playback like any other: it must join Android's
     // audio focus arbitration, otherwise guest sound and Android sound play over each other
@@ -439,6 +477,7 @@ final class AudioLink {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 }
                 track = builder.build();
+                PlaybackStats.opened(track);
                 appliedGain = -1f;  // a fresh track starts at full volume; reapply focus gain
                 synchronized (this) {
                     if (!running) break;
@@ -625,6 +664,7 @@ final class AudioLink {
                         written += cw / frame;
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
+                        PlaybackStats.starts.incrementAndGet();
                         trackActive = true;
                         int w = writeFully(track, pcm, buf, usable);
                         written += w / frame;
@@ -640,7 +680,10 @@ final class AudioLink {
                             lastHead = head;
                         }
                         long ahead = written - played;
-                        if (joined != 0) catchUp.blend(joined, ahead <= 0);
+                        if (joined != 0) {
+                            catchUp.blend(joined, ahead <= 0);
+                            PlaybackStats.joins.incrementAndGet();
+                        }
                         if (ahead <= 0) {
                             // Underrun after a host stall: re-prime a short jitter cushion.
                             int cw = writeFully(track, pcm, cushion, cushion.length);
@@ -687,7 +730,10 @@ final class AudioLink {
                     socket = null;
                     active = null;
                 }
-                if (track != null) track.release();
+                if (track != null) {
+                    PlaybackStats.closing(track);
+                    track.release();
+                }
                 // The worker owns focus cleanup across its whole lifetime. stop() closes
                 // the socket and interrupts, which lands here even if a request was in
                 // flight, so a stopped activity can never keep audio focus. No burst is

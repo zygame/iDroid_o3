@@ -1100,9 +1100,7 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_display, indigo);
         }
         if (current == Device.DUO && Build.VERSION.SDK_INT >= 33) {
-            indexSetting(R.string.duo_cadence, "90 120 Hz Duo 滑动 甩动", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.duo_vote, "Duo refresh vote 刷新率 重投", Page.DISPLAY,
+            indexSetting(R.string.duo_cadence, "Duo backboardd touch 滑动 触摸 大核", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
         }
         if (current == Device.DUO) {
@@ -1739,10 +1737,6 @@ public final class SettingsActivity extends Activity {
                             render();
                         });
                     });
-            ui.switchRow(rate, getString(R.string.duo_vote), getString(R.string.duo_vote_detail),
-                    WatchSettings.flag(this, DuoCadence.VOTE, false),
-                    (button, checked) -> getSharedPreferences("panel", MODE_PRIVATE).edit()
-                            .putBoolean(DuoCadence.VOTE, checked).apply());
         }
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {

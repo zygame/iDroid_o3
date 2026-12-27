@@ -30,12 +30,6 @@
     <string name="settings_duo_lock_landscape_detail">在 iPhone Duo 上固定 Android 窗口为横屏，仅由重力驱动 iOS 旋转，避免旋转时多重翻转。</string>
     <string name="duo_cadence">Duo 滑动节奏</string>
     <string name="duo_cadence_a">A · 原有节奏（自动）</string>
-    <string name="duo_cadence_b">B · 客体最高 90 Hz</string>
-    <string name="duo_cadence_c">C · 120 → 90 Hz 提前释放</string>
-    <string name="duo_cadence_d">D · 120 Hz 拖动时缩短排帧</string>
     <string name="duo_cadence_e">E · 触摸期间为 backboardd 主线程请求大核</string>
-    <string name="duo_cadence_f">F · E 加内屏画面交换线程大核调度</string>
-    <string name="duo_cadence_help">需将刷新率设为自动，使用正常 GPU 模式并重启 Duo。C 仅在滑动时将已排队的释放信号最多提前 2.78 毫秒。D 在 120 Hz 拖动时最多额外等待一个刷新周期。选 A 可恢复原有节奏。</string>
-    <string name="duo_vote">加强 Duo 刷新率请求</string>
-    <string name="duo_vote_detail">刷新率为自动时，切屏或回到前台会重新请求目标刷新率。切换时画面可能短暂闪烁。</string>
+    <string name="duo_cadence_help">请使用自动刷新率和正常 GPU 模式，修改后重启 Duo。E 在触摸时为 backboardd 请求大核，可能增加耗电。选 A 恢复默认调度。</string>
 </resources>

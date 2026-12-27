@@ -2035,20 +2035,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // the outer screen's window mode selected on a surviving inner Surface.
     void renewDuoMode() {
         int hz = localDuoRate();
-        if (hz > 0) applyRate(hz, DuoCadence.strongVote);
+        if (hz > 0) applyRate(hz);
     }
 
     void retryDuoRate(int hz) {
         if (hz != localDuoRate()) return;
         // Renew the GPU child even with a seamless parent vote.
-        applyRate(hz, DuoCadence.strongVote, true);
+        applyRate(hz, true);
     }
 
     void voteSurfaceRate(int hz) {
-        voteSurfaceRate(hz, false);
-    }
-
-    private void voteSurfaceRate(int hz, boolean renew) {
         if (!duo || Build.VERSION.SDK_INT < 31 || hz <= 0) return;
         synchronized (lock) {
             if (!surfaceReady || externalHolder != null) return;
@@ -2057,8 +2053,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (surface == null || !surface.isValid()) return;
         try {
             surface.setFrameRate(hz, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    renew ? android.view.Surface.CHANGE_FRAME_RATE_ALWAYS
-                            : android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                    android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
         } catch (IllegalArgumentException | IllegalStateException ignored) {
             // The holder may have been replaced during a fold.
         }
@@ -2069,19 +2064,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         applyRate(hz, false);
     }
 
-    private void applyRate(int hz, boolean renew) {
+    private void applyRate(int hz, boolean renewChild) {
         if (hz <= 0) return;
-        applyRate(hz, renew, renew);
-    }
-
-    private void applyRate(int hz, boolean renew, boolean renewChild) {
         DisplayLink.frameRate(this, hz, requestedHz > 0 ? requestedHz : hz, renewChild);
         post(() -> {
             if (duo) {
                 if (hz != effectiveHz(saverOn)) return;
-                if (renew && (!(getContext() instanceof MainActivity)
-                        || !((MainActivity) getContext()).canCheckRate())) return;
-                voteSurfaceRate(hz, renew);
+                voteSurfaceRate(hz);
             }
             // On Android 15+, align ViewRootImpl's frame-rate vote with the GPU layer using an
             // explicit numeric Hz rather than CATEGORY_HIGH (which OEM selectors can map to 90 Hz).

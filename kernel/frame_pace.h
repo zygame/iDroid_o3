@@ -23,8 +23,7 @@ class FramePace {
 
   // Retain the target as it was at issue. Feedback can arrive several swaps
   // later, after a phase change, or after a different queue depth was chosen.
-  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period,
-                      uint32_t limit = kDeepest) {
+  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period) {
     if (!period || !asked || !lead) return 0;
     if (period != period_ || given < given_ || given - given_ >= 120 * period) {
       *this = {};
@@ -37,11 +36,8 @@ class FramePace {
       for (auto& f : pending_) f = {};
     }
     given_ = given;
-    // A temporary drag limit changes only this target. Keep transit samples,
-    // but never train the normal depth with feedback for a shortened target.
-    const uint32_t kept = std::min(later_, limit);
-    pending_[swap % kSlots] = {swap, kept, asked, given, lead, 0};
-    const uint64_t target = asked + kept * period;
+    pending_[swap % kSlots] = {swap, later_, asked, given, lead, 0};
+    const uint64_t target = asked + later_ * period;
     return target > period / 4 ? target - period / 4 : 0;
   }
 

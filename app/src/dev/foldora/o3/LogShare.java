@@ -64,11 +64,12 @@ final class LogShare {
                     + "\n- GPU driver: " + Gpu.driverSummary(c, home)
                     + "\n- cameracaptured in ikernel.log: " + cameraDaemonCounts(new File(home, "ikernel.log"))
                     + "\n- Panel bitmap draws (process)=" + PanelView.bitmapDraws.get()
+                    + AudioLink.PlaybackStats.summary()
                     + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + (guest == Device.DUO && DisplayLink.LOADED
                             ? "\n- GPU log tail: " + PipelineSummary.read(new File(home, "gpu-host.log"), LOG_TAIL)
-                              + DisplayLink.cadenceSummary() + DuoCadence.summary() + "\n- Duo strong_vote=" + DuoCadence.strongVote
-                              + " overlay_setting=" + PerformanceOverlay.enabled(c) : "")
+                              + DisplayLink.cadenceSummary() + DuoCadence.summary()
+                              + "\n- Duo overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);

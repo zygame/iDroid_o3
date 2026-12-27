@@ -26,36 +26,6 @@ void check(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
-void test_duo_trial() {
-  constexpr uint64_t ms = 1000000;
-  constexpr int64_t guest = 8333333, live = 11111111;
-  CdPage page{};
-  cd_page = &page;
-  page.kernel_hz = 120;
-  cd_motion(ms, 1, 90);
-  auto lead = [&] { return DisplayPace::lead_ns(guest, live, 2*ms, 10*ms); };
-  check(!lead(), "control leaves 120/90 releases untouched");
-  page.trial = 1;
-  check(!lead(), "guest matching does not change release timing");
-  page.trial = 2;
-  check(lead() == 2777778, "trial advances at most one period difference");
-  page.capped = 1;
-  check(!lead(), "no advance under saver or thermal cap");
-  page.capped = 0;
-  page.kernel_hz = 90;
-  check(!lead(), "no advance for a 90 Hz boot");
-  page.kernel_hz = 120;
-  check(!DisplayPace::lead_ns(guest, 16666666, 2*ms, 10*ms) &&
-        !DisplayPace::lead_ns(guest, guest, 2*ms, 10*ms) &&
-        !DisplayPace::lead_ns(guest, live, 2*ms, 42*ms), "no advance on 60/120 Hz or stale input");
-  cd_motion(12*ms, 2, 90);
-  check(!DisplayPace::lead_ns(guest, live, 10*ms, 15*ms) &&
-        DisplayPace::lead_ns(guest, live, 13*ms, 15*ms) > 0, "no early release spanning gestures");
-  cd_motion(30*ms, 0, 0);
-  check(!DisplayPace::lead_ns(guest, live, 20*ms, 31*ms), "press cancels trial");
-  cd_page = nullptr;
-}
-
 void test_refresh_rate_conversion() {
   check(display_refresh_period_ns(120.0f) == 8333333, "120 Hz converts to 8333333 ns");
   check(display_refresh_period_ns(90.0f) == 11111111, "90 Hz converts to 11111111 ns");
@@ -744,7 +714,6 @@ void test_display_refresh_filter() {
 }  // namespace
 
 int main() {
-  test_duo_trial();
   test_refresh_rate_conversion();
   test_refresh_rate_selection();
   test_display_switch_transitions();

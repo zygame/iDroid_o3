@@ -25,10 +25,11 @@ public class Context {
             test = Path(tmp) / 'Check.java'
             test.write_text("""
 package dev.foldora.o3;
-class R { static class string { static int duo_cadence_a, duo_cadence_b, duo_cadence_c, duo_cadence_d, duo_cadence_e, duo_cadence_f; } }
+class R { static class string { static int duo_cadence_a, duo_cadence_e; } }
 class DisplayLink {
     static boolean LOADED;
-    static boolean beginCadence(String path, int n) { return false; }
+    static int nativeId;
+    static boolean beginCadence(String path, int n) { nativeId = n; return path != null; }
 }
 class WatchSettings {
     static String pick;
@@ -36,25 +37,23 @@ class WatchSettings {
 }
 class Check {
     public static void main(String[] args) {
-        assert DuoCadence.F.ordinal() == 5;
-        assert DuoCadence.E.ordinal() == 4;
-        assert DuoCadence.D.ordinal() == 3;
+        assert DuoCadence.values().length == 2;
+        DisplayLink.LOADED = true;
+        java.io.File home = new java.io.File(args[0]).getParentFile();
+        for (String old : new String[]{"A", "B", "C", "D", "E", "F", "unknown", null}) {
+            WatchSettings.pick = old;
+            boolean touch = "E".equals(old) || "F".equals(old);
+            DuoCadence choice = DuoCadence.selected(null);
+            assert choice == (touch ? DuoCadence.E : DuoCadence.A);
+            assert DuoCadence.prepare(home, choice) != null;
+            assert DisplayLink.nativeId == (touch ? 4 : 0);
+        }
         String gpu = PipelineSummary.read(new java.io.File(args[0]), 4096);
         assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1} format542_lines=1 widget_refusals=1");
-        WatchSettings.pick = "unknown";
-        assert DuoCadence.selected(null) == DuoCadence.A;
-        for (DuoCadence trial : DuoCadence.values()) {
-            WatchSettings.pick = trial.name();
-            assert DuoCadence.selected(null) == trial;
-            for (int rate : new int[]{30, 60, 90, 120}) {
-                int want = rate == 120 && trial == DuoCadence.B ? 90 : rate;
-                assert trial.bootHz(rate) == want;
-            }
-        }
         DuoCadence.sample(120, 90, 11110000, 11120000);
         DuoCadence.sample(120, 120, 8333333, 16666666);
         assert DuoCadence.summary().contains("=0/1/0/1 ");
-        DuoCadence.prepare(null, null);
+        assert DuoCadence.prepare(home, null) == null && DisplayLink.nativeId == 0;
         assert DuoCadence.summary().contains("=0/0/0/0 ");
     }
 }
@@ -80,7 +79,9 @@ class Check {
 #include <assert.h>
 int main(int argc, char** argv) {
   if (argc == 2) {
-    struct CdPage initial = {.magic=CD_MAGIC, .trial=2};
+    for (int trial = -1; trial <= 6; ++trial)
+      assert(cd_valid_trial(trial) == (trial == 0 || trial == 4));
+    struct CdPage initial = {.magic=CD_MAGIC, .trial=CD_BACKBOARD};
     int fd = open(argv[1], O_CREAT|O_EXCL|O_WRONLY, 0600);
     assert(fd >= 0 && write(fd, &initial, sizeof initial) == sizeof initial);
     close(fd);
@@ -104,7 +105,7 @@ int main(int argc, char** argv) {
 int main(int argc, char** argv) {
   cd_page = cd_map(argv[1]);
   if (argc > 2) { assert(!cd_page); return 0; }
-  assert(cd_page && cd_page->trial == 2);
+  assert(cd_page && cd_page->trial == CD_BACKBOARD);
   cd_tick(CD_HOST, 12000000);
   cd_tick(CD_HOST, 23000000);
   cd_tick(CD_HOST, 23000000);
@@ -112,28 +113,17 @@ int main(int argc, char** argv) {
   cd_delay(CD_DEFER, 15000000, 18000000);
   cd_motion(50000000, 1, 120);
   auto drag = cd_at(50000000, 51000000);
-  cd_write(&cd_page->kernel_hz, 120);
-  assert(!cd_limit_drag(drag));
-  cd_write(&cd_page->trial, CD_DRAG_LIMIT);
-  assert(cd_limit_drag(drag));
-  assert(!cd_limit_drag(cd_at(20000000, 25000000)));
-  assert(!cd_limit_drag(cd_at(49000000, 51000000)));
-  assert(!cd_limit_drag(cd_at(90000000, 90000000)));
-  cd_write(&cd_page->capped, 1);
-  assert(!cd_limit_drag(drag));
-  cd_write(&cd_page->capped, 0);
+  assert(drag == &cd_page->bucket[cd_rate(120)]);
+  assert(!cd_at(49000000, 51000000) && !cd_at(90000000, 90000000));
   cd_motion(60000000, 2, 120);
-  assert(!cd_limit_drag(cd_at(60000000, 61000000)));
+  assert(cd_at(60000000, 61000000) == &cd_page->bucket[CD_RATES + cd_rate(120)]);
   cd_write(&cd_page->inner, 1);
   cd_motion(70000000, 1, 120);
   auto inner = cd_at(70000000, 71000000);
-  assert(inner != drag && cd_limit_drag(inner));
-  cd_write(&cd_page->trial, CD_BACKBOARD);
-  assert(!cd_limit_drag(inner));
+  assert(inner == &cd_page->bucket[2 * CD_RATES + cd_rate(120)]);
   cd_tick(CD_BEGIN, 71000000);
   cd_tick(CD_BEGIN, 79000000);
   assert(inner->gap[CD_BEGIN].count == 1 && !drag->gap[CD_BEGIN].count);
-  cd_write(&cd_page->trial, CD_DRAG_LIMIT);
   cd_tick(CD_GLASS, 80000000);
   cd_motion(300000000, 1, 120);
   cd_motion(1060000000, 1, 120);
@@ -146,8 +136,9 @@ int main(int argc, char** argv) {
   cd_motion(4210000000, 1, 120);
   cd_tick(CD_GLASS, 4250000000);
   assert(inner->stalls[0] == 2 && inner->stalls[1] == 1);
-  cd_write(&cd_page->kernel_hz, 90);
-  assert(!cd_limit_drag(drag));
+  cd_write(&cd_page->trial, 5);
+  assert(!cd_map(argv[1]));
+  cd_write(&cd_page->trial, CD_BACKBOARD);
 }
 ''', text=True, check=True)
             subprocess.run([writer, path], check=True)

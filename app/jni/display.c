@@ -706,7 +706,7 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
     JNIEnv* env, jclass cls, jstring path, jint trial) {
   (void)cls;
   struct CdPage* next = NULL;
-  if (path && trial >= 0 && trial <= CD_COMPOSITOR) {
+  if (path && cd_valid_trial(trial)) {
     const char* name = (*env)->GetStringUTFChars(env, path, NULL);
     if (name) {
       int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -751,14 +751,23 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
               (unsigned long long)cd_read(&cd_page->gpu));
     CD_APPEND(" backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
               (unsigned long long)cd_read(&cd_page->placements));
-    CD_APPEND(" swap_boost=%llu/%llu resize_count=%llu resize_late=%llu resize_timeout=%llu",
-              (unsigned long long)cd_read(&cd_page->boosted[0]), (unsigned long long)cd_read(&cd_page->boosted[1]),
+    CD_APPEND(" mode_sent=%llu mode_received=%llu mode_locked=%llu mode_returned=%llu",
+              (unsigned long long)cd_read(&cd_page->mode_sent), (unsigned long long)cd_read(&cd_page->mode_received),
+              (unsigned long long)cd_read(&cd_page->mode_locked), (unsigned long long)cd_read(&cd_page->mode_returned));
+    CD_APPEND(" resize_count=%llu resize_late=%llu resize_timeout=%llu",
               (unsigned long long)cd_read(&cd_page->resized), (unsigned long long)cd_read(&cd_page->late_draw),
               (unsigned long long)cd_read(&cd_page->missed_draw));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);
     const uint64_t now = mono_ns(), latest = cd_read(&cd_page->latest);
+    CD_APPEND("\n  last_age_ms");
+    for (int i = 0; i < CD_STAGES; ++i) {
+      const uint64_t stamp = cd_read(&cd_page->last[i]);
+      // 'asked' is a requested timestamp and may lie in the future.
+      if (!stamp) CD_APPEND(" %s=na", labels[i]);
+      else CD_APPEND(" %s=%lld", labels[i], ((long long)now - (long long)stamp) / 1000000);
+    }
     uint64_t pending[CD_BUCKETS] = {0};
     for (unsigned n = 0; n < CD_WINDOWS && n < latest; ++n) {
       const struct CdWindow* w = &cd_page->window[(latest - n) % CD_WINDOWS];
@@ -771,15 +780,15 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     }
     for (int i = 0; i < CD_BUCKETS; i++) {
       const struct CdBucket* b = &cd_page->bucket[i];
-      CD_APPEND("\n  panel=%s %s accepted_hz=%s admissions=%llu advanced=%llu skips=%llu",
+      CD_APPEND("\n  panel=%s %s accepted_hz=%s admissions=%llu skips=%llu",
                 i < 2 * CD_RATES ? "outer" : "inner",
                 i % (2 * CD_RATES) < CD_RATES ? "drag" : "fling240", rates[i % CD_RATES],
-                (unsigned long long)cd_read(&b->admissions), (unsigned long long)cd_read(&b->advanced),
+                (unsigned long long)cd_read(&b->admissions),
                 (unsigned long long)cd_read(&b->skips));
-      CD_APPEND(" depth_0_1_2_3plus=%llu/%llu/%llu/%llu shortened=%llu untimed=%llu",
+      CD_APPEND(" depth_0_1_2_3plus=%llu/%llu/%llu/%llu untimed=%llu",
                 (unsigned long long)cd_read(&b->depth[0]), (unsigned long long)cd_read(&b->depth[1]),
                 (unsigned long long)cd_read(&b->depth[2]), (unsigned long long)cd_read(&b->depth[3]),
-                (unsigned long long)cd_read(&b->shortened), (unsigned long long)cd_read(&b->untimed));
+                (unsigned long long)cd_read(&b->untimed));
       if (pending[i]) CD_APPEND(" pending_motion_us=%llu", (unsigned long long)(pending[i] / 1000));
       CD_APPEND(" stalls_100_250_500_1000=%llu/%llu/%llu/%llu longest_us=%llu overlap_us=%llu",
                 (unsigned long long)cd_read(&b->stalls[0]), (unsigned long long)cd_read(&b->stalls[1]),

@@ -13,7 +13,7 @@
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443137, CD_DRAG_LIMIT = 3, CD_BACKBOARD = 4, CD_COMPOSITOR = 5, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443138, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -22,13 +22,15 @@ struct CdMetric {
 };
 struct CdBucket {
   struct CdMetric gap[CD_STAGES], delay[CD_DELAYS];
-  uint64_t skips, admissions, advanced;
+  uint64_t skips, admissions;
   uint64_t stalls[4], longest, overlap;
-  uint64_t depth[4], shortened, untimed;
+  uint64_t depth[4], untimed;
 };
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
-  uint64_t boosted[2], resized, late_draw, missed_draw;
+  // Mode requests include no-op changes. Count boundaries even if a switch never finishes.
+  uint64_t mode_sent, mode_received, mode_locked, mode_returned;
+  uint64_t resized, late_draw, missed_draw;
   uint64_t latest, inner, backboard, placements;
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];
@@ -47,6 +49,10 @@ static inline uint64_t cd_read(const uint64_t* p) { return __atomic_load_n(p, __
 static inline void cd_write(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline void cd_add(uint64_t* p, uint64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
 
+static inline int cd_valid_trial(uint64_t trial) {
+  return trial == CD_AUTO || trial == CD_BACKBOARD;
+}
+
 static inline struct CdPage* cd_map(const char* path) {
   if (!path || !*path) return NULL;
   int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
@@ -59,7 +65,7 @@ static inline struct CdPage* cd_map(const char* path) {
   close(fd);
   if (mem == MAP_FAILED) return NULL;
   struct CdPage* p = (struct CdPage*)mem;
-  if (cd_read(&p->magic) == CD_MAGIC) return p;
+  if (cd_read(&p->magic) == CD_MAGIC && cd_valid_trial(cd_read(&p->trial))) return p;
   munmap(mem, sizeof(*p));
   return NULL;
 }
@@ -102,14 +108,6 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
     return &cd_page->bucket[b];
   }
   return NULL;
-}
-
-// Only the drag bucket for an accepted 120 Hz display qualifies.
-static inline int cd_limit_drag(const struct CdBucket* b) {
-  return cd_page && (b == &cd_page->bucket[cd_rate(120)] ||
-                     b == &cd_page->bucket[2 * CD_RATES + cd_rate(120)]) &&
-         cd_read(&cd_page->trial) == CD_DRAG_LIMIT && cd_read(&cd_page->kernel_hz) == 120 &&
-         !cd_read(&cd_page->capped);
 }
 
 static inline void cd_record(struct CdMetric* m, uint64_t delta) {
