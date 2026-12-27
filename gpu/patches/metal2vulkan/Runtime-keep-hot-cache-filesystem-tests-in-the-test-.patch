@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhao Ying <zygame@gmail.com>
+Date: Sun, 27 Dec 2026 17:06:58 +0000
+Subject: [PATCH] Runtime: keep hot cache filesystem tests in the test tree
+
+Keep temporary-directory access out of the product source scan without exempting cache.rs or weakening one_path.
+
+Upstream-Status: Pending
+Signed-off-by: Zhao Ying <zygame@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 161 +----------------
+ .../src/tests/hot_cache.rs                    | 162 ++++++++++++++++++
+ 2 files changed, 165 insertions(+), 158 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/hot_cache.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index cdd368e38e3eca3e4f1648d4195972b7aca6f959..d7bcdd35b1f7c70950b3b0f7f9f48437c984f4c7 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -3214,161 +3214,6 @@ fn look_in_checks_active_creations_before_timestamps_and_prioritizes_wakeups() {
+     );
+ }
+ 
+-#[test]
+-fn hot_cache_bounds_entries_and_evicts_removed() {
+-    let mut cache = HotCache::new(2);
+-    cache.insert(1u32, 10u32);
+-    cache.insert(2u32, 20u32);
+-    assert_eq!(cache.peek(&1), Some(10));
+-    assert_eq!(cache.peek(&2), Some(20));
+-
+-    // Updating an existing key keeps capacity and does not duplicate order entries.
+-    cache.insert(1u32, 11u32);
+-    assert_eq!(cache.peek(&1), Some(11));
+-    assert_eq!(cache.order.len(), 2);
+-
+-    // Inserting past capacity evicts the oldest entry.
+-    cache.insert(3u32, 30u32);
+-    assert_eq!(cache.peek(&1), None);
+-    assert_eq!(cache.peek(&2), Some(20));
+-    assert_eq!(cache.peek(&3), Some(30));
+-
+-    // Removing a key cleans both map and FIFO queue.
+-    cache.remove(&2);
+-    assert_eq!(cache.peek(&2), None);
+-    assert_eq!(cache.order.len(), 1);
+-    cache.insert(4u32, 40u32);
+-    assert_eq!(cache.peek(&3), Some(30));
+-    assert_eq!(cache.peek(&4), Some(40));
+-
+-    // Background preload marks its first foreground hit as Store and subsequent hits as Memory,
+-    // without overwriting an already-cached foreground entry.
+-    cache.insert_preloaded(4u32, 44u32);
+-    assert_eq!(cache.get_hit(&4), Some(CacheHit::Memory(40)));
+-    cache.insert_preloaded(5u32, 50u32);
+-    assert_eq!(cache.get_hit(&5), Some(CacheHit::Store(50)));
+-    assert_eq!(cache.get_hit(&5), Some(CacheHit::Memory(50)));
+-}
+-
+-#[test]
+-fn hot_record_memory_hit_is_distinguished_from_store_hit() {
+-    let dir = std::env::temp_dir().join(format!(
+-        "m2v-hot-record-hit-{}-{}",
+-        std::process::id(),
+-        host_time()
+-    ));
+-    let _ = fs::remove_dir_all(&dir);
+-    let counters = Counters::new();
+-    let caches = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
+-    let content = [0x5au8; 32];
+-    let lowerings = Lowerings {
+-        vertex: Some([0x11u8; 32]),
+-        fragment: Some([0x22u8; 32]),
+-        bare: None,
+-    };
+-
+-    // Remembered in memory before any reaper disk write: hit reports CacheHit::Memory
+-    // so directory-read counters are not inflated.
+-    caches.remember_record((content, false), lowerings);
+-    let mem_hit = caches
+-        .record(&content, false)
+-        .expect("in-memory record hit");
+-    assert!(!mem_hit.from_store());
+-    assert_eq!(mem_hit.into_inner(), lowerings);
+-
+-    // After eviction and a real store write, lookup falls back to disk and reports Store.
+-    caches.evict_record(&content, false);
+-    assert!(caches.store.as_ref().expect("store").put(
+-        &Caches::record_file(&content, false),
+-        &record_bytes(&content, &lowerings),
+-    ));
+-    let store_hit = caches.record(&content, false).expect("store record hit");
+-    assert!(store_hit.from_store());
+-    assert_eq!(store_hit.into_inner(), lowerings);
+-
+-    // Subsequent lookup hits the populated in-memory front-end again.
+-    let second_hit = caches
+-        .record(&content, false)
+-        .expect("second lookup hits memory");
+-    assert!(!second_hit.from_store());
+-
+-    caches.join_removal();
+-    let _ = fs::remove_dir_all(&dir);
+-}
+-
+-#[test]
+-fn hot_manifest_round_trips_and_rejects_corruption_and_version_mismatch() {
+-    let entries = [([0x11u8; 32], false), ([0x22u8; 32], true)];
+-    let encoded = encode_hot_manifest(&entries);
+-    assert_eq!(decode_hot_manifest(&encoded), Some(entries.to_vec()));
+-
+-    // Flipped byte fails checksum.
+-    let mut bad_crc = encoded.clone();
+-    bad_crc[25] ^= 0xff;
+-    assert_eq!(decode_hot_manifest(&bad_crc), None);
+-
+-    // Semantics version mismatch rejected even with recomputed checksum.
+-    let mut bad_ver = encoded.clone();
+-    let wrong = SEMANTICS_VERSION.wrapping_add(1).to_le_bytes();
+-    bad_ver[8..12].copy_from_slice(&wrong);
+-    let body_len = bad_ver.len() - 8;
+-    let sum = checksum(&bad_ver[..body_len]).to_le_bytes();
+-    bad_ver[body_len..].copy_from_slice(&sum);
+-    assert_eq!(decode_hot_manifest(&bad_ver), None);
+-}
+-
+-#[test]
+-fn preload_populates_hot_record_and_counts_first_foreground_hit_once() {
+-    let dir = std::env::temp_dir().join(format!(
+-        "m2v-preload-record-{}-{}",
+-        std::process::id(),
+-        host_time()
+-    ));
+-    let _ = fs::remove_dir_all(&dir);
+-
+-    let content = [0x42u8; 32];
+-    let lowerings = Lowerings {
+-        vertex: Some([0x11u8; 32]),
+-        fragment: Some([0x22u8; 32]),
+-        bare: None,
+-    };
+-
+-    // Boot 1: persist record into store and flush manifest.
+-    let counters1 = Counters::new();
+-    let caches1 = Caches::new(Some(&dir), DEFAULT_CAP, &counters1);
+-    assert!(caches1.store.as_ref().expect("store").put(
+-        &Caches::record_file(&content, false),
+-        &record_bytes(&content, &lowerings),
+-    ));
+-    let first = caches1.record(&content, false).expect("boot 1 disk hit");
+-    assert!(first.from_store());
+-    caches1.flush_hot_manifest();
+-    caches1.join_removal();
+-
+-    // Boot 2: fresh Caches loads manifest and preloads into hot_records without deadlock.
+-    let counters2 = Counters::new();
+-    let caches2 = Caches::new(Some(&dir), DEFAULT_CAP, &counters2);
+-    caches2.prepare_preload();
+-    assert!(caches2.has_preload());
+-    caches2.preload_one_with(|_, _| None);
+-    while caches2.has_preload() {
+-        caches2.preload_one_with(|_, _| None);
+-    }
+-
+-    // First foreground lookup hits memory (no disk open) while still reporting Store once so
+-    // directory-read metrics remain accurate across preloaded and unpreloaded runs.
+-    let store2 = caches2.store.as_ref().expect("store");
+-    let opens_before = store2.file_opens.load(Relaxed);
+-    let first_hit = caches2.record(&content, false).expect("preloaded hit");
+-    assert!(first_hit.from_store());
+-    assert_eq!(first_hit.into_inner(), lowerings);
+-    assert_eq!(store2.file_opens.load(Relaxed), opens_before);
+-
+-    // Subsequent foreground lookup reports Memory (not double-counted).
+-    let second_hit = caches2.record(&content, false).expect("second hit");
+-    assert!(!second_hit.from_store());
+-    assert_eq!(store2.file_opens.load(Relaxed), opens_before);
+-
+-    caches2.join_removal();
+-    let _ = fs::remove_dir_all(&dir);
+-}
++#[cfg(test)]
++#[path = "tests/hot_cache.rs"]
++mod hot_cache_tests;
+diff --git a/crates/metal2vulkan-runtime/src/tests/hot_cache.rs b/crates/metal2vulkan-runtime/src/tests/hot_cache.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cfc0748c1876040fbb793fe525fb2e41ae0bd5f
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/hot_cache.rs
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++use super::*;
++
++#[test]
++fn hot_cache_bounds_entries_and_evicts_removed() {
++    let mut cache = HotCache::new(2);
++    cache.insert(1u32, 10u32);
++    cache.insert(2u32, 20u32);
++    assert_eq!(cache.peek(&1), Some(10));
++    assert_eq!(cache.peek(&2), Some(20));
++
++    // Updating an existing key keeps capacity and does not duplicate order entries.
++    cache.insert(1u32, 11u32);
++    assert_eq!(cache.peek(&1), Some(11));
++    assert_eq!(cache.order.len(), 2);
++
++    // Inserting past capacity evicts the oldest entry.
++    cache.insert(3u32, 30u32);
++    assert_eq!(cache.peek(&1), None);
++    assert_eq!(cache.peek(&2), Some(20));
++    assert_eq!(cache.peek(&3), Some(30));
++
++    // Removing a key cleans both map and FIFO queue.
++    cache.remove(&2);
++    assert_eq!(cache.peek(&2), None);
++    assert_eq!(cache.order.len(), 1);
++    cache.insert(4u32, 40u32);
++    assert_eq!(cache.peek(&3), Some(30));
++    assert_eq!(cache.peek(&4), Some(40));
++
++    // Background preload marks its first foreground hit as Store and subsequent hits as Memory,
++    // without overwriting an already-cached foreground entry.
++    cache.insert_preloaded(4u32, 44u32);
++    assert_eq!(cache.get_hit(&4), Some(CacheHit::Memory(40)));
++    cache.insert_preloaded(5u32, 50u32);
++    assert_eq!(cache.get_hit(&5), Some(CacheHit::Store(50)));
++    assert_eq!(cache.get_hit(&5), Some(CacheHit::Memory(50)));
++}
++
++#[test]
++fn hot_record_memory_hit_is_distinguished_from_store_hit() {
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-hot-record-hit-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let _ = fs::remove_dir_all(&dir);
++    let counters = Counters::new();
++    let caches = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
++    let content = [0x5au8; 32];
++    let lowerings = Lowerings {
++        vertex: Some([0x11u8; 32]),
++        fragment: Some([0x22u8; 32]),
++        bare: None,
++    };
++
++    // Remembered in memory before any reaper disk write: hit reports CacheHit::Memory
++    // so directory-read counters are not inflated.
++    caches.remember_record((content, false), lowerings);
++    let mem_hit = caches
++        .record(&content, false)
++        .expect("in-memory record hit");
++    assert!(!mem_hit.from_store());
++    assert_eq!(mem_hit.into_inner(), lowerings);
++
++    // After eviction and a real store write, lookup falls back to disk and reports Store.
++    caches.evict_record(&content, false);
++    assert!(caches.store.as_ref().expect("store").put(
++        &Caches::record_file(&content, false),
++        &record_bytes(&content, &lowerings),
++    ));
++    let store_hit = caches.record(&content, false).expect("store record hit");
++    assert!(store_hit.from_store());
++    assert_eq!(store_hit.into_inner(), lowerings);
++
++    // Subsequent lookup hits the populated in-memory front-end again.
++    let second_hit = caches
++        .record(&content, false)
++        .expect("second lookup hits memory");
++    assert!(!second_hit.from_store());
++
++    caches.join_removal();
++    let _ = fs::remove_dir_all(&dir);
++}
++
++#[test]
++fn hot_manifest_round_trips_and_rejects_corruption_and_version_mismatch() {
++    let entries = [([0x11u8; 32], false), ([0x22u8; 32], true)];
++    let encoded = encode_hot_manifest(&entries);
++    assert_eq!(decode_hot_manifest(&encoded), Some(entries.to_vec()));
++
++    // Flipped byte fails checksum.
++    let mut bad_crc = encoded.clone();
++    bad_crc[25] ^= 0xff;
++    assert_eq!(decode_hot_manifest(&bad_crc), None);
++
++    // Semantics version mismatch rejected even with recomputed checksum.
++    let mut bad_ver = encoded.clone();
++    let wrong = SEMANTICS_VERSION.wrapping_add(1).to_le_bytes();
++    bad_ver[8..12].copy_from_slice(&wrong);
++    let body_len = bad_ver.len() - 8;
++    let sum = checksum(&bad_ver[..body_len]).to_le_bytes();
++    bad_ver[body_len..].copy_from_slice(&sum);
++    assert_eq!(decode_hot_manifest(&bad_ver), None);
++}
++
++#[test]
++fn preload_populates_hot_record_and_counts_first_foreground_hit_once() {
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-preload-record-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let _ = fs::remove_dir_all(&dir);
++
++    let content = [0x42u8; 32];
++    let lowerings = Lowerings {
++        vertex: Some([0x11u8; 32]),
++        fragment: Some([0x22u8; 32]),
++        bare: None,
++    };
++
++    // Boot 1: persist record into store and flush manifest.
++    let counters1 = Counters::new();
++    let caches1 = Caches::new(Some(&dir), DEFAULT_CAP, &counters1);
++    assert!(caches1.store.as_ref().expect("store").put(
++        &Caches::record_file(&content, false),
++        &record_bytes(&content, &lowerings),
++    ));
++    let first = caches1.record(&content, false).expect("boot 1 disk hit");
++    assert!(first.from_store());
++    caches1.flush_hot_manifest();
++    caches1.join_removal();
++
++    // Boot 2: fresh Caches loads manifest and preloads into hot_records without deadlock.
++    let counters2 = Counters::new();
++    let caches2 = Caches::new(Some(&dir), DEFAULT_CAP, &counters2);
++    caches2.prepare_preload();
++    assert!(caches2.has_preload());
++    caches2.preload_one_with(|_, _| None);
++    while caches2.has_preload() {
++        caches2.preload_one_with(|_, _| None);
++    }
++
++    // First foreground lookup hits memory (no disk open) while still reporting Store once so
++    // directory-read metrics remain accurate across preloaded and unpreloaded runs.
++    let store2 = caches2.store.as_ref().expect("store");
++    let opens_before = store2.file_opens.load(Relaxed);
++    let first_hit = caches2.record(&content, false).expect("preloaded hit");
++    assert!(first_hit.from_store());
++    assert_eq!(first_hit.into_inner(), lowerings);
++    assert_eq!(store2.file_opens.load(Relaxed), opens_before);
++
++    // Subsequent foreground lookup reports Memory (not double-counted).
++    let second_hit = caches2.record(&content, false).expect("second hit");
++    assert!(!second_hit.from_store());
++    assert_eq!(store2.file_opens.load(Relaxed), opens_before);
++
++    caches2.join_removal();
++    let _ = fs::remove_dir_all(&dir);
++}
