@@ -173,7 +173,7 @@ final class Kernel {
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra, device == Device.PHONE);
         // On Duo, the CarPlay opt-in alone is compatible with normal display and camera setup.
         boolean customArgs = device == Device.DUO ? !extra.isEmpty() : hadArgs;
-        if (!device.iphone()) extra = BootStats.withoutPhonePackageFlags(extra);
+        if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
@@ -224,8 +224,11 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = !device.iphone() || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device.iphone()
-                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
+        // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
+        // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
+        // stays gated separately below on an installed bootstrap + explicit opt-in.
+        boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
@@ -254,7 +257,7 @@ final class Kernel {
                 : "off";
         boolean islandFill = "always".equals(islandMode);
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
-        // startup; overlap them on a worker thread and join before reading camera/Sileo state.
+        // startup; overlap them on a worker thread and join before reading camera/package state.
         boolean duoPreview = device == Device.DUO && camera && !safe && !customArgs && program.isEmpty()
                 && "lhasa".equals(android.os.Build.DEVICE);
         java.util.concurrent.atomic.AtomicReference<GuestFiles.CameraPrep> cameraReady =
@@ -264,7 +267,7 @@ final class Kernel {
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            cameraReady.set(GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen, duoPreview));
+            cameraReady.set(GuestFiles.install(c, root, camera, packages, islandFill, lockScreen, duoPreview));
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -291,9 +294,10 @@ final class Kernel {
         boolean displayReady = CarPlay.enabled(c);
         boolean enableIap = carPlaySupported && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
-        boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
-        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
-        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        boolean tweaks = packages
+                && panelPrefs.getBoolean(DaemonClient.TWEAKS_ENABLED + device.model, false)
+                && DaemonClient.readLocalBootstrap(root) != null;
+        if (packages && !extra.contains("--packages")) cmd.add("--packages");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         if (device == Device.MAC) {
             cmd.add("--panel");
