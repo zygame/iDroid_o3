@@ -32,6 +32,17 @@ The Metal driver now handles that call ([#2962](https://github.com/tiann/iDroid/
 If the whole screen freezes, share logs before restarting iDroid and say whether it
 happened when opening Camera, switching lenses or changing modes.
 
+## Apple Account sign-in fails
+
+Signing in to an Apple Account can stop with a "Verification Failed" alert, before the password is
+entered or after it. It is reported on several phones and has no fix yet:
+[#2377](https://github.com/tiann/iDroid/issues/2377) holds what has been traced so far, and #4849
+and #4851 report the same alert. `akd`, the daemon behind it, writes its reason to
+iOS's unified log, which the shared logs do not carry; to capture that log, see
+[Capturing a system daemon's unified log](docs/development.md#capturing-a-system-daemons-unified-log-akd-authkit).
+Add findings to #2377 rather than opening a new issue, and remove your Apple Account's email,
+tokens and serials from anything you post.
+
 ## First boot stuck (v0.1)
 
 On v0.1, a boot that stays on the Apple logo or "Starting iOS for the first time" has three known
