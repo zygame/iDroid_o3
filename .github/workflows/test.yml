@@ -141,7 +141,7 @@ jobs:
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothRfcomm.java|\
               app/src/dev/foldora/o3/BluetoothHandoff.java|app/src/dev/foldora/o3/BootWait.java|\
               app/src/dev/foldora/o3/BootStats.java|app/src/dev/foldora/o3/Kernel.java|\
-              app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
+              app/src/dev/foldora/o3/CameraLink.java|app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
               app/src/dev/foldora/o3/LocalSocketInput.java|app/src/dev/foldora/o3/LocationLink.java|\
               app/src/dev/foldora/o3/Gpu.java|app/src/dev/foldora/o3/NetworkLink.java|app/src/dev/foldora/o3/PanelView.java|\
               app/src/dev/foldora/o3/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
