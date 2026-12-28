@@ -651,6 +651,36 @@ static void check_host_vm_info() {
         "host_statistics64 returns legacy HOST_VM_INFO as 32-bit words");
 }
 
+// The statistics flavors share their numbers with host_info's: 3 is HOST_CPU_LOAD_INFO for
+// host_statistics, HOST_SCHED_INFO for host_info; 1 is HOST_LOAD_INFO, HOST_BASIC_INFO.
+static void check_host_load_info() {
+  constexpr uint32_t kHostPort = 0x103;
+  for (uint32_t id : {216u, 219u}) {  // host_statistics, host_statistics64
+    ReplyView a{}, b{};
+    const bool got = call_thread_info(kHostPort, mig::Kobj::kHost, 3, 4, 8, &a, id) &&
+                     a.ret == kKernSuccess && a.count == 4;
+    check(got, "HOST_CPU_LOAD_INFO returns four counters");
+    usleep(300000);
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 4, 8, &b, id) && b.count == 4 &&
+              b.words[0] + b.words[1] + b.words[2] + b.words[3] >
+                  a.words[0] + a.words[1] + a.words[2] + a.words[3],
+          "HOST_CPU_LOAD_INFO ticks advance");
+    ReplyView r{};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 3, 8, &r, id) && r.ret == kKernFailure,
+          "HOST_CPU_LOAD_INFO refuses a short buffer");
+    r = {};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 1, 6, 8, &r, id) && r.ret == kKernSuccess &&
+              r.count == 6 && r.words[2] != static_cast<uint32_t>(0x80000000) && r.words[3] != 0x0100000C,
+          "HOST_LOAD_INFO is not HOST_BASIC_INFO");
+    r = {};
+    check(call_thread_info(kHostPort, mig::Kobj::kHost, 1, 5, 8, &r, id) && r.ret == kKernFailure,
+          "HOST_LOAD_INFO refuses a short buffer");
+  }
+  ReplyView sched{};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, 3, 2, 8, &sched, 200) && sched.count == 2,
+        "host_info flavor 3 stays HOST_SCHED_INFO");
+}
+
 static void check_host_priority_info() {
   constexpr uint32_t kHostPort = 0x103, kHostInfo = 200;
   constexpr int32_t kPriorityInfo = 5;
@@ -996,6 +1026,7 @@ int main() {
   check_method_replies();
   check_resident_pages();
   check_host_vm_info();
+  check_host_load_info();
   check_host_priority_info();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;

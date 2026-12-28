@@ -654,6 +654,44 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+// host_statistics[64] flavors other than the VM ones. Their numbers overlap host_info's
+// (host_info.h): 1 and 3 are the load averages and CPU ticks here, basic and scheduling info there.
+// 0: `cap` is too small for the flavor.
+uint32_t host_statistics(int32_t flavor, int32_t* out, uint32_t cap) {
+  switch (flavor) {
+    case 1: {  // HOST_LOAD_INFO: avenrun[3], mach_factor[3], in thousandths (LOAD_SCALE)
+      if (cap < 6) return 0;
+      struct sysinfo si{};
+      sysinfo(&si);
+      const int64_t cpus = ncpu();
+      for (int i = 0; i < 3; ++i) {
+        const int64_t load = static_cast<int64_t>(si.loads[i]) * 1000 >> SI_LOAD_SHIFT;
+        out[i] = static_cast<int32_t>(load);
+        // The CPUs left idle, or each runnable thread's share once there are none.
+        out[3 + i] = static_cast<int32_t>(load <= cpus * 1000 ? cpus * 1000 - load
+                                                             : cpus * 1000 * 1000 / (load + 1000));
+      }
+      return 6;
+    }
+    case 3: {  // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks of all CPUs
+      if (cap < 4) return 0;
+      const int cpus = ncpu();
+      std::vector<uint32_t> ticks(cpus * 4, 0);
+      processor_load(ticks.data(), cpus);
+      uint32_t sum[4] = {};
+      for (int i = 0; i < cpus * 4; ++i) sum[i % 4] += ticks[i];
+      memcpy(out, sum, sizeof sum);
+      return 4;
+    }
+    default: {
+      uint32_t n = cap > 64 ? 64 : cap;
+      memset(out, 0, n * 4);
+      ILOG(kMissing, "host_statistics flavor %d: zeroes", flavor);
+      return n;
+    }
+  }
+}
+
 uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   uint64_t total = memsize();
   uint64_t limit = total / 2;
@@ -1026,10 +1064,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                  (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
-      } else {
+      } else if (rq.id == gen::MIG_host_info) {
         got = host_info(flavor, buf, cnt);
+      } else {
+        got = host_statistics(flavor, buf, cnt);
       }
-      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
+      if (!got && rq.id != gen::MIG_host_info && flavor >= 1 && flavor <= 4) {
         n = r.simple(KERN_FAILURE);
         return 0;
       }
