@@ -227,12 +227,15 @@ func checkDuoAlwaysPatch(files []cacheFileMaps, p duoAlwaysPatch) error {
 
 func saveDuoAlwaysFile(main, dir, id string) error {
 	path := filepath.Join(dir, alwaysFile)
+	// The decoder correction is optional. A verification miss must not
+	// cancel firmware installation, CarPlay setup or container repairs.
+	// Do report a failure to retire a stale overlay: the loader may use it.
 	removeStale := func(err error) error {
 		if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
-			return e
+			return fmt.Errorf("remove stale Duo overlay after %v: %w", err, e)
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: Duo always overlay skipped: %v\n", err)
-		return err
+		return nil
 	}
 	files := cacheMappingsFor(dir, filepath.Base(main))
 	var out strings.Builder

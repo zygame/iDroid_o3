@@ -157,37 +157,49 @@ func TestDuoAlwaysOverlay(t *testing.T) {
 		t.Fatal("subcache was modified")
 	}
 
-	// Case 2: mutating context outside the target word fails and removes stale idroid-always.
+	// Case 2: a context mismatch skips the patch and retires stale idroid-always.
 	badCtx := slices.Clone(sub)
 	badCtx[ctxOff] ^= 1
 	write(subPath, badCtx)
-	if saveCPUOverlay(dir) == nil {
-		t.Fatal("accepted mutated context")
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatalf("mutated context blocked boot: %v", err)
 	}
 	if fileExists(alwaysPath) {
 		t.Fatal("stale idroid-always remained after context mismatch")
 	}
 
-	// Case 3: mutating the target word itself fails and leaves no idroid-always.
+	// Case 3: a target mismatch also leaves no idroid-always.
 	badWord := slices.Clone(sub)
 	badWord[foff+(target-base)] ^= 1
 	write(subPath, badWord)
-	if saveCPUOverlay(dir) == nil {
-		t.Fatal("accepted mutated target word")
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatalf("mutated target word blocked boot: %v", err)
 	}
 	if fileExists(alwaysPath) {
 		t.Fatal("idroid-always created after target word mismatch")
 	}
 
-	// Case 4: non-executable mapping fails even when bytes match.
+	// Case 4: skip non-executable mappings even when bytes match.
 	nonExec := slices.Clone(sub)
 	le.PutUint32(nonExec[0x40+28:], 1)
 	write(subPath, nonExec)
-	if saveCPUOverlay(dir) == nil {
-		t.Fatal("accepted non-executable mapping")
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatalf("non-executable mapping blocked boot: %v", err)
 	}
 	if fileExists(alwaysPath) {
 		t.Fatal("idroid-always created for non-executable mapping")
+	}
+
+	// Cleanup failure is still fatal. A stale overlay could otherwise load.
+	if err := os.Mkdir(alwaysPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(alwaysPath, "keep"), []byte("nonempty"))
+	if err := saveCPUOverlay(dir); err == nil {
+		t.Fatal("ignored failure to retire stale idroid-always")
+	}
+	if err := os.RemoveAll(alwaysPath); err != nil {
+		t.Fatal(err)
 	}
 
 	// Case 5: unknown UUID in _x1 cache is ignored cleanly.
@@ -212,5 +224,42 @@ func TestDuoAlwaysOverlay(t *testing.T) {
 	}
 	if fileExists(filepath.Join(plainDir, alwaysFile)) {
 		t.Fatal("idroid-always created for non-_x1 cache")
+	}
+}
+
+func TestDuoAVCMissKeepsBootMaintenance(t *testing.T) {
+	root := t.TempDir()
+	_, fixture := prewarmFixture(t, duoCacheUUID, nil, nil)
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	db := filepath.Join(root, "private/var/containers/Library/MobileContainerManager/references.sqlite3")
+	for _, d := range []string{dir, filepath.Dir(cache), filepath.Dir(stamp), filepath.Dir(db)} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		"kit": map[string]any{"Label": "com.apple.carkitd"},
+		"car": map[string]any{"Label": "com.apple.caraccessoryd"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(fixture, filepath.Join(dir, filepath.Base(fixture))); err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(dir, alwaysFile)
+	for path, data := range map[string][]byte{stamp: []byte(duoCachePatchVersion), db: make([]byte, 4096), overlay: []byte("stale")} {
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := jobCmd([]string{"-root", root, "-carplay"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{db, overlay} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("not retired: %s (%v)", path, err)
+		}
 	}
 }
