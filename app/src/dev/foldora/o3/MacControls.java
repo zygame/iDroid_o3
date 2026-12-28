@@ -768,9 +768,7 @@ final class MacControls extends FrameLayout {
         if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
         boolean mod = MacKeyMap.isModifier(usage);
         if (down) {
-            boolean repeat = pressedKeys.pressedBy(deviceId, usage);
-            if (mod && repeat) return;
-            if (!pressedKeys.press(deviceId, usage) && !repeat) return;
+            if (!pressedKeys.pressOrRepeat(deviceId, usage)) return;
         } else if (!pressedKeys.release(deviceId, usage)) {
             return;
         }
