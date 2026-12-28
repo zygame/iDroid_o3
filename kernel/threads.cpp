@@ -146,13 +146,16 @@ struct Start {
   uint64_t port_key = 0;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
-  uint32_t sigmask = 0;               // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t sigmask = 0;               // creator's Darwin signal mask (not for workqueue threads)
   uint32_t initial_policy_state = 0;  // packed qos_nice state (PTHREAD_START_{SETSCHED,QOSCLASS})
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
   GuestState state{};
 };
+// Signals workqueue threads may leave open from one request to the next (bsdthread_ctl). Kept by a
+// forked child and across exec, as XNU's p_workq_allow_sigmask.
+std::atomic<uint32_t> g_worker_open_signals{0};
 void park_until_request(Worker* w);
 GuestRegs wq_idle_regs(const Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -200,7 +203,7 @@ void* host_thread_main(void* arg) {
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   if (s.worker) --g_starting_workers;
-  guest_signals_set_mask(th, s.sigmask);
+  guest_signals_set_mask(th, s.worker ? kWorkerSigmask : s.sigmask);
   th->pthread_made = !s.whole_state;
   // Reset any creator-inherited niceness (-4/-5/-6/+6) before publishing the thread port so a
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
@@ -699,6 +702,9 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   Worker* w = t_worker;
   if (!w || !c.th) return false;
   sync_worker_port(c.th, w);
+  // A signal the last work item opened is closed again, as XNU does on every return.
+  const uint32_t closed = c.th->guest_sigmask | (kWorkerSigmask & ~g_worker_open_signals.load());
+  if (closed != c.th->guest_sigmask) guest_signals_set_mask(c.th, closed);
   // XNU clears the adopted thread voucher on every workqueue return/park so a
   // persona voucher adopted for one work item never leaks onto the next recycled item.
   ipc::thread_set_voucher_by_key(w->port_key, 0);
@@ -786,6 +792,12 @@ void reset_after_fork() {
   g_exec_draining = false;
   reset_workers();
   threads_retired_reset();
+}
+
+int allow_worker_signals(uint32_t mask) {
+  if (mask & ~kWorkerSigmask) return darwin::EINVAL_;
+  g_worker_open_signals.fetch_or(mask);
+  return 0;
 }
 
 void registered() {
@@ -961,10 +973,12 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
-    // a zombie in /proc while its threads run on. Park it instead.
+    // a zombie in /proc while its threads run on. Park it instead. It is no thread of the
+    // program's any more: it takes none of its signals, for which the host would choose it first.
+    guest_signals_set_mask(c.th, ~0u);
     while (true) {
       end_if_terminating();
-      pause();
+      shm::wait_for_signal();
     }
   }
   if (Worker* w = t_worker) {

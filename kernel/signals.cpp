@@ -2406,6 +2406,19 @@ void install_signal_handlers() {
   dump_signal_mask(SIG_BLOCK);
 }
 
+// The action the guest has for a signal. One it never set is SIG_IGN if the host ignores the
+// signal, as it does where the process that started ikernel ignored it. SigActHold held.
+static GuestSigAction current_action(int dsig) {
+  GuestSigAction act = g_guest_actions[dsig];
+  if (act.handler == 0 && is_deliverable_darwin_sig(dsig)) {
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    struct sigaction cur{};
+    if (lsig > 0 && sigaction(lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN)
+      act.handler = 1;
+  }
+  return act;
+}
+
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
   if (dsig < 1 || dsig > 31) return d::EINVAL_;
   if (nsa_addr && (dsig == 9 || dsig == 17)) return d::EINVAL_;
@@ -2421,22 +2434,11 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
     new_act.mask &= ~kUncatchableDarwinMask;
   }
 
-  auto read_old_act = [dsig]() {
-    GuestSigAction act = g_guest_actions[dsig];
-    if (act.handler == 0 && is_deliverable_darwin_sig(dsig)) {
-      int lsig = proc::darwin_signal_to_linux(dsig);
-      struct sigaction cur{};
-      if (lsig > 0 && sigaction(lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN)
-        act.handler = 1;
-    }
-    return act;
-  };
-
   if (osa_addr) {
     GuestSigAction old_act{};
     {
       SigActHold h;
-      old_act = read_old_act();
+      old_act = current_action(dsig);
     }
     uint8_t dst[16] = {};
     memcpy(dst + 0, &old_act.handler, 8);
@@ -2447,7 +2449,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
 
   if (nsa_addr) {
     SigActHold h;
-    GuestSigAction prev_act = read_old_act();
+    GuestSigAction prev_act = current_action(dsig);
     g_guest_actions[dsig] = new_act;
     if (is_deliverable_darwin_sig(dsig)) {
       int lsig = proc::darwin_signal_to_linux(dsig);
@@ -2804,6 +2806,14 @@ bool guest_signal_is_caught(int dsig) {
   if (dsig < 1 || dsig > 31 || !is_deliverable_darwin_sig(dsig)) return false;
   SigActHold h;
   return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
+}
+
+bool guest_signal_for_host(int dsig) {
+  if (!is_deliverable_darwin_sig(dsig)) return false;
+  SigActHold h;
+  const uint64_t handler = current_action(dsig).handler;
+  const bool stops = handler == 0 && (dsig == 18 /*SIGTSTP*/ || dsig == 21 /*SIGTTIN*/ || dsig == 22 /*SIGTTOU*/);
+  return !stops && !sigwait::ignores(dsig, handler, false);
 }
 
 bool guest_signal_has_pending(ThreadHost* th) {

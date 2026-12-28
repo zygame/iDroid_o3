@@ -77,6 +77,9 @@ void event_states(EventState* st, int n);
 // while that process has a signal watch. All of them take the process table lock, so none may
 // be called while it is held: post after releasing it.
 void post_signal(int32_t pid, int dsig);
+// A signal the kernel sends the calling process (a finished aio request's): posted, and
+// delivered as kill() of the own process is, so not to a pid 1 that does not catch it.
+void signal_self(int dsig);
 uint32_t signal_posts(int32_t pid, int dsig);
 // signal_posts of every signal number to `pid` in one lock hold (out[0] is 0).
 void signal_posts_all(int32_t pid, uint32_t (&out)[32]);

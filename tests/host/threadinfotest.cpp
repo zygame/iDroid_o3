@@ -2236,6 +2236,18 @@ int main() {
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 3, 10, 4, &err) && err.ret == kKernInvalidArgument,
         "truncated request rejected");
 
+  // A signal the process sends itself goes to the host unless the process ignores it, also where
+  // it was ignored before ikernel began: the guest has set no action then, only the host knows.
+  {
+    struct sigaction was{};
+    sigaction(SIGHUP, nullptr, &was);
+    signal(SIGHUP, SIG_DFL);
+    check(guest_signal_for_host(1), "SIGHUP with the default action is the host's");
+    signal(SIGHUP, SIG_IGN);
+    check(!guest_signal_for_host(1), "SIGHUP ignored since before ikernel began is not sent");
+    sigaction(SIGHUP, &was, nullptr);
+  }
+
   // 6. THREAD_IDENTIFIER_INFO reports tsd + dispatchqueue_offset once bsdthread_register sets it,
   // guest_signals_on_exec resets it, and POLICY_RR_INFO (11) / POLICY_FIFO_INFO (12) return
   // KERN_INVALID_POLICY (28) on timeshare threads after validating buffer count.
