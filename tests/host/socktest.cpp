@@ -243,7 +243,9 @@ BindResult bind_carplay_socket(int, const CarPlayLink& link) {
   return active == link ? bind_result : BindResult::kNotSent;
 }
 bool watch_carplay_socket(int, const CarPlayLink& link, int) { return allow_watch && active == link; }
-bool enabled() { return false; }
+bool is_enabled = false, is_associated = false;
+bool enabled() { return is_enabled; }
+bool associated() { return is_associated; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi
@@ -1534,6 +1536,18 @@ static void necp_monitor() {
   // 0x0825 is the real publisher's four-/2 VPN replay result, including default.
   check("NECP four-prefix VPN remains satisfied", change(0x0825, true) && details(first, 0, 0x1400));
   check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
+  check("NECP VPN over Wi-Fi preserves transport and is_vpn",
+        change(0x08a7, true) && trap::network_route().is_vpn() && details(first, 3, 0x1400));
+  check("NECP metered VPN over cellular preserves transport and is_vpn",
+        change(0x08ed, true) && trap::network_route().is_vpn() && details(first, 5, 0x1401));
+  check("NECP VPN without physical transport stays unknown when Wi-Fi is off",
+        change(0x08a5, true) && trap::network_route().is_vpn() && details(first, 0, 0x1400));
+  wifi::is_enabled = true;
+  wifi::is_associated = true;
+  check("NECP VPN without physical transport falls back to associated Wi-Fi",
+        details(first, 3, 0x1400));
+  wifi::is_enabled = false;
+  wifi::is_associated = false;
   check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
   check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
   check("NECP next hop alone changes", change(wifi, true, 0x0a000003));

@@ -49,13 +49,14 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private Network defaultNetwork;
     private LinkProperties defaultProperties;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
+    private final HashMap<Network, LinkProperties> vpnProperties = new HashMap<>();
     private final HashMap<Network, NetworkCapabilities> capabilities = new HashMap<>();
 
     private final ConnectivityManager.NetworkCallback vpnCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                vpnNetworks.add(network);
+                if (vpnNetworks.add(network)) vpnProperties.remove(network);
                 refreshAll();
             }
         }
@@ -64,6 +65,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.add(network);
+                // The delivered callback is authoritative; a synchronous query inside or right
+                // after it can still return the preceding routes/DNS or null.
+                vpnProperties.put(network, properties);
                 refreshAll();
             }
         }
@@ -80,6 +84,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.remove(network);
+                vpnProperties.remove(network);
                 capabilities.remove(network);
                 refreshAll();
             }
@@ -232,6 +237,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return Build.VERSION.SDK_INT < 33 || r.getType() == RouteInfo.RTN_UNICAST;
     }
 
+    private static final int FLAG_VPN = 128;
+
     // Usable IPv4 prefixes can describe a full default with /0, two /1s,
     // four /2s, or a mixture. Merge their coverage rather than special-casing /1.
     private static boolean hasFullV4Default(LinkProperties lp) {
@@ -241,10 +248,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (!isUsableRoute(r)) continue;
             if (!(r.getDestination().getAddress() instanceof Inet4Address)) continue;
             int prefix = r.getDestination().getPrefixLength();
+            if (prefix < 0 || prefix > 32) continue;
             if (prefix == 0) return true;
             byte[] bytes = r.getDestination().getAddress().getAddress();
             long start = 0;
             for (byte b : bytes) start = (start << 8) | (b & 0xff);
+            long mask = (-1L << (32 - prefix)) & 0xffffffffL;
+            start &= mask;
             ranges.add(new long[] {start, start + (1L << (32 - prefix))});
         }
         ranges.sort((left, right) -> Long.compare(left[0], right[0]));
@@ -257,9 +267,47 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return false;
     }
 
+    private static int physicalTransportBits(NetworkCapabilities caps) {
+        if (caps == null) return 0;
+        int bits = 0;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) bits |= 2;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) bits |= 8;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) bits |= 16;
+        return bits;
+    }
+
+    private static int selectSingleTransportBit(int bits) {
+        if ((bits & 16) != 0) return 16;
+        if ((bits & 2) != 0) return 2;
+        if ((bits & 8) != 0) return 8;
+        return 0;
+    }
+
+    private static boolean isVpnCapabilities(NetworkCapabilities caps) {
+        return caps != null && (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+    }
+
+    private NetworkCapabilities capabilitiesFor(Network network) {
+        if (network == null) return null;
+        try {
+            return capabilities.containsKey(network)
+                    ? capabilities.get(network) : cm.getNetworkCapabilities(network);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     private List<LinkSnapshot> collectOrderedLinkProperties() {
         List<LinkSnapshot> out = new ArrayList<>();
         LinkedHashSet<Network> seen = new LinkedHashSet<>();
+        int fallbackTransport = 0;
+        if (defaultNetwork != null) {
+            NetworkCapabilities defCaps = capabilitiesFor(defaultNetwork);
+            if (defCaps != null && !isVpnCapabilities(defCaps)) {
+                fallbackTransport = physicalTransportBits(defCaps);
+            }
+        }
         // Active full-tunnel IPv4 VPNs take precedence over the underlying physical default
         // network so TUN addresses and VPN-scoped DNS resolvers lead without leaking to IMS/MMS.
         // Only record a VPN in seen when accepted, so an unpromoted split-tunnel VPN that is also
@@ -268,10 +316,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (vpn == null || seen.contains(vpn)) continue;
             try {
                 LinkProperties lp = vpn.equals(defaultNetwork)
-                        ? defaultProperties : cm.getLinkProperties(vpn);
+                        ? defaultProperties
+                        : (vpnProperties.containsKey(vpn) ? vpnProperties.get(vpn) : cm.getLinkProperties(vpn));
                 if (hasFullV4Default(lp)) {
                     seen.add(vpn);
-                    out.add(snapshot(vpn, lp));
+                    out.add(snapshot(vpn, lp, fallbackTransport));
                 }
             } catch (RuntimeException ignored) {
             }
@@ -279,7 +328,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         // After a transition, onLinkPropertiesChanged supplies the new route and DNS.
         // Querying here can briefly pair the new transport with the old network's data.
         if (defaultProperties != null && !seen.contains(defaultNetwork))
-            out.add(snapshot(defaultNetwork, defaultProperties));
+            out.add(snapshot(defaultNetwork, defaultProperties, 0));
         return out;
     }
 
@@ -292,30 +341,32 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private LinkSnapshot snapshot(Network network, LinkProperties properties) {
+    private LinkSnapshot snapshot(Network network, LinkProperties properties, int fallbackTransport) {
         int value = indexBits(properties.getInterfaceName());
         // The delivered callback is authoritative; a synchronous query inside
         // that callback can still return the preceding capabilities.
-        try { value |= flags(capabilities.containsKey(network)
-                ? capabilities.get(network) : cm.getNetworkCapabilities(network)); }
-        catch (RuntimeException ignored) { }
+        value |= flags(capabilitiesFor(network), fallbackTransport);
         return new LinkSnapshot(properties, value);
     }
 
     // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
     // Cost is independent of transport, including on VPNs and metered Wi-Fi.
-    private static int flags(NetworkCapabilities caps) {
+    // Bit 7 (FLAG_VPN) marks VPNs explicitly so underlying physical transport bits
+    // can stay visible to iOS reachability without disabling VPN isolation.
+    private static int flags(NetworkCapabilities caps, int fallbackTransport) {
         if (caps == null) return 0;
         int value = 4 | 32;  // transport known, cost known
         boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                 || (Build.VERSION.SDK_INT >= 30 &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         if (!unmetered) value |= 64;
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
+        int transport = physicalTransportBits(caps);
+        if (isVpnCapabilities(caps)) {
+            value |= FLAG_VPN;
+            if (transport == 0) transport = fallbackTransport;
+            value |= selectSingleTransportBit(transport);
+        } else {
+            value |= transport;
         }
         return value;
     }
