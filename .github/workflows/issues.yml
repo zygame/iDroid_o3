@@ -92,7 +92,7 @@ jobs:
       contents: read
       issues: read
     outputs:
-      issues: ${{ steps.discover.outputs.issues }}
+      issues: ${{ steps.config.outputs.enabled == 'true' && steps.discover.outputs.issues || '[]' }}
       no_logs: ${{ steps.discover.outputs.no_logs }}
     steps:
       - name: Checkout triage policy
@@ -115,6 +115,17 @@ jobs:
           script: |
             const { discoverTriage } = require('./.github/scripts/issue-triage.cjs');
             await discoverTriage({ github, context, core });
+
+      # Keep the non-AI logs job active even when Codex isn't configured.
+      - name: Check issue analysis configuration
+        id: config
+        env:
+          HAS_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo '::notice::Issue analysis skipped. Configure OPENAI_API_KEY in Actions secrets to enable Codex triage.'
+          fi
+          echo "enabled=$HAS_KEY" >> "$GITHUB_OUTPUT"
 
   analyze:
     needs: discover

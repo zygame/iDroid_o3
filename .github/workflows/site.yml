@@ -23,7 +23,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  pages-config:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      enabled: ${{ steps.config.outputs.enabled }}
+    steps:
+      - name: Check Pages publishing source
+        id: config
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pages=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_pages')
+          if [ "$pages" = true ]; then
+            source=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.build_type')
+            if [ "$source" = workflow ]; then
+              echo 'enabled=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo '::notice::Site deployment skipped. To publish, select GitHub Actions under Settings > Pages.'
+          echo 'enabled=false' >> "$GITHUB_OUTPUT"
+
   deploy:
+    needs: pages-config
+    if: needs.pages-config.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
