@@ -134,7 +134,7 @@ jobs:
             esac
             # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
-              app/src/dev/foldora/o3/MainActivity.java|app/src/dev/foldora/o3/DuoRecovery.java|app/src/dev/foldora/o3/PanelLink.java|\
+              app/src/dev/foldora/o3/MainActivity.java|app/src/dev/foldora/o3/DuoRecovery.java|app/src/dev/foldora/o3/DuoHinge.java|app/src/dev/foldora/o3/DuoHingeState.java|app/src/dev/foldora/o3/PanelLink.java|\
               app/jni/display.c|\
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothPairing.java|\
               app/src/dev/foldora/o3/BluetoothInquiry.java|app/src/dev/foldora/o3/BluetoothDiscovery.java|\
@@ -272,7 +272,8 @@ jobs:
             app/src/dev/foldora/o3/BatteryPrompt.java tests/android/BatteryPromptTest.java \
             app/src/dev/foldora/o3/LockScreen.java tests/android/LockScreenTest.java \
             app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java \
-            app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java
+            app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java \
+            app/src/dev/foldora/o3/DuoHingeState.java tests/android/DuoHingeStateTest.java
           for cls in SileoBootstrapTest SileoDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
@@ -285,7 +286,7 @@ jobs:
                      CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest DuoTurnsTest PinTest; do
+                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest DuoTurnsTest DuoHingeStateTest PinTest; do
             java -cp build/host/java-classes "dev.foldora.o3.$cls"
           done
           # Against small stand-ins for Android's classes, which are kept out of the other tests.

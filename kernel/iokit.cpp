@@ -46,6 +46,7 @@
 #include "gen/island_phones.inc"
 #include "gpu.h"
 #include "duo_cadence.h"
+#include "duo_hinge.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "iokit_package.h"
@@ -4569,6 +4570,7 @@ static_assert(sizeof(HidHingeAngleEventData) == 48);
 struct LatestHinge {
   shm::Lock lock;
   bool have;
+  uint64_t updated_ns;
   struct {
     HidEventHeader h;
     HidHingeAngleEventData e;
@@ -4586,6 +4588,15 @@ struct LatestHinge {
   } __attribute__((packed)) q;
 };
 LatestHinge* g_latest_hinge;
+
+bool read_latest_hinge(decltype(LatestHinge::q)* out) {
+  if (!g_latest_hinge) return false;
+  shm::Hold hold(g_latest_hinge->lock);
+  if (!g_latest_hinge->have) return false;
+  *out = g_latest_hinge->q;
+  if (duo::hinge_velocity_stale(now_ns(), g_latest_hinge->updated_ns)) out->e.velocity = 0.0;
+  return true;
+}
 
 // What the motion coprocessor works out of the hinge and gravity, as CoreMotion's device state
 // notifier copies it from the device state service (and SpringBoard's magic pose, which picks
@@ -4646,13 +4657,14 @@ void send_device_state(uint64_t time_ns) {
   hid_enqueue(*d, &q, sizeof q);
 }
 
-// The hinge's state from its angle: shut below 30 degrees, flat from 150 on, as the panels
-// are used (the outer one shut, the inner one flat). Where the host says its screen in use
-// (`screen`: 1 the folded one, 2 the unfolded one), shut with the folded screen and partly
-// open or flat by the angle with the unfolded one: SpringBoard plays a fold's transition by
-// the angle alone, and the panel it ends on is the state's. Sent when it changes.
+// The hinge's state from its angle: shut below 30 degrees, flat from 175 on (matching
+// SpringBoard's partiallyOpenToOpenFlatBoundary), as the panels are used (the outer one shut,
+// the inner one flat). Where the host says its screen in use (`screen`: 1 the folded one, 2 the
+// unfolded one), shut with the folded screen and partly open or flat by the angle with the
+// unfolded one: SpringBoard plays a fold's transition by the angle alone, and the panel it ends
+// on is the state's. Sent when it changes.
 void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
-  const uint8_t hinge = screen == 1 ? 1 : degrees >= 150 ? 3 : screen == 2 || degrees >= 30 ? 2 : 1;
+  const uint8_t hinge = duo::hinge_device_state(degrees, screen);
   if (hinge == g_state_hinge) return;
   g_state_hinge = hinge;
   // The panel the host's screen in use is (the app keeps the angle on its side): the link
@@ -4673,6 +4685,8 @@ void device_state_from_orientation(uint32_t orientation, uint64_t time_ns) {
 // SpringBoard) reads the angle service: a hinge angle event (type 44), the angle as both its
 // angle and its mechanical one, and how fast it moved since the last.
 void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns) {
+  if (!std::isfinite(degrees)) return;
+  degrees = std::clamp(degrees, 0.0, 180.0);
   static double last_degrees;
   static uint64_t last_ns;
   decltype(LatestHinge::q) q{};
@@ -4696,16 +4710,19 @@ void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns
   q.usage = 0x80;
   q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
   q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
-  if (last_ns && time_ns > last_ns) q.e.velocity = (degrees - last_degrees) * 1e9 / (time_ns - last_ns);
+  q.e.velocity = duo::hinge_velocity(degrees, time_ns, last_degrees, last_ns);
   static double logged = -1000;
-  if (log_on(Log::kMissing) && std::fabs(degrees - logged) >= 30) {
+  const bool flat_changed =
+      logged >= 0 && ((degrees >= duo::kHingeOpenFlatAt) != (logged >= duo::kHingeOpenFlatAt));
+  if (log_on(Log::kMissing) && (std::fabs(degrees - logged) >= 30 || flat_changed)) {
     logged = degrees;
-    logf("hinge: %.0f degrees", degrees);
+    logf("hinge: %.0f degrees (v=%.1f, screen=%d)", degrees, q.e.velocity, screen);
   }
   last_degrees = degrees, last_ns = time_ns;
   if (g_latest_hinge) {
     shm::Hold hold(g_latest_hinge->lock);
     g_latest_hinge->q = q;
+    g_latest_hinge->updated_ns = now_ns();
     g_latest_hinge->have = true;
   }
   hid_enqueue(d, &q, sizeof q);
@@ -7612,10 +7629,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           };
           if (m && m->sensor == hostlink::kHinge) {
-            shm::Hold hold(g_latest_hinge->lock);
-            if (g_latest_hinge->have) {
-              memcpy(cn.fast_path + 1, &g_latest_hinge->q, sizeof g_latest_hinge->q);
-              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_hinge->q), __ATOMIC_RELEASE);
+            decltype(LatestHinge::q) ev{};
+            if (read_latest_hinge(&ev)) {
+              memcpy(cn.fast_path + 1, &ev, sizeof ev);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof ev), __ATOMIC_RELEASE);
             } else {
               __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
             }
@@ -8059,9 +8076,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             // latest state (none yet: none).
             uint8_t q[std::max(sizeof(LatestHinge::q), sizeof(DeviceStateEvent))];
             size_t qsize = 0;
-            if (angle && g_latest_hinge) {
-              shm::Hold hold(g_latest_hinge->lock);
-              if (g_latest_hinge->have) memcpy(q, &g_latest_hinge->q, qsize = sizeof g_latest_hinge->q);
+            if (angle) {
+              decltype(LatestHinge::q) ev{};
+              if (read_latest_hinge(&ev)) memcpy(q, &ev, qsize = sizeof ev);
             } else if (state && g_latest_state) {
               shm::Hold hold(g_latest_state->lock);
               if (g_latest_state->have) memcpy(q, &g_latest_state->q, qsize = sizeof g_latest_state->q);

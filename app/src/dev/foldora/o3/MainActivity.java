@@ -1482,6 +1482,10 @@ public class MainActivity extends Activity {
         link.hinge(duoHinge != null ? duoHinge.told(inner) : inner ? 180f : 0f, inner);
     }
 
+    private void settleDuoHinge() {
+        if (link != null) link.settleHinge();
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
@@ -1759,7 +1763,7 @@ public class MainActivity extends Activity {
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
         if (Device.current(this) == Device.DUO) {
-            if (duoHinge == null) duoHinge = new DuoHinge(this, this::tellDuoHinge);
+            if (duoHinge == null) duoHinge = new DuoHinge(this, this::tellDuoHinge, this::settleDuoHinge);
             duoHinge.start();
         }
         if (watch && panel != null && link != null) timerWake = new WatchTimerWake(this, panel, link);
