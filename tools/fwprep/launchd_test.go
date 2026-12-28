@@ -4854,7 +4854,7 @@ func TestScreenTimeFailureKeepsCarPlay(t *testing.T) {
 		t.Fatal("missing Screen Time job left enabled")
 	}
 	// If CarPlay itself needs the damaged original, report the failure.
-	if err := syncRestoredJobs(root, nil); err != nil {
+	if err := syncRestoredJobs(root, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobCmd(args); err == nil {
