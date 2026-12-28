@@ -52,7 +52,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 // IOSurface.framework's accessors).
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
-                   kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
+                   kStBulk = 0x34,  // the bulk attachments: kBulkAttachments bytes
+                   kStMatrix = kStBulk + 58;  // of them, the Y'CbCr matrix (1 byte)
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -1787,6 +1788,10 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
   }
   Local l;
   if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return false; }
+  {
+    shm::Hold h(g->lock);  // change_bulk_attachments writes it
+    p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + kStMatrix);
+  }
   *layout_out = p;
   *base = reinterpret_cast<void*>(l.addr + kStatePage);
   return true;

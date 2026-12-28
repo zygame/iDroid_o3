@@ -1177,6 +1177,15 @@ int main() {
       check(take(id, 0x4000) == 0 && at[100] == 0 && at[56] == 1, "one taken away is zero again, the other stays");
       check(set(2, 0x10) == 0 && at[57] == 2 && at[100] == 0, "another one set later does not bring it back");
       check(take(id, 0x3fffff) == 0 && at[56] == 0 && at[57] == 0, "all of them taken away");
+      auto matrix = [&] {
+        iosurface::Props held;
+        void* base;
+        if (!iosurface::hold(id, &held, &base)) return -1;
+        iosurface::unhold(id);
+        return int{held.matrix};
+      };
+      check(matrix() == 0 && set(6, 0x20) == 0 && matrix() == 6 && take(id, 0x20) == 0 && matrix() == 0,
+            "hold() tells the Y'CbCr matrix the surface names");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
 
       // Trap 8 (remove bridged values) clears the CoreVideo color tags (bytes 58..60, mask 0xe0)
