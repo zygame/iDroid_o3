@@ -2,6 +2,14 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1535 · Irisin、Duo 无线 CarPlay 与上游修复
+
+Foldora O3 · `dev.idroid.o3` · `0.13.0-1535-o3`（1535）。
+
+- **软件包环境**　Irisin 取代 Sileo，支持 RootHide 和 Rootless。旧 Sileo 环境保留到用户确认删除，旧软件包和设置需重新安装。设置入口在「设备」。
+- **Duo 无线 CarPlay**　Android 16 及以上可在 `files/duo/ikernel.args` 添加 `--carplay` 后重启。连车仍待真机验证。
+- **上游修复**　包括屏幕使用时间、相机监听器重启、GPU 退出恢复和固件写入同步。详见 [#10](https://github.com/zygame/iDroid_o3/pull/10) 和 [#11](https://github.com/zygame/iDroid_o3/pull/11)。
+
 ## O3 1534 · Duo 展开分栏、VPN 联网判断与 H.264 诊断
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1534-o3`（1534）。沿用 1533 签名，可覆盖升级。GPU、刷新率和内存回收策略保持不变。
@@ -402,9 +410,9 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 ## 测试 APK 打包说明
 
 - 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle 与守护进程同步自上游 `beta`（`3b16fdf4`），Mesa/PanVK 驱动 `.so` 保持自上游 `beta`（`873056e7`）。
-- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前最新为 `1513`）：
+- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（此版本为 `1535`）：
   ```sh
-  VERSION_NAME="0.12.0-1513-o3" VERSION_CODE=1513 scripts/build-apk.sh
+  VERSION_NAME="0.13.0-1535-o3" VERSION_CODE=1535 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 

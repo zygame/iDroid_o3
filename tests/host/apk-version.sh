@@ -21,4 +21,9 @@ git tag -a o3-1525 -m O3
 test "$(version)" = "0.12.0-1525-o3 (1525)"
 git commit -qs --allow-empty -m next
 test "$(version)" = "0.12.0-1525-o3-1-g$(git rev-parse --short HEAD) (1525)"
+git commit -qs --allow-empty -m irisin
+git tag -a o3-1535 -m O3
+test "$(version)" = "0.13.0-1535-o3 (1535)"
+git commit -qs --allow-empty -m next
+test "$(version)" = "0.13.0-1535-o3-1-g$(git rev-parse --short HEAD) (1535)"
 test "$(VERSION_NAME=custom VERSION_CODE=42 version)" = "custom (42)"
