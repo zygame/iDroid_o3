@@ -12,8 +12,9 @@
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
-       CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313a, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+       CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
+       CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313b, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -32,6 +33,7 @@ struct CdPage {
   uint64_t mode_sent, mode_received, mode_locked, mode_returned;
   uint64_t resized, late_draw, missed_draw;
   uint64_t yuv_layers, zero_uv_grid, yuv_over33;
+  uint64_t gpu_pid, tight, trims, yuv_alloc[4];
   uint64_t latest, inner, backboard, placements;
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];
@@ -69,6 +71,12 @@ static inline struct CdPage* cd_map(const char* path) {
   if (cd_read(&p->magic) == CD_MAGIC && cd_valid_trial(cd_read(&p->trial))) return p;
   munmap(mem, sizeof(*p));
   return NULL;
+}
+
+// Enter only below 12%, with hysteresis to keep near-threshold allocations stable.
+static inline int cd_tight(long total, long available, int previous) {
+  if (total <= 0 || available < 0 || available > total) return 0;
+  return (double)available / total < (previous ? 0.16 : 0.12);
 }
 
 static inline int cd_rate(int hz) {
@@ -177,6 +185,35 @@ static inline void cd_delay(int stage, uint64_t start, uint64_t end) {
 }
 
 #ifdef __cplusplus
+// Process-local, one ring per display. A thread handoff is common. Drop a
+// colliding sample rather than blocking the compositor or mixing CPU clocks.
+struct CdPairs {
+  struct Slot { uint64_t time = 0; uint32_t id = 0; bool busy = false; };
+  Slot slots[32]{};
+  uint64_t last_end = 0;
+
+  void begin(uint32_t id, uint64_t now) {
+    Slot& s = slots[id % 32];
+    if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return;
+    s.id = id;
+    s.time = now;
+    __atomic_clear(&s.busy, __ATOMIC_RELEASE);
+    uint64_t prev = __atomic_exchange_n(&last_end, 0, __ATOMIC_ACQ_REL);
+    if (auto* b = cd_at(prev, now)) cd_record(&b->delay[CD_PAIR_GAP], now - prev);
+  }
+
+  void finish(uint32_t id, uint64_t now) {
+    Slot& s = slots[id % 32];
+    if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return;
+    uint64_t start = s.id == id ? s.time : 0;
+    if (start) s.time = 0;
+    __atomic_clear(&s.busy, __ATOMIC_RELEASE);
+    if (!start || now < start) return;
+    cd_write(&last_end, now);
+    if (auto* b = cd_at(start, now)) cd_record(&b->delay[CD_PAIR_WALL], now - start);
+  }
+};
+
 // A SwapBegin on the compositor thread and its matching SwapEnd. Do not
 // subtract another thread's CPU clock or bridge an idle gap between gestures.
 struct CdSwapTrace {

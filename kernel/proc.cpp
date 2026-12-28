@@ -2675,6 +2675,75 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
   return false;
 }
 
+// Cumulative Linux counters. -1 distinguishes unreadable procfs on retail
+// Android from a real zero. Read only on the existing pid 1 sampling path.
+static void sample_duo_memory(int64_t now, long total, long avail, long swap, long free_swap) {
+  if (!cd_page) return;
+  const bool was = cd_read(&cd_page->tight);
+  const bool tight = cd_tight(total, avail, was);
+  cd_write(&cd_page->tight, tight);
+  static int64_t last;
+  if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  last = now;
+  long in = -1, out = -1, some = -1, full = -1;
+  char line[320];
+  if (FILE* f = fopen("/proc/vmstat", "re")) {
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "pswpin %ld", &in) == 1) continue;
+      if (sscanf(line, "pswpout %ld", &out) == 1 && in >= 0) break;
+    }
+    fclose(f);
+  }
+  if (FILE* f = fopen("/proc/pressure/memory", "re")) {
+    while (fgets(line, sizeof line, f)) {
+      if (const char* field = strstr(line, " total=")) {
+        if (!strncmp(line, "some ", 5)) sscanf(field, " total=%ld", &some);
+        if (!strncmp(line, "full ", 5)) sscanf(field, " total=%ld", &full);
+      }
+    }
+    fclose(f);
+  }
+  struct Task { int pid = 0; long rss = -1, swapped = -1, major = -1; };
+  Task tasks[3];
+  tasks[0].pid = static_cast<int>(cd_read(&cd_page->gpu_pid));
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0) continue;
+      if (!strcmp(p.path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) tasks[1].pid = p.host_pid;
+      if (!strcmp(p.path, "/usr/libexec/backboardd") ||
+          !strcmp(p.path, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"))
+        tasks[2].pid = p.host_pid;
+    }
+  }
+  for (auto& task : tasks) {
+    if (task.pid <= 0) continue;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/status", task.pid);
+    if (FILE* f = fopen(path, "re")) {
+      while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "VmRSS: %ld", &task.rss) == 1) continue;
+        if (sscanf(line, "VmSwap: %ld", &task.swapped) == 1) break;
+      }
+      fclose(f);
+    }
+    snprintf(path, sizeof path, "/proc/%d/stat", task.pid);
+    if (FILE* f = fopen(path, "re")) {
+      if (fgets(line, sizeof line, f)) {
+        if (const char* end = strrchr(line, ')'))
+          sscanf(end + 1, " %*s %*s %*s %*s %*s %*s %*s %*s %*s %ld", &task.major); // field 12
+      }
+      fclose(f);
+    }
+  }
+  logf("ikernel: Duo mem ms=%lld avail_kb=%ld swap_kb=%ld io_pages=%ld/%ld psi_us=%ld/%ld tight=%d "
+       "pid/rss_kb/swap_kb/majflt gpu=%d/%ld/%ld/%ld sb=%d/%ld/%ld/%ld bb=%d/%ld/%ld/%ld",
+       (long long)(now / 1000000), avail, swap > 0 && free_swap >= 0 ? swap - free_swap : -1L,
+       in, out, some, full, int(tight), tasks[0].pid, tasks[0].rss, tasks[0].swapped, tasks[0].major,
+       tasks[1].pid, tasks[1].rss, tasks[1].swapped, tasks[1].major,
+       tasks[2].pid, tasks[2].rss, tasks[2].swapped, tasks[2].major);
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2698,6 +2767,7 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
+  sample_duo_memory(now, total_kb, avail_kb, swap_total_kb, seen == 4 ? swap_free_kb : -1);
   const auto pressure = memory_pressure().sample(total_kb, avail_kb);
   if (pressure.incomplete) {
     g->pressure.store(pressure);

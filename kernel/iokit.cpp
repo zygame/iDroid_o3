@@ -2668,6 +2668,7 @@ uint64_t frames_now_ns() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 thread_local CdSwapTrace swap_trace[2];
+CdPairs swap_pairs[2];
 
 uint64_t swap_cpu_ns(uint64_t now) {
   if (!cd_at(now, now)) return 0;
@@ -7774,11 +7775,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
           frame_info_enable(display, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
-          static uint32_t swap_id = 0;
-          oscal[0] = ++swap_id;
+          static std::atomic<uint32_t> swap_id{0};
+          oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
             const uint64_t now = frames_now_ns();
             cd_tick(CD_BEGIN, now);
+            swap_pairs[display].begin(oscal[0], now);
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
           if (!home_cores::continuous_drag) home_cores::end();
@@ -7851,6 +7853,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           if (cd_page) {
             const uint64_t now = frames_now_ns();
+            swap_pairs[display].finish(swap.id, now);
             swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
           }
           swap.requested = delta ? 0 : stamps[0];

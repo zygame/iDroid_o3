@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1533 · Duo 内存压力、绘制等待与 H.264 绿屏核验
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1533-o3`（1533）。沿用 1532 的签名、A/E 选项、刷新率策略和 GPU Private 分配池。支持覆盖升级。
+
+- **内存压力实验**　Duo 上 Android 的可用内存低于总量 12% 时，将 GPU 宿主中从未上屏且已经空闲的表面缓存上限从 4 个、56 MiB 降到 2 个、28 MiB。比例回升到 16% 时恢复。只在现有回收路径处理，保留正在使用和上过屏的缓冲。没有提高进程清退强度。1532 卡顿时观察到内存回收，尚未证实换页是主因。
+- **核对卡顿时间**　`ikernel.log` 的 `Duo mem` 每约 5 秒采样，压力期约 2 秒。记录单调时间、可用内存、已用交换空间、系统累计换入换出页数与 PSI 部分和完全阻塞微秒数，以及 GPU 宿主、SpringBoard 和 backboardd 的 PID、RSS、VmSwap 和累计主缺页。无权读取时记为 -1。累计值需比较相邻样本，进程计数只在 PID 相同时比较。`device.txt` 中 `extra_idle_evictions` 统计压力策略多回收的缓冲个数。
+- **绘制耗时**　新增按进程、显示器及交换 ID 配对的 `pair_wall` 和相邻配对结束到下次开始的 `pair_gap`。允许跨线程匹配经过时间，CPU 时间仍限同线程。已确认的画面复制分为提交到宿主收到复制回复的 `copy_reply`、回复到等待线程重新拿到锁的 `copy_wake`。
+- **H.264 绿屏核验**　参考 [tiann/iDroid #2892](https://github.com/tiann/iDroid/pull/2892)（[TangYuanqing](https://github.com/TangYuanqing)）的重复帧号问题。启动时仅对已识别的 Duo 24B91034 缓存只读检查 H264SW 候选位置、邻近分支和上下文摘要，结果写入 `fwprep-job.log` 的 `Duo AVC probe`。另计双平面 YUV 表面布局请求，包含相机等其他来源。未将普通 iPhone 的地址或指令写入 Duo，尚未修复绿屏。需对照同一播放器中的测试片段并核实 Duo 固件。
+
 ## O3 1532 · Duo 滑动延迟、折叠后刷新率与 GPU 内存对照
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1532-o3`（1532）。沿用 1531 签名和安装 ID，支持覆盖升级。保留 A、E 选项和原有选择。用正常 GPU 启动和自动刷新率，切换模式后重启 Duo。

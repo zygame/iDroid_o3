@@ -89,7 +89,7 @@ func readCacheAt(files []cacheFileMaps, addr, size uint64) ([]byte, bool) {
 		return nil, false
 	}
 	var out []byte
-	err := mapFile(path, func(b []byte) error {
+	err := readCacheFile(path, func(b []byte) error {
 		if off > uint64(len(b)) || size > uint64(len(b))-off {
 			return fmt.Errorf("out of range")
 		}
@@ -393,27 +393,7 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 	}
 	imageAddr := images[0]
 
-	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
-	if err != nil {
-		prewarmLogf("cannot list the cache files (%v); the prewarm is left as it is", err)
-		return
-	}
-	sort.Strings(all)
-	var files []cacheFileMaps
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
-			continue
-		}
-		_ = mapFile(p, func(b []byte) error {
-			if len(b) < 7 || !strings.HasPrefix(string(b[:7]), "dyld_v1") {
-				return nil
-			}
-			if maps, err := plainMappings(b); err == nil {
-				files = append(files, cacheFileMaps{p, maps})
-			}
-			return nil
-		})
-	}
+	files := cacheMappings(dir)
 	if len(files) == 0 {
 		prewarmLogf("no readable cache file in %s; the prewarm is left as it is", dir)
 		return
@@ -578,4 +558,28 @@ func skipDuoShaderPrewarmIn(dir, main string, prewarmLogf func(string, ...any)) 
 			"skips, so none is touched; the prewarm is left as it is",
 			len(sites), strings.Join(list, ", "))
 	}
+}
+
+func cacheMappings(dir string) []cacheFileMaps {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return nil
+	}
+	sort.Strings(all)
+	var files []cacheFileMaps
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		_ = readCacheFile(p, func(b []byte) error {
+			if len(b) < 7 || !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			if maps, err := plainMappings(b); err == nil {
+				files = append(files, cacheFileMaps{p, maps})
+			}
+			return nil
+		})
+	}
+	return files
 }

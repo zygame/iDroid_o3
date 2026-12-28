@@ -1432,7 +1432,8 @@ class Host {
               std::lock_guard<std::mutex> hold(present_lock_);
               auto pending = copies_.find(h.seqno);
               if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
+                pending->second.state = CopyState::kDrawn;
+                if (cd_page) pending->second.received = record_now_ns();
                 copied = true;
               }
             }
@@ -4107,14 +4108,18 @@ class Host {
         other_bytes += b.length;
       }
     }
-    auto trim = [&](std::vector<Candidate>& keep, uint64_t bytes, size_t max_blocks, uint64_t max_bytes) {
-      if (keep.size() <= max_blocks && bytes <= max_bytes) return;
+    auto trim = [&](std::vector<Candidate>& keep, uint64_t bytes, size_t max_blocks, uint64_t max_bytes,
+                    bool tight = false) {
+      const size_t blocks = tight ? max_blocks / 2 : max_blocks;
+      const uint64_t limit = tight ? max_bytes / 2 : max_bytes;
+      if (keep.size() <= blocks && bytes <= limit) return;
       std::sort(keep.begin(), keep.end(), [](const Candidate& a, const Candidate& b) {
         return a.since < b.since;
       });
       size_t remain = keep.size();
       for (const auto& cand : keep) {
-        if (remain <= max_blocks && bytes <= max_bytes) break;
+        if (remain <= blocks && bytes <= limit) break;
+        if (tight && remain <= max_blocks && bytes <= max_bytes) cd_add(&cd_page->trims, 1);
         SurfaceBlock& b = *cand.b;
         clear_idle_locked(b);
         b.releasing = true;
@@ -4124,7 +4129,8 @@ class Host {
       }
     };
     trim(keep_pres, pres_bytes, max_presented_blocks, max_presented_bytes);
-    trim(keep_other, other_bytes, max_other_blocks, max_other_bytes);
+    // Keep the presented tier warm. Only the idle, never-presented tier shrinks.
+    trim(keep_other, other_bytes, max_other_blocks, max_other_bytes, cd_page && cd_read(&cd_page->tight));
     return out;
   }
 
@@ -4738,7 +4744,7 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
-    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+    auto pending = copies_.try_emplace(seqno).first;
     const uint64_t posted = entering ? record_now_ns() : 0;
     // A new reader may still be rebuilding its swapchain. Only its first
     // present gets one extra default wait. Preserve explicit driver budgets.
@@ -4747,9 +4753,10 @@ class Host {
     const int normal_ms = present_drawn_ms_ + render_ms;
     const int drawn_ms = normal_ms + (rebuilding ? kPresentDrawnMs : 0);
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
-                           [&] { return pending->second != CopyState::kPending; });
+                           [&] { return pending->second.state != CopyState::kPending; });
     const uint64_t notified = entering ? record_now_ns() : 0;
-    const CopyState state = pending->second;
+    const CopyState state = pending->second.state;
+    const uint64_t received = pending->second.received;
     if (frame) {
       frame->mark(FrameTrace::Notified);
       frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
@@ -4796,6 +4803,10 @@ class Host {
       cd_delay(CD_LOCK, entering, acquired);
       cd_delay(CD_POST, acquired, posted);
       cd_delay(CD_DRAW, posted, notified);
+      if (received >= posted && received <= notified) {
+        cd_delay(CD_COPY_REPLY, posted, received);
+        cd_delay(CD_COPY_WAKE, received, notified);
+      }
       if (rebuilding && !drawn) cd_add(&cd_page->missed_draw, 1);
       if (rebuilding && drawn && notified - posted > uint64_t(normal_ms) * 1000000)
         cd_add(&cd_page->late_draw, 1);
@@ -4879,7 +4890,7 @@ class Host {
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
       if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
+        pending->second.state = CopyState::kRefused;
         copy_changed_.notify_all();
       }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
@@ -5227,7 +5238,8 @@ class Host {
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::vector<SurfaceReturn> present_evictions_;  // deferred idle evictions from first-present promotion
-  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
+  struct CopyReply { CopyState state = CopyState::kPending; uint64_t received = 0; };
+  std::map<uint64_t, CopyReply> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
@@ -5441,7 +5453,10 @@ static bool parse_wait_ms(const char* text, int* out) {
 
 int main(int argc, char** argv) {
   cd_page = cd_map(getenv("FOLDORA_CADENCE"));
-  if (cd_page) cd_write(&cd_page->gpu, 1);
+  if (cd_page) {
+    cd_write(&cd_page->gpu_pid, getpid());
+    cd_write(&cd_page->gpu, 1);
+  }
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;

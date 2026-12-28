@@ -1518,7 +1518,9 @@ func jobCmd(args []string) (result error) {
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
-	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+	cacheDirForJob := filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	probeDuoAVC(cacheDirForJob)
+	if err := saveCPUOverlay(cacheDirForJob); err != nil {
 		return err
 	}
 	// The app runs this before every boot.

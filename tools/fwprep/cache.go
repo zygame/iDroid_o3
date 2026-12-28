@@ -1668,6 +1668,28 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 	})
 }
 
+// Inspect metadata and executable sections without changing cache permissions.
+func readCacheFile(path string, fn func([]byte) error) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() < 0x200 {
+		return fmt.Errorf("short cache header")
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return err
+	}
+	defer syscall.Munmap(b)
+	return fn(b)
+}
+
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
 // Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
 // owner-writable and restored to their original mode once unmapped. A symbolic link is refused:
@@ -1873,8 +1895,12 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 // (dyld_cache_header's imagesOffset and imagesCount, or the older fields where those are 0):
 // 32 bytes each, the header's address first and the path's file offset at 24.
 func imageAddresses(main string, names []string) ([]uint64, error) {
+	return matchingImages(main, func(name string) bool { return slices.Contains(names, name) })
+}
+
+func matchingImages(main string, match func(string) bool) ([]uint64, error) {
 	var at []uint64
-	err := mapFile(main, func(b []byte) error {
+	err := readCacheFile(main, func(b []byte) error {
 		size := uint64(len(b))
 		off, count := uint64(le.Uint32(b[0x1C0:])), uint64(le.Uint32(b[0x1C4:]))
 		if count == 0 {
@@ -1890,7 +1916,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 				continue
 			}
 			name, _, _ := bytes.Cut(b[path:min(path+1024, size)], []byte{0})
-			if slices.Contains(names, string(name)) {
+			if match(string(name)) {
 				at = append(at, le.Uint64(e))
 			}
 		}

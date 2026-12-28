@@ -69,6 +69,7 @@ final class LogShare {
                     + (guest == Device.DUO && DisplayLink.LOADED
                             ? "\n- GPU log tail: " + PipelineSummary.read(new File(home, "gpu-host.log"), LOG_TAIL)
                               + DisplayLink.cadenceSummary() + DuoCadence.summary()
+                              + "\n- Duo video decoder selection=guest (Android bridge disabled), active codec unknown"
                               + "\n- Duo overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));

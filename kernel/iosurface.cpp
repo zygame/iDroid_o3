@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "duo_cadence.h"
 #include "gpu.h"
 #include "gpu_link.h"
 #include "ipc.h"
@@ -1471,6 +1472,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         return kIOReturnBadArgument;
       }
       uint32_t id = 0;
+      if (cd_page && biplanar_format(p.pixel_format)) {
+        unsigned index = p.pixel_format == 0x34323076 ? 0 : p.pixel_format == 0x34323066 ? 1 :
+                         p.pixel_format == 0x78343230 ? 2 : 3;
+        cd_add(&cd_page->yuv_alloc[index], 1);
+      }
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;

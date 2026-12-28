@@ -737,7 +737,8 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
                                        "defer", "acquire", "ready_to_glass", "listener", "swap_to_picture",
                                        "ready_to_latch", "latch_to_glass", "desired_ahead",
                                        "pre_lock", "present_lock", "post_present", "draw_wait",
-                                       "swap_wall", "swap_cpu", "inter_swap", "queue_wait"};
+                                       "swap_wall", "swap_cpu", "inter_swap", "queue_wait", "pair_wall", "pair_gap",
+                                       "copy_reply", "copy_wake"};
   _Static_assert(sizeof labels / sizeof labels[0] == CD_STAGES + CD_DELAYS, "cadence labels");
   char report[24576] = {0};
   size_t pos = 0;
@@ -762,6 +763,10 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND("\n  yuv_layers=%llu zero_uv_grid=%llu yuv_over33=%llu",
               (unsigned long long)cd_read(&cd_page->yuv_layers), (unsigned long long)cd_read(&cd_page->zero_uv_grid),
               (unsigned long long)cd_read(&cd_page->yuv_over33));
+    CD_APPEND("\n  tight=%llu extra_idle_evictions=%llu yuv_requests_420v_420f_x420_xf20=%llu/%llu/%llu/%llu",
+              (unsigned long long)cd_read(&cd_page->tight), (unsigned long long)cd_read(&cd_page->trims),
+              (unsigned long long)cd_read(&cd_page->yuv_alloc[0]), (unsigned long long)cd_read(&cd_page->yuv_alloc[1]),
+              (unsigned long long)cd_read(&cd_page->yuv_alloc[2]), (unsigned long long)cd_read(&cd_page->yuv_alloc[3]));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);

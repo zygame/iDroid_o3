@@ -16,6 +16,7 @@ def methods(first, after):
 
 
 HARNESS = r'''
+#include "kernel/duo_cadence.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -222,6 +223,30 @@ struct Host {
 };
 
 int main() {
+  {
+    Host h;
+    CdPage page{};
+    cd_page = &page;
+    auto now = std::chrono::steady_clock::now();
+    for (uint32_t i = 1; i <= 6; ++i) {
+      auto& b = h.surfaces_[i];
+      b.surface = i;
+      b.idle = i != 6;
+      b.presented = i == 5;
+      b.idle_short = i <= 4;
+      b.idle_since = now + std::chrono::milliseconds(i);
+    }
+    h.idle_surfaces_ = 5;
+    h.idle_short_surfaces_ = 4;
+    assert(h.collect_idle_evictions_locked(2, 80ull << 20, now, false).empty());
+    page.tight = 1;
+    auto releases = h.collect_idle_evictions_locked(2, 80ull << 20, now, false);
+    assert(releases.size() == 2 && releases[0].surface == 1 && releases[1].surface == 2);
+    assert(page.trims == 2 && h.idle_short_surfaces_ == 2 && h.idle_surfaces_ == 3);
+    assert(!h.surfaces_.at(5).releasing && !h.surfaces_.at(6).releasing);
+    assert(h.collect_idle_evictions_locked(2, 80ull << 20, now, false).empty());
+    cd_page = nullptr;
+  }
   // 1. Async SurfaceBlockRelease returns immediately while BLOCK_RELEASE is blocked,
   //    pins c.calls through completion, and propagates RGFX_BLOCK_RELEASE_UNHELD.
   {
@@ -755,7 +780,7 @@ class SurfaceReleaseTest(unittest.TestCase):
             output = Path(tmp) / 'surface-release'
             subprocess.run(
                 [os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-UNDEBUG',
-                 '-pthread', '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(output)],
+                 '-pthread', '-I', str(ROOT), '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(output)],
                 input=HARNESS, text=True, check=True, timeout=60)
             subprocess.run([str(output)], timeout=10, check=True)
 
