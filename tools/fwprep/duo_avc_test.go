@@ -24,7 +24,7 @@ func TestAVCProbe(t *testing.T) {
 	}
 	probeDuoAVC(dir)
 	after, err := os.ReadFile(file)
-	if err != nil || !bytes.Equal(after, b) || fileExists(filepath.Join(dir, "idroid-avc-1533.log")) {
+	if err != nil || !bytes.Equal(after, b) || fileExists(filepath.Join(dir, "idroid-avc-1534.log")) {
 		t.Fatal("unknown cache must be untouched")
 	}
 }
@@ -39,13 +39,27 @@ func TestDuoAVCReport(t *testing.T) {
 	if err := os.WriteFile(path, b, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "idroid-avc-1533.log"), []byte("H264SW base=stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	probeDuoAVC(dir)
-	data, err := os.ReadFile(filepath.Join(dir, "idroid-avc-1533.log"))
+	data, err := os.ReadFile(filepath.Join(dir, "idroid-avc-1534.log"))
 	if err != nil || !bytes.Contains(data, []byte("sites=0")) {
 		t.Fatalf("report %s: %v", data, err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(after, b) {
 		t.Fatal("modified cache")
+	}
+}
+
+func TestAVCBranchOffset(t *testing.T) {
+	for _, offset := range []int32{-1048576, -4, 0, 12, 144, 1048572} {
+		for _, low := range []uint32{0, 1, 8, 15, 31} {
+			w := uint32(0x34000000) | (uint32(offset/4)&0x7ffff)<<5 | low
+			if got := avcBranchOffset(w); got != offset {
+				t.Fatalf("word %#x offset %d, want %d", w, got, offset)
+			}
+		}
 	}
 }

@@ -2,6 +2,15 @@
 
 本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
 
+## O3 1534 · Duo 展开分栏、VPN 联网判断与 H.264 诊断
+
+Foldora O3 · `dev.idroid.o3` · `0.12.0-1534-o3`（1534）。沿用 1533 签名，可覆盖升级。GPU、刷新率和内存回收策略保持不变。
+
+- **展开分栏**　合入 [#8](https://github.com/zygame/iDroid_o3/pull/8)（[@zygame](https://github.com/zygame)）。内屏铰链角度达到 160° 时向 Duo 报告 180°，低于 155° 再退出展平状态。切屏时清除过期角速度，减少完全展开后分栏应用跳回对半布局的情况。半开仍传递折叠姿态。
+- **VPN 联网判断**　合入 [#7](https://github.com/zygame/iDroid_o3/pull/7)（[@zygame](https://github.com/zygame)）。保留 VPN 底层网络类型，向 iOS 提供 TUN 对端网关信息，减少应用误报离线。实际流量仍由 Android 路由。
+- **H.264 绿屏**　1533 的对照视频中仅 C 绿屏。参考 [tiann/iDroid #2892](https://github.com/tiann/iDroid/pull/2892)（[@TangYuanqing](https://github.com/TangYuanqing)），修正只读探针的分支偏移计算，记录上限从 6 处提高到 32 处，覆盖本次发现的 13 处候选。升级后自动重新采集。尚未修改解码器，C 仍可能绿屏。
+- **构建测试**　补齐 IPC 和指令兼容性测试的进程及内存接口桩，修复主机测试链接失败。
+
 ## O3 1533 · Duo 内存压力、绘制等待与 H.264 绿屏核验
 
 Foldora O3 · `dev.idroid.o3` · `0.12.0-1533-o3`（1533）。沿用 1532 的签名、A/E 选项、刷新率策略和 GPU Private 分配池。支持覆盖升级。

@@ -76,6 +76,7 @@ int deallocate(uint64_t addr, uint64_t) {
 }
 }  // namespace vm
 namespace proc {
+int32_t self_pid() { return getpid(); }
 Cred g_cred{};
 Cred& cred() { return g_cred; }
 int32_t asid() { return 100000; }
