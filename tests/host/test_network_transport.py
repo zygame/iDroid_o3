@@ -168,19 +168,19 @@ public class TransportReplay {
         // An unsorted full VPN default need not use /0 or the conventional /1 pair.
         vp.routes=java.util.Arrays.asList(new RouteInfo("192.0.0.0",2),new RouteInfo("0.0.0.0",2),
                 new RouteInfo("128.0.0.0",2),new RouteInfo("64.0.0.0",2));
-        cm.caps.put(v,vpn); cm.vpn.onAvailable(v); expect(0x0825,0x0727);
+        cm.caps.put(v,vpn); cm.vpn.onAvailable(v); expect(0x08a7,0x0727);
         vp.routes=vp.routes.subList(0,3); cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0727);
         vp.routes=java.util.Arrays.asList(new RouteInfo("128.0.0.0",1),new RouteInfo("0.0.0.0",2),
                 new RouteInfo("64.0.0.0",2),new RouteInfo("0.0.0.0",3));
-        cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0825,0x0727);
+        cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x08a7,0x0727);
         if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("198.51.100.53\n"))
             throw new AssertionError("VPN DNS precedence");
-        vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x0865,0x0727);
+        vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x08e7,0x0727);
         // Android may select a VPN with intentional reserved-space exclusions.
         // It is still published as defaultNetwork even without complete /0 coverage.
         vp.routes=java.util.Arrays.asList(new RouteInfo("0.0.0.0",1),new RouteInfo("128.0.0.0",2),
                 new RouteInfo("192.0.0.0",3));
-        select(cm,v); expect(0x0864);
+        select(cm,v); expect(0x08e4);
         select(cm,a); expect(0x0727);
         cm.vpn.onLost(v); expect(0x0727);
         // Leave genuinely different callback capabilities cached for a before
@@ -238,10 +238,61 @@ public class TransportReplay {
         cm.primary.onAvailable(defaultVpn);
         expectNoLink();
         cm.primary.onLinkPropertiesChanged(defaultVpn, freshVpn);
-        expectLink(0x0c65, "198.51.100.9", "198.51.100.54");
+        expectLink(0x0ce5, "198.51.100.9", "198.51.100.54");
+        // Default VPN carrying underlying physical transport bits keeps FLAG_VPN (0x80)
+        // alongside one unambiguous transport (preferring Ethernet > Wi-Fi > Cellular).
+        NetworkCapabilities vpnWifi = new NetworkCapabilities((1 << 4) | (1 << 1));
+        vpnWifi.vpn = true;
+        cm.primary.onCapabilitiesChanged(defaultVpn, vpnWifi);
+        expectLink(0x0ca7, "198.51.100.9", "198.51.100.54");
+        NetworkCapabilities vpnCell = new NetworkCapabilities((1 << 4) | (1 << 0));
+        vpnCell.vpn = true;
+        vpnCell.metered = true;
+        cm.primary.onCapabilitiesChanged(defaultVpn, vpnCell);
+        expectLink(0x0ced, "198.51.100.9", "198.51.100.54");
+        NetworkCapabilities vpnBoth = new NetworkCapabilities((1 << 4) | (1 << 1) | (1 << 0));
+        vpnBoth.vpn = true;
+        cm.primary.onCapabilitiesChanged(defaultVpn, vpnBoth);
+        expectLink(0x0ca7, "198.51.100.9", "198.51.100.54");
         cm.vpn.onLost(defaultVpn);
         cm.primary.onLost(defaultVpn);
         expectNoLink();
+        // A non-default full-tunnel VPN's onLinkPropertiesChanged callback is authoritative
+        // even when synchronous cm.getLinkProperties(vpn) still returns stale routes or DNS.
+        cm.active = a;
+        cm.primary.onAvailable(a);
+        cm.primary.onCapabilitiesChanged(a, wifi);
+        cm.primary.onLinkPropertiesChanged(a, p);
+        expectLink(0x0727, "192.0.2.1", "192.0.2.53");
+        Network sideVpn = new Network();
+        LinkProperties staleSide = link("13", "198.51.100.2", "198.51.100.52");
+        staleSide.routes = java.util.Collections.singletonList(new RouteInfo("10.0.0.0", 8));
+        LinkProperties freshSide = link("13", "198.51.100.8", "198.51.100.58");
+        freshSide.routes = java.util.Arrays.asList(
+                new RouteInfo("0.0.0.1", 1), new RouteInfo("128.0.0.1", 1));
+        cm.links.put(sideVpn, staleSide);
+        cm.caps.put(sideVpn, vpn);
+        cm.vpn.onAvailable(sideVpn);
+        expectLink(0x0727, "192.0.2.1", "192.0.2.53");
+        cm.vpn.onLinkPropertiesChanged(sideVpn, freshSide);
+        expect(0x0de7, 0x0727);
+        byte[] sideBytes = Files.readAllBytes(home.resolve("network-v4"));
+        byte[] sideAddr = java.util.Arrays.copyOfRange(sideBytes, 0, 4);
+        if (!InetAddress.getByAddress(sideAddr).getHostAddress().equals("198.51.100.8"))
+            throw new AssertionError("stale non-default VPN address");
+        if (!new String(Files.readAllBytes(home.resolve("network-dns")), "UTF-8").equals("198.51.100.58\n"))
+            throw new AssertionError("stale non-default VPN DNS");
+        // An explicit null callback update withdraws the VPN instead of falling back to stale data.
+        cm.links.put(sideVpn, freshSide);
+        cm.vpn.onLinkPropertiesChanged(sideVpn, null);
+        expectLink(0x0727, "192.0.2.1", "192.0.2.53");
+        // Losing and re-adding the same Network instance clears the cached properties.
+        cm.vpn.onLost(sideVpn);
+        cm.links.put(sideVpn, freshSide);
+        cm.vpn.onAvailable(sideVpn);
+        expect(0x0de7, 0x0727);
+        cm.vpn.onLost(sideVpn);
+        expectLink(0x0727, "192.0.2.1", "192.0.2.53");
         // If the active network disappears during callback registration, start()
         // must not seed and publish its disconnected properties.
         Path startupHome = Files.createDirectory(home.resolve("startup"));

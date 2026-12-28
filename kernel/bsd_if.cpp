@@ -98,9 +98,34 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
+uint32_t vpn_peer_gateway(uint32_t addr_be, uint32_t mask_be) {
+  const uint32_t ip = ntohl(addr_be);
+  if (!ip) return 0;
+  const uint32_t mask = ntohl(mask_be);
+  const uint32_t inv = ~mask;
+  const bool contiguous = mask != 0 && (inv & (inv + 1u)) == 0;
+  if (!contiguous || mask == 0xffffffffu) return addr_be;
+  if (mask == 0xfffffffeu) return htonl(ip ^ 1u);
+  const uint32_t net = ip & mask;
+  return htonl(ip == net + 1u ? net + 2u : net + 1u);
+}
+
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  if (!route.addr) return {};
+  if (route.published) {
+    bool has_default = (route.flags & 1) != 0;
+    uint32_t gw = route.gateway;
+    // network_route() already matched Linux's live public-Internet source (192.0.2.1:80).
+    // Android TUN VPNs use a direct route (gateway == 0) and may exclude private/reserved
+    // CIDRs (bit 0 clear). Expose an RTF_GATEWAY peer route on en0 so idroid-dns publishes
+    // Router and configd elects PrimaryService; Linux's actual socket routing is unaffected.
+    if (route.is_vpn()) {
+      has_default = true;
+      if (!gw) gw = vpn_peer_gateway(route.addr, route.mask);
+    }
+    return {route.addr, route.mask, gw, has_default};
+  }
   NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
 
@@ -632,7 +657,10 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc02069adu: {  // SIOCGIFFUNCTIONALTYPE
       if (lo) return answer(1u);
       if (wifi::carplay_link()) return answer(3u);  // IFRTYPE_FUNCTIONAL_WIFI_INFRA
-      return answer(network_route().functional_type());
+      const auto route = network_route();
+      uint32_t ftype = route.functional_type();
+      if (!ftype && route.is_vpn() && wifi::enabled() && wifi::associated()) ftype = 3u;
+      return answer(ftype);
     }
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA

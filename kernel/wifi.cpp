@@ -1205,11 +1205,11 @@ void set_client_connected(bool connected) {
   if (notify) shm::futex_wake_all(&g_shared->event_seq);
 }
 
-// NetworkLink deliberately omits the physical transport bits for VPNs.
-// The panel also checks Android capabilities when authorizing each bind.
+// NetworkRoute::is_vpn() checks the explicit VPN bit (0x80) as well as legacy
+// snapshots that omit physical transport bits for VPNs. The panel also checks
+// Android capabilities when authorizing each bind.
 static bool vpn_route() {
-  const auto route = trap::network_route();
-  return route.published && (route.flags & 4) && !route.functional_type();
+  return trap::network_route().is_vpn();
 }
 
 bool control_plane() {

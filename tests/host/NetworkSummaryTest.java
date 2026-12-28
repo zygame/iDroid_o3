@@ -42,6 +42,12 @@ public final class NetworkSummaryTest {
             check(file, "via gateway");
             write(file, address, mask, gateway, 0x076d);  // metered cellular
             check(file, "via gateway");
+            write(file, address, mask, 0, 0x08a7);  // VPN over Wi-Fi with full default
+            check(file, "direct");
+            write(file, address, mask, 0, 0x08e4);  // split-tunnel VPN without full default
+            check(file, "none");
+            write(file, address, mask, 0, 0x08ed);  // metered VPN over cellular with full default
+            check(file, "direct");
             write(file, address, mask, 0, 0xffffff2d);
             check(file, "direct");
             for (int flags : new int[]{0x20, 0x60, 0x0726, 0x076c, 0x80000000}) {
