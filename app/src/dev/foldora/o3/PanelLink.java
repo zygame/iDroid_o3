@@ -282,6 +282,11 @@ final class PanelLink {
         sendHinge();
     }
 
+    /** Re-emits the current hinge angle once after motion stops so ikernel zeros hinge velocity. */
+    void settleHinge() {
+        sendHinge();
+    }
+
     // Refresh only existing state. No fake input, power toggle or guest restart.
     void resyncDuoInput() {
         synchronized (this) {
