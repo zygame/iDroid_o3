@@ -270,6 +270,70 @@ func TestSparseBundleUnreadableBand(t *testing.T) {
 	}
 }
 
+// HFS+ extended attribute names are stored verbatim in UTF-16BE: unlike catalog names,
+// ":" and "/" are not swapped.
+func TestHFSAttrNamesPreserved(t *testing.T) {
+	be := binary.BigEndian
+	const nodeSize = 512
+	buf := make([]byte, 2*nodeSize)
+	// Node 0: B-tree header record (first leaf node = 1, node size = 512, total nodes = 2).
+	be.PutUint32(buf[24:], 1)
+	be.PutUint16(buf[32:], nodeSize)
+	be.PutUint32(buf[36:], 2)
+	// Node 1: leaf node with two inline attributes whose names contain ":" and "/".
+	leaf := buf[nodeSize:]
+	leaf[8] = 0xff // kBTLeafNode (-1)
+	want := []struct {
+		name  string
+		value string
+	}{
+		{"com.apple.metadata:kMDItemWhereFroms", "from"},
+		{"com.example/attr:v2", "both"},
+	}
+	be.PutUint16(leaf[10:], uint16(len(want)))
+	pos := 14
+	for i, w := range want {
+		be.PutUint16(leaf[nodeSize-2*(i+1):], uint16(pos))
+		u := utf16.Encode([]rune(w.name))
+		klen := 12 + 2*len(u) // pad + fileID + startBlock + attrNameLen + attrName
+		be.PutUint16(leaf[pos:], uint16(klen))
+		be.PutUint32(leaf[pos+4:], 42)
+		be.PutUint16(leaf[pos+12:], uint16(len(u)))
+		for j, r := range u {
+			be.PutUint16(leaf[pos+14+2*j:], r)
+		}
+		pos += 2 + klen
+		pos += pos & 1
+		be.PutUint32(leaf[pos:], 0x10) // kHFSPlusAttrInlineData
+		be.PutUint32(leaf[pos+12:], uint32(len(w.value)))
+		copy(leaf[pos+16:], w.value)
+		pos += 16 + len(w.value)
+		pos += pos & 1
+	}
+	be.PutUint16(leaf[nodeSize-2*(len(want)+1):], uint16(pos))
+	v := &hfsVolume{
+		disk:      bytes.NewReader(buf),
+		size:      int64(len(buf)),
+		blockSize: 512,
+		total:     2,
+		attrs:     &hfsFork{size: int64(len(buf)), extents: []hfsExtent{{0, 2}}},
+	}
+	v.attrs.v = v
+	attrs, err := v.readAttributes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := attrs[42]
+	if len(got) != len(want) {
+		t.Fatalf("got %d attrs, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].name != w.name || string(got[i].value) != w.value {
+			t.Errorf("attr[%d] = (%q, %q), want (%q, %q)", i, got[i].name, got[i].value, w.name, w.value)
+		}
+	}
+}
+
 func TestFinderInfoHiddenFields(t *testing.T) {
 	fi := make([]byte, 32)
 	binary.BigEndian.PutUint32(fi[20:], 12345) // date added only
@@ -323,6 +387,7 @@ func TestDMGVolumes(t *testing.T) {
 				}
 			}
 			unix.Setxattr(filepath.Join(src, "text.txt"), "com.example.attr", []byte("value"), 0)
+			unix.Setxattr(filepath.Join(src, "text.txt"), "com.apple.metadata:kMDItemWhereFroms", []byte("from"), 0)
 			os.WriteFile(filepath.Join(src, "text.txt/..namedfork/rsrc"), []byte("fork"), 0o644)
 			os.Chmod(filepath.Join(src, "App.app/Contents/small"), 0o755)
 			os.Link(filepath.Join(src, "text.txt"), filepath.Join(src, "App.app/link"))
@@ -389,6 +454,9 @@ func TestDMGVolumes(t *testing.T) {
 			v := make([]byte, 64)
 			if n, err := unix.Getxattr(filepath.Join(out, "text.txt"), "user.com.example.attr", v); err != nil || string(v[:n]) != "value" {
 				t.Errorf("xattr: %q %v", v[:max(n, 0)], err)
+			}
+			if n, err := unix.Getxattr(filepath.Join(out, "text.txt"), "user.com.apple.metadata:kMDItemWhereFroms", v); err != nil || string(v[:n]) != "from" {
+				t.Errorf("colon xattr: %q %v", v[:max(n, 0)], err)
 			}
 			if n, err := unix.Getxattr(filepath.Join(out, "text.txt"), "user.com.apple.ResourceFork", v); err != nil || string(v[:n]) != "fork" {
 				t.Errorf("resource fork: %q %v", v[:max(n, 0)], err)
