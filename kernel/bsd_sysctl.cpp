@@ -310,6 +310,33 @@ const Entry* by_name(const char* n, size_t len) {
   return nullptr;
 }
 
+// The names of variables that take an argument after their OID (a pid, a user, ...), which
+// sysctl answers by number: they have no value of their own for kEntries. A caller looks the
+// name up once and appends the argument, as Go's unix.SysctlKinfoProc("kern.proc.pid", pid)
+// does. The names and numbers are those a Mac's sysctlnametomib gives (tests/abi/procnames.c).
+struct ArgName {
+  const char* name;
+  int oid[3];
+  unsigned count;
+};
+constexpr ArgName kArgNames[] = {
+    {"kern.proc", {1, 14}, 2},
+    {"kern.proc.all", {1, 14, 0}, 3},
+    {"kern.proc.pid", {1, 14, 1}, 3},
+    {"kern.proc.pgrp", {1, 14, 2}, 3},
+    {"kern.proc.tty", {1, 14, 4}, 3},
+    {"kern.proc.uid", {1, 14, 5}, 3},
+    {"kern.proc.ruid", {1, 14, 6}, 3},
+    {"kern.proc.lcid", {1, 14, 7}, 3},
+    {"kern.procargs2", {1, 49}, 2},
+};
+
+const ArgName* arg_name(const char* n, size_t len) {
+  for (const auto& e : kArgNames)
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+  return nullptr;
+}
+
 const Entry* by_oid(const int* oid, unsigned n) {
   if (n == 1 && oid[0] >= kHwOptionalBase && oid[0] < kHwOptionalBase + kHwOptionalCount) {
     return &kHwOptionalEntries[oid[0] - kHwOptionalBase];
@@ -912,6 +939,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kLocationDemandOid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (const ArgName* v = arg_name(nm, nl)) return reply_oid(v->oid, v->count * sizeof(int));
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
