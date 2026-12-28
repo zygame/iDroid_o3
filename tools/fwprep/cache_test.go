@@ -1327,6 +1327,21 @@ func TestOverlayWordLimits(t *testing.T) {
 			seen[file][a] = true
 		}
 	}
+	for _, p := range duoAlwaysPatches {
+		if p.addr&3 != 0 {
+			t.Errorf("duo %s: unaligned patch address %#x", alwaysFile, p.addr)
+		}
+		if seen["duo:"+alwaysFile] == nil {
+			seen["duo:"+alwaysFile] = map[uint64]bool{}
+		}
+		for i := range p.words {
+			a := p.addr + 4*uint64(i)
+			if seen["duo:"+alwaysFile][a] {
+				t.Errorf("duo %s: duplicate patch word at %#x", alwaysFile, a)
+			}
+			seen["duo:"+alwaysFile][a] = true
+		}
+	}
 	for file, addrs := range seen {
 		if len(addrs) > maxOverlayWords {
 			t.Errorf("%s has %d words, exceeds ikernel's %d-word overlay limit", file, len(addrs), maxOverlayWords)

@@ -1270,7 +1270,7 @@ const alwaysFile = "idroid-always"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	main := mainCacheFile(dir)
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
@@ -1282,7 +1282,13 @@ func saveCPUOverlay(dir string) error {
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
 	id := hex.EncodeToString(uuid[:])
-	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
+	if err != nil {
+		return nil
+	}
+	if id == duoCacheUUID && strings.HasSuffix(main, "_x1") {
+		return saveDuoAlwaysFile(main, dir, id)
+	}
+	if strings.HasSuffix(main, "_x1") || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
 	if id == phoneCacheUUID {
