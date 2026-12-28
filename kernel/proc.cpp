@@ -1862,7 +1862,7 @@ static bool duo_disable_apt(const char* machine, const char* panel, const char* 
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
   th->call_state = 0;
-  th->suspend_count = 0;
+  th->suspend_count = th->suspend_holds = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
   // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
