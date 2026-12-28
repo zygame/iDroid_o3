@@ -12,6 +12,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -84,13 +88,17 @@ final class GuestFiles {
         daemons(c, root, "assets/daemons/");
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
-        int videoEncoders = device == Device.PHONE
-                ? copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) : 0;
-        if (CarPlay.enabled(c) && videoEncoders == 0) {
+        boolean videoEncoderReady = false;
+        if (device == Device.PHONE) {
+            videoEncoderReady = copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) > 0;
+        } else if (device == Device.DUO) {
+            videoEncoderReady = duoCarPlayEncoder(c, root, CarPlay.enabled(c));
+        }
+        if (CarPlay.enabled(c) && !videoEncoderReady) {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
-        if (device == Device.PHONE) cellular(c, root);
+        if (device.iphone()) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
@@ -101,6 +109,7 @@ final class GuestFiles {
         if (!jobsReady && CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
+            if (device == Device.DUO) duoCarPlayEncoder(c, root, false);
         }
         shallowFramebuffer(root);
         timeZone(root, device);
@@ -682,6 +691,36 @@ final class GuestFiles {
         try (java.io.InputStream ignored = c.getAssets().open(prefix + "idroid-stopwatch.dylib")) {
             return copyCached(c, "assets/" + prefix, new File(root, "usr/libexec")) > 0;
         } catch (IOException missing) {
+            return false;
+        }
+    }
+
+    /** Stage the Duo encoder in its own directory and leave any firmware encoder in place. */
+    private static boolean duoCarPlayEncoder(Context c, File root, boolean enable) {
+        String bundle = "H264H7.videoencoder";
+        File staging = new File(root, "usr/libexec/idroid-carplay");
+        Path slot = new File(root, "System/Library/VideoEncoders/" + bundle).toPath();
+        Path target = Paths.get("../../../usr/libexec/idroid-carplay", bundle);
+        try {
+            boolean ours = Files.isSymbolicLink(slot)
+                    && Files.readSymbolicLink(slot).equals(target);
+            if (!enable) {
+                if (ours) Files.deleteIfExists(slot);
+                return false;
+            }
+            if (!ours && Files.exists(slot, LinkOption.NOFOLLOW_LINKS))
+                return false;
+            if (copyCached(c, "assets/airplay/", staging) == 0 || !new File(staging, bundle).isFile()) {
+                if (ours) Files.deleteIfExists(slot);
+                return false;
+            }
+            if (!ours) {
+                Files.createDirectories(slot.getParent());
+                Files.createSymbolicLink(slot, target);
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "Could not prepare the Duo CarPlay encoder", e);
             return false;
         }
     }

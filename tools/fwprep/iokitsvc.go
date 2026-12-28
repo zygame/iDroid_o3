@@ -277,7 +277,7 @@ func restoredOnDemand(job map[string]any) bool {
 // the watch companion and package services bring back. pruneLaunchdCache leaves
 // these jobs out of the firmware cache. Restore them from launchd.plist.orig
 // on demand, keeping their Mach services. Write only when the cache changes.
-func syncRestoredJobs(root string, restored map[string]bool) error {
+func syncRestoredJobs(root string, restored map[string]bool, requireCarPlay bool) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if os.IsNotExist(err) {
@@ -360,6 +360,9 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 		}
 		for label := range restored {
 			if !have[label] {
+				if requireCarPlay && (label == "com.apple.carkitd" || label == "com.apple.caraccessoryd") {
+					return fmt.Errorf("the firmware has no CarPlay job %s to bring back", label)
+				}
 				fmt.Printf("launchd: the firmware has no job %s to bring back\n", label)
 			}
 		}

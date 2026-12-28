@@ -22,6 +22,7 @@ func TestCarPlayJobs(t *testing.T) {
 	}{
 		{"default phone", "iPhone OS", "", true},
 		{"explicit phone", "iPhone OS", "iPhone14,7", true},
+		{"Duo", "iPhone OS", "iPhone19,4", true},
 		{"iPad", "iPhone OS", "iPad14,1", false},
 		{"watch", "Watch OS", "", false},
 		{"Mac", "macOS", "", false},
@@ -233,5 +234,31 @@ func TestCarPlayFailureKeepsPreparing(t *testing.T) {
 		if _, err := os.Lstat(db); !os.IsNotExist(err) {
 			t.Fatalf("jobCmd(%v) stopped before the container databases: %v", args[2:], err)
 		}
+	}
+}
+
+func TestCarPlayMissingFirmwareJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const kit = "com.apple.carkitd"
+	const accessory = "com.apple.caraccessoryd"
+	live := map[string]any{"LaunchDaemons": map[string]any{}}
+	orig := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/" + kit + ".plist": map[string]any{"Label": kit},
+	}}
+	if err := writePlist(cache, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache+".orig", orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(root, map[string]bool{kit: true, accessory: true}, true); err == nil {
+		t.Fatal("CarPlay was accepted without both firmware jobs")
+	}
+	if !reflect.DeepEqual(readDict(t, cache), live) {
+		t.Fatal("incomplete CarPlay restore changed the live launchd cache")
 	}
 }

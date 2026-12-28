@@ -169,9 +169,10 @@ final class Kernel {
         File home = home(c);
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
-        // Before the options below are taken out: any kernel option makes this a custom boot.
-        boolean customArgs = !extra.isEmpty();
-        BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
+        boolean hadArgs = !extra.isEmpty();
+        BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra, device == Device.PHONE);
+        // On Duo, the CarPlay opt-in alone is compatible with normal display and camera setup.
+        boolean customArgs = device == Device.DUO ? !extra.isEmpty() : hadArgs;
         if (!device.iphone()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
@@ -204,8 +205,10 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         // Let iOS own its Bluetooth switch even before Android grants radio access.
         boolean bluetooth = device.iphone() && !safe && BluetoothLink.supported(c);
-        boolean regularPhone = device == Device.PHONE && bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
-        CarPlay.configure(c, regularPhone && carPlay == BootStats.CarPlayMode.DISPLAY);
+        boolean carPlaySupported = carPlay != BootStats.CarPlayMode.OFF && bluetooth
+                && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty()
+                && (device == Device.PHONE || (device == Device.DUO && device.build.equals(device.installedBuild(c))));
+        CarPlay.configure(c, carPlaySupported && carPlay == BootStats.CarPlayMode.DISPLAY);
         if (bluetooth) {
             cmd.add("--bluetooth-socket");
             cmd.add(BluetoothLink.path(c).getPath());
@@ -285,7 +288,7 @@ final class Kernel {
         }
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
-        boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
+        boolean enableIap = carPlaySupported && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
         boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);

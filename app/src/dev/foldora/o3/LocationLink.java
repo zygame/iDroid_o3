@@ -76,7 +76,7 @@ final class LocationLink {
     }
 
     private static boolean carPlayNavigationActive(Context c) {
-        return Device.current(c) == Device.PHONE && CarPlay.route() != null;
+        return CarPlay.enabled(c) && CarPlay.route() != null;
     }
 
     /**

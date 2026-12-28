@@ -57,8 +57,12 @@ public class BootStatsTest {
     }
 
     private static void carPlay(BootStats.CarPlayMode expected, String args, String left) {
+        carPlay(true, expected, args, left);
+    }
+
+    private static void carPlay(boolean defaultDisplay, BootStats.CarPlayMode expected, String args, String left) {
         java.util.List<String> list = words(args);
-        BootStats.CarPlayMode got = BootStats.takeCarPlay(list);
+        BootStats.CarPlayMode got = BootStats.takeCarPlay(list, defaultDisplay);
         if (got != expected || !list.equals(words(left)))
             throw new AssertionError("CarPlay for \"" + args + "\": " + got + ", left " + list);
     }
@@ -82,6 +86,11 @@ public class BootStatsTest {
             throw new AssertionError("effective panel override wins over portrait preference");
         slowBoot();
         carPlay(BootStats.CarPlayMode.DISPLAY, "", "");
+        carPlay(false, BootStats.CarPlayMode.OFF, "", "");
+        carPlay(false, BootStats.CarPlayMode.DISPLAY, "--carplay", "");
+        carPlay(false, BootStats.CarPlayMode.BLUETOOTH, "--carplay-bluetooth", "");
+        carPlay(false, BootStats.CarPlayMode.OFF, "--carplay --no-carplay", "");
+        carPlay(false, BootStats.CarPlayMode.OFF, "--carplay /bin/test", "/bin/test");
         carPlay(BootStats.CarPlayMode.DISPLAY, "--sileo --panel 1x1@1", "--sileo --panel 1x1@1");
         carPlay(BootStats.CarPlayMode.DISPLAY, "--carplay --sileo --carplay", "--sileo");
         carPlay(BootStats.CarPlayMode.DISPLAY, "--carplay-bluetooth --carplay", "");

@@ -1456,7 +1456,7 @@ func jobCmd(args []string) (result error) {
 		restored["com.apple.caraccessoryd"] = true
 	}
 	if len(restored) == 0 {
-		if err := syncRestoredJobs(*root, nil); err != nil {
+		if err := syncRestoredJobs(*root, nil, false); err != nil {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
 		}
 	}
@@ -1499,7 +1499,7 @@ func jobCmd(args []string) (result error) {
 	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
 	// requested by CarPlay, the watch companion or packages' IOKit services.
 	if len(restored) > 0 {
-		if err := syncRestoredJobs(*root, restored); err != nil {
+		if err := syncRestoredJobs(*root, restored, phone && *carPlay); err != nil {
 			if phone {
 				// CarPlay is on by default: without its jobs the rest of a boot's
 				// preparation still runs, and the app leaves CarPlay out of this one.

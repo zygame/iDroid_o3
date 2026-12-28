@@ -66,16 +66,17 @@ final class BootStats {
     enum CarPlayMode { OFF, BLUETOOTH, DISPLAY }
 
     /**
-     * Takes the CarPlay options out of ikernel.args. Wireless CarPlay is on without any:
+     * Takes the CarPlay options out of ikernel.args. The caller selects the default.
      * --no-carplay turns it off, and --carplay-bluetooth without --carplay leaves the
      * display out. It stays off beside a guest program. An option's value and that
      * program's arguments are opaque.
      */
-    static CarPlayMode takeCarPlay(java.util.List<String> args) {
+    static CarPlayMode takeCarPlay(java.util.List<String> args, boolean defaultDisplay) {
         boolean off = takeFlag(args, "--no-carplay");
         boolean bluetooth = takeFlag(args, "--carplay-bluetooth");
         boolean display = takeFlag(args, "--carplay");
-        if (off || guestProgram(args)) return CarPlayMode.OFF;
+        if (off || guestProgram(args) || (!defaultDisplay && !bluetooth && !display))
+            return CarPlayMode.OFF;
         return bluetooth && !display ? CarPlayMode.BLUETOOTH : CarPlayMode.DISPLAY;
     }
 
