@@ -117,6 +117,7 @@ HOST_TESTS="
   signalkevtest
   keventdeletetest
   keventservicetest
+  keventwaitingtest
   vulkanadapttest
   vulkanshimtest
   gpuperftest
@@ -376,6 +377,7 @@ if [ -x "$CXX" ]; then
   link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test keventactivetest tests/host/keventactivetest.cpp
   link_test keventvnodetest tests/host/keventvnodetest.cpp
+  link_test keventwaitingtest tests/host/keventwaitingtest.cpp
   link_test fseventsidtest -Wl,--wrap=sendto tests/host/fseventsidtest.cpp "$OBJ/fsevents.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test qosnicetest    tests/host/qosnicetest.cpp
   link_test pthreadcanceltest tests/host/pthreadcanceltest.cpp
@@ -785,6 +787,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/keventvnodetest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/keventvnodetest.cpp -o build/host/keventvnodetest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/keventwaitingtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventwaitingtest.cpp -o build/host/keventwaitingtest
+fi
+# fseventsidtest needs nothing of the kernel beyond its own header.
 if [ "$TARGET" = local ] && [ ! -x build/host/fseventsidtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
