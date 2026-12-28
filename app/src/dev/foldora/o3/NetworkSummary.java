@@ -108,6 +108,12 @@ final class NetworkSummary {
      * guest has is otherwise invisible in a log, and a package built without
      * the iOS SDK carries an older one than its source says.
      */
+    static String dnsProvider(File libexec) {
+        File unified = new File(libexec, "idroid-daemon");
+        File provider = unified.isFile() ? unified : new File(libexec, "idroid-dns");
+        return provider.getName() + " (" + daemonBinary(provider) + ")";
+    }
+
     static String daemonBinary(File file) {
         try {
             if (!file.isFile()) return "absent";

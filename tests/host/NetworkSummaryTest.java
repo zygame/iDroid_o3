@@ -103,6 +103,19 @@ public final class NetworkSummaryTest {
         if (!"unavailable".equals(NetworkSummary.publisherLock(lock)))
             throw new AssertionError("missing lock");
         // Ages and the daemon binary's size, never its contents.
+        File libexec = Files.createTempDirectory("dns-provider").toFile();
+        File legacy = new File(libexec, "idroid-dns");
+        File unified = new File(libexec, "idroid-daemon");
+        try {
+            Files.write(legacy.toPath(), new byte[10]);
+            if (!NetworkSummary.dnsProvider(libexec).equals("idroid-dns (10 bytes)")) throw new AssertionError();
+            Files.write(unified.toPath(), new byte[42]);
+            if (!NetworkSummary.dnsProvider(libexec).equals("idroid-daemon (42 bytes)")) throw new AssertionError();
+        } finally {
+            unified.delete();
+            legacy.delete();
+            libexec.delete();
+        }
         File binary = Files.createTempFile("idroid-dns", "").toFile();
         try {
             Files.write(binary.toPath(), new byte[1234]);

@@ -55,8 +55,8 @@ final class LogShare {
                     + "\n- Published DNS servers: " + NetworkSummary.dnsServers(new File(home, "network-dns"))
                     + " (network-dns written " + NetworkSummary.writtenAgo(new File(home, "network-dns"), now)
                     + ", publisher lock " + NetworkLink.publisherStatus(home) + ")"
-                    + "\n- idroid-dns in root: "
-                    + NetworkSummary.daemonBinary(new File(home, "root/usr/libexec/idroid-dns"))
+                    + "\n- DNS provider in root: "
+                    + NetworkSummary.dnsProvider(new File(home, "root/usr/libexec"))
                     + "\n- DNS daemon evidence: "
                     + NetworkSummary.daemonEvidence(new File(home, "ikernel.log"))
                     // Only a check the user ran and consented to (Settings): collecting

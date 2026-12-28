@@ -46,9 +46,37 @@ public final class BundleAssetsTest {
         });
     }
 
+    private static void testDaemonUpgrade(Path tmp, boolean tv) throws IOException {
+        File archive = tmp.resolve("upgrade.zip").toFile();
+        File root = tmp.resolve(tv ? "tv" : "ios").toFile();
+        File stamps = tmp.resolve("stamps").toFile();
+        String hooks = tv ? "assets/hooks-tvos/" : "assets/hooks-ios/";
+        String daemon = (tv ? "assets/daemons-tv/" : "assets/daemons/") + "idroid-daemon";
+        Path target = root.toPath().resolve("usr/libexec/idroid-daemon");
+        Files.createDirectories(target.getParent());
+        Files.write(target, new byte[]{42});
+        for (int i = 0; i < 3; i++) {
+            try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(archive))) {
+                addEntry(out, daemon, MACHO_64);
+                addEntry(out, hooks + "launchdhook-idroid.dylib", MACHO_64);
+                if (i > 0) addEntry(out, hooks + "SystemHook-idroid.dylib", i == 1 ? new byte[0] : MACHO_64);
+            }
+            try {
+                BundleAssets.installDaemon(archive, root, stamps, tv, BundleAssetsTest::setPosix);
+                check(i == 2 && Files.size(target) == MACHO_64.length);
+                check(Files.isRegularFile(root.toPath().resolve("usr/lib/SystemHook-idroid.dylib")));
+            } catch (IOException e) {
+                check(i < 2 && Files.readAllBytes(target)[0] == 42);
+                check(!Files.exists(root.toPath().resolve("usr/lib/launchdhook-idroid.dylib")));
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path tmp = Files.createTempDirectory("bundle-assets-test");
         try {
+            testDaemonUpgrade(tmp, false);
+            testDaemonUpgrade(tmp, true);
             File apk = tmp.resolve("test.apk").toFile();
             byte[] plist = "<plist/>".getBytes(StandardCharsets.UTF_8);
             byte[] script = "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8);
