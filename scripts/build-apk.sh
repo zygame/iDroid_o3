@@ -33,7 +33,20 @@ O=build/apk
 . ./scripts/apk-version.sh
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
-rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
+# Keep developer builds with optional components possible. Exact O3 release
+# names require a complete payload, including both unified guest daemons.
+case "$VERSION_NAME" in
+  *-o3)
+    check_python=python3
+    if ! "$check_python" -V >/dev/null 2>&1; then check_python=python; fi
+    "$check_python" scripts/check-o3-apk.py
+    ;;
+esac
+# Keep separately named release APKs. Recreate all staging trees so a stale
+# file from an earlier build can never satisfy a payload check.
+rm -rf "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen" "$O/assets" "$O/lib"
+rm -f "$O/base.apk" "$O/aligned.apk" "$O/res.zip" "$O/idroid.apk" "$O/idroid.apk.idsig"
+mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
 "$AAPT2" compile --dir app/res -o "$O/res.zip"
 "$AAPT2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --custom-package dev.foldora.o3 --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
@@ -307,6 +320,12 @@ if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --d
   printf '%s\n' "$revision" > "$O/assets/revision.txt"
   (cd "$O" && zip -q base.apk assets/revision.txt)
 fi
+case "$VERSION_NAME" in
+  *-o3)
+    head_revision=$(git rev-parse --verify HEAD)
+    "$check_python" scripts/check-o3-apk.py --revision "$head_revision"
+    ;;
+esac
 "$ZIPALIGN" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
