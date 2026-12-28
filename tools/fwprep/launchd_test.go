@@ -2191,7 +2191,7 @@ func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent, replayd, and axassetsd), keeps the host Wi-Fi bridge's
+// (including daemon-side PowerUIAgent and axassetsd), keeps the host Wi-Fi bridge's
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
@@ -2285,7 +2285,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	// mac-8 retained airportd. Development roots stamped mac-9 retained
 	// softwareupdated but predated the airportd change. mac-7 kept neither.
-	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd.
+	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd, and replayd.
 	jobs := origCache["LaunchDaemons"].(map[string]any)
 	if previous != "mac-8" && previous != "mac-13" {
 		delete(jobs, airportPath)
@@ -2293,9 +2293,11 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	if previous != "mac-9" && previous != "mac-13" {
 		delete(jobs, updateKey)
 	}
-	shortcutsAgents := map[string]bool{"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true}
+	cutAgents := map[string]bool{
+		"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true, "com.apple.replayd.plist": true,
+	}
 	if previous == "mac-13" {
-		for name := range shortcutsAgents {
+		for name := range cutAgents {
 			delete(jobs, "/System/Library/LaunchAgents/"+name)
 		}
 	}
@@ -2314,8 +2316,10 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		}
 	}
 	for name, job := range map[string]map[string]any{
-		"com.apple.Finder.plist":  {"Label": "com.apple.Finder", "RunAtLoad": true},
-		"com.apple.replayd.plist": {"Label": "com.apple.replayd"},
+		"com.apple.Finder.plist": {"Label": "com.apple.Finder", "RunAtLoad": true},
+		"com.apple.replayd.plist": {
+			"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
+		},
 		"com.apple.siriactionsd.plist": {
 			"Label": "com.apple.siriactionsd", "KeepAlive": true, "MachServices": map[string]any{"com.apple.siri.VoiceShortcuts.xpc": true},
 		},
@@ -2333,7 +2337,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 			if err := os.WriteFile(filepath.Join(agentsDir+".orig", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if shortcutsAgents[name] {
+			if cutAgents[name] {
 				continue
 			}
 		}
@@ -2443,6 +2447,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	for label, endpoint := range map[string]string{
 		"com.apple.siriactionsd": "com.apple.siri.VoiceShortcuts.xpc",
 		"com.apple.linkd":        "com.apple.linkd.autoShortcut",
+		"com.apple.replayd":      "com.apple.replayd",
 	} {
 		job, _ := lds["/System/Library/LaunchAgents/"+label+".plist"].(map[string]any)
 		services, _ := job["MachServices"].(map[string]any)
@@ -2462,7 +2467,6 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
-		"/System/Library/LaunchAgents/com.apple.replayd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
@@ -2502,7 +2506,6 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Application Support/iDroid/desktop-init.rb",
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
-		"System/Library/LaunchAgents/com.apple.replayd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
