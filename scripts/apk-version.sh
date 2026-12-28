@@ -10,7 +10,9 @@ if [ -z "${VERSION_NAME:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
       case "$number" in
         ''|0*|*[!0-9]*) echo "Invalid O3 version: $description" >&2; exit 1 ;;
       esac
-      : "${VERSION_NAME:=0.12.0-$number-o3${description#o3-$number}}"
+      o3_base=0.12.0
+      if [ "$number" -ge 1535 ]; then o3_base=0.13.0; fi
+      : "${VERSION_NAME:=$o3_base-$number-o3${description#o3-$number}}"
       : "${VERSION_CODE:=$number}"
       ;;
     v*) : "${VERSION_NAME:=${description#v}}" ;;

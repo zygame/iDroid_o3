@@ -223,6 +223,30 @@ func TestTVInstallerJob(t *testing.T) {
 	if mdnsServices["com.apple.dnssd.service"] != nil {
 		t.Fatal("mDNSResponder still owns com.apple.dnssd.service")
 	}
+	// Staging unified idroid-daemon replaces legacy jobs and keeps com.apple.dnssd.service.
+	daemonBin := filepath.Join(root, "usr/libexec/idroid-daemon")
+	if err := os.WriteFile(daemonBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := ownJobs(root, lds); err != nil || !changed {
+		t.Fatalf("tvOS root with idroid-daemon: changed=%v err=%v, want true/nil", changed, err)
+	}
+	job, ok := lds[daemonJobKey].(map[string]any)
+	if !ok {
+		t.Fatal("unified daemon job missing when idroid-daemon exists")
+	}
+	if job["UserName"] != "root" {
+		t.Fatalf("daemon UserName = %v, want root", job["UserName"])
+	}
+	if _, ok := lds[installerJobKey]; ok {
+		t.Fatal("legacy installer job not removed after idroid-daemon staged")
+	}
+	if _, ok := lds[dnsJobKey]; ok {
+		t.Fatal("legacy dns job not removed after idroid-daemon staged")
+	}
+	if changed, err := ownJobs(root, lds); err != nil || changed {
+		t.Fatalf("second ownJobs call with idroid-daemon: changed=%v err=%v, want false/nil", changed, err)
+	}
 }
 
 func TestDisableTVEnhanceDialogue(t *testing.T) {

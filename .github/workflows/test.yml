@@ -113,7 +113,7 @@ jobs:
                 guest=true; bench=true ;;
               tools/fwprep/*|scripts/build-fwprep.sh)
                 fwprep=true; guest=true ;;
-              tests/guest/*|tests/abi/*|guest/panel/*|guest/location/host-fix.h|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
+              tests/guest/*|tests/abi/*|guest/panel/*|guest/hooks/*|guest/daemon/*|guest/location/host-fix.h|scripts/build-guest.sh|scripts/build-hooks.sh|scripts/build-daemon.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
@@ -141,7 +141,7 @@ jobs:
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothRfcomm.java|\
               app/src/dev/foldora/o3/BluetoothHandoff.java|app/src/dev/foldora/o3/BootWait.java|\
               app/src/dev/foldora/o3/BootStats.java|app/src/dev/foldora/o3/Kernel.java|\
-              app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
+              app/src/dev/foldora/o3/CameraLink.java|app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
               app/src/dev/foldora/o3/LocalSocketInput.java|app/src/dev/foldora/o3/LocationLink.java|\
               app/src/dev/foldora/o3/Gpu.java|app/src/dev/foldora/o3/NetworkLink.java|app/src/dev/foldora/o3/PanelView.java|\
               app/src/dev/foldora/o3/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
@@ -211,8 +211,8 @@ jobs:
             app/src/dev/foldora/o3/CountdownPair.java app/tests/CountdownPairTest.java \
             app/src/dev/foldora/o3/StopwatchPair.java app/tests/StopwatchPairTest.java \
             app/src/dev/foldora/o3/RealPath.java \
-            app/src/dev/foldora/o3/SileoBootstrap.java app/src/dev/foldora/o3/SileoDownload.java app/src/dev/foldora/o3/Pin.java tests/host/PinTest.java \
-            tests/host/SileoBootstrapTest.java tests/android/SileoDownloadTest.java \
+            app/src/dev/foldora/o3/PackageBootstrap.java app/src/dev/foldora/o3/PackageDownload.java app/src/dev/foldora/o3/Pin.java tests/host/PinTest.java \
+            tests/host/PackageBootstrapTest.java tests/android/PackageDownloadTest.java \
             app/src/dev/foldora/o3/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/foldora/o3/IconCache.java tests/android/IconCacheTest.java \
             app/src/dev/foldora/o3/MacDesktop.java tests/android/MacDesktopTest.java \
@@ -274,7 +274,7 @@ jobs:
             app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java \
             app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java \
             app/src/dev/foldora/o3/DuoHingeState.java tests/android/DuoHingeStateTest.java
-          for cls in SileoBootstrapTest SileoDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+          for cls in PackageBootstrapTest PackageDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
@@ -303,10 +303,13 @@ jobs:
           PRIV_CP="$ANDROID_JAR:build/host/hidden-classes:build/host/java-classes"
           for rj in app/libs/runtime/*.jar; do PRIV_CP="$PRIV_CP:$rj"; done
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
+            app/src/dev/foldora/o3/DaemonClient.java \
+            tests/host/DaemonClientTest.java \
             app/src/dev/foldora/o3/PrivilegeBinderProvider.java \
             app/src/dev/foldora/o3/PrivilegeRootServer.java \
             app/src/dev/foldora/o3/HostPrivilege.java \
             tests/android/HostPrivilegeTest.java
+          java -cp "$PRIV_CP" dev.foldora.o3.DaemonClientTest
           java -cp "$PRIV_CP" dev.foldora.o3.HostPrivilegeTest
 
   build-ikernel:
@@ -503,7 +506,7 @@ jobs:
       # includes a file from elsewhere needs that file named here.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' guest/location/host-fix.h guest/panel \
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi tests/host/hookstests.c guest/hooks guest/daemon/Daemon guest/daemon/Tests 'guest/installer/*.h' guest/location/host-fix.h guest/panel \
             scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py)
           [ -n "$INPUTS" ]
           echo "key=guest-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -524,12 +527,16 @@ jobs:
       - name: Xcode
         run: |
           echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
-      - name: Installer transaction tests (macOS)
+      - name: Installer transaction, guest hooks, and daemon logic tests (macOS)
         run: |
           mkdir -p build/host
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/installtxn.m -o build/host/install-transaction
           build/host/install-transaction
+          xcrun --sdk macosx clang -Wall -Werror \
+            tests/host/hookstests.c guest/hooks/RootHideLoaderLinks.c -o build/host/hookstests
+          build/host/hookstests
+          /bin/zsh guest/daemon/Tests/run-logic-tests.sh
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh

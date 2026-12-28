@@ -22,6 +22,7 @@ func TestCarPlayJobs(t *testing.T) {
 	}{
 		{"default phone", "iPhone OS", "", true},
 		{"explicit phone", "iPhone OS", "iPhone14,7", true},
+		{"Duo", "iPhone OS", "iPhone19,4", true},
 		{"iPad", "iPhone OS", "iPad14,1", false},
 		{"watch", "Watch OS", "", false},
 		{"Mac", "macOS", "", false},
@@ -146,21 +147,22 @@ func TestCarPlayJobs(t *testing.T) {
 			boot(true, true)
 			const shadow = "org.example.shadow.plist"
 			if tc.phone {
-				// With CarPlay off a package can occupy the pruned label.
-				put(filepath.Join("private", packageJobDir, shadow), map[string]any{
+				// Legacy synthetic package jobs left in launchd.plist are pruned even when -packages is passed.
+				doc := readDict(t, cache)
+				doc["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] = map[string]any{
 					"Label": kit, "Program": "/var/jb/usr/bin/example",
 					"MachServices": map[string]any{"org.example.shadow": true},
-				})
+				}
+				if err := writePlist(cache, doc); err != nil {
+					t.Fatal(err)
+				}
 			}
 			boot(false, true)
 			if tc.phone {
-				if readDict(t, cache)["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] == nil {
-					t.Fatal("package did not occupy the pruned label")
+				if readDict(t, cache)["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] != nil {
+					t.Fatal("legacy synthetic package job was not pruned")
 				}
 				bootTwice(true) // boot checks the firmware key and its original MachServices
-				if readDict(t, cache)["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] != nil {
-					t.Fatal("package still shadows the restored firmware job")
-				}
 			}
 			boot(true, false)
 			boot(false, false)
@@ -233,5 +235,31 @@ func TestCarPlayFailureKeepsPreparing(t *testing.T) {
 		if _, err := os.Lstat(db); !os.IsNotExist(err) {
 			t.Fatalf("jobCmd(%v) stopped before the container databases: %v", args[2:], err)
 		}
+	}
+}
+
+func TestCarPlayMissingFirmwareJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const kit = "com.apple.carkitd"
+	const accessory = "com.apple.caraccessoryd"
+	live := map[string]any{"LaunchDaemons": map[string]any{}}
+	orig := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/" + kit + ".plist": map[string]any{"Label": kit},
+	}}
+	if err := writePlist(cache, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(cache+".orig", orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(root, map[string]bool{kit: true, accessory: true}, true); err == nil {
+		t.Fatal("CarPlay was accepted without both firmware jobs")
+	}
+	if !reflect.DeepEqual(readDict(t, cache), live) {
+		t.Fatal("incomplete CarPlay restore changed the live launchd cache")
 	}
 }

@@ -89,7 +89,7 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
-        if (shuttingDown) return State.FAILED;
+        if (shuttingDown || displayFailure() != null) return State.FAILED;
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
                 if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
@@ -169,10 +169,11 @@ final class Kernel {
         File home = home(c);
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
-        // Before the options below are taken out: any kernel option makes this a custom boot.
-        boolean customArgs = !extra.isEmpty();
-        BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
-        if (!device.iphone()) extra = BootStats.withoutPhonePackageFlags(extra);
+        boolean hadArgs = !extra.isEmpty();
+        BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra, device == Device.PHONE);
+        // On Duo, the CarPlay opt-in alone is compatible with normal display and camera setup.
+        boolean customArgs = device == Device.DUO ? !extra.isEmpty() : hadArgs;
+        if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
@@ -204,8 +205,10 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         // Let iOS own its Bluetooth switch even before Android grants radio access.
         boolean bluetooth = device.iphone() && !safe && BluetoothLink.supported(c);
-        boolean regularPhone = device == Device.PHONE && bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
-        CarPlay.configure(c, regularPhone && carPlay == BootStats.CarPlayMode.DISPLAY);
+        boolean carPlaySupported = carPlay != BootStats.CarPlayMode.OFF && bluetooth
+                && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty()
+                && (device == Device.PHONE || (device == Device.DUO && device.build.equals(device.installedBuild(c))));
+        CarPlay.configure(c, carPlaySupported && carPlay == BootStats.CarPlayMode.DISPLAY);
         if (bluetooth) {
             cmd.add("--bluetooth-socket");
             cmd.add(BluetoothLink.path(c).getPath());
@@ -221,8 +224,11 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = !device.iphone() || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device.iphone()
-                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
+        // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
+        // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
+        // stays gated separately below on an installed bootstrap + explicit opt-in.
+        boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
@@ -251,7 +257,7 @@ final class Kernel {
                 : "off";
         boolean islandFill = "always".equals(islandMode);
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
-        // startup; overlap them on a worker thread and join before reading camera/Sileo state.
+        // startup; overlap them on a worker thread and join before reading camera/package state.
         boolean duoPreview = device == Device.DUO && camera && !safe && !customArgs && program.isEmpty()
                 && "lhasa".equals(android.os.Build.DEVICE);
         java.util.concurrent.atomic.AtomicReference<GuestFiles.CameraPrep> cameraReady =
@@ -261,7 +267,7 @@ final class Kernel {
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            cameraReady.set(GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen, duoPreview));
+            cameraReady.set(GuestFiles.install(c, root, camera, packages, islandFill, lockScreen, duoPreview));
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -269,27 +275,29 @@ final class Kernel {
                 && android.os.Build.VERSION.SDK_INT >= 33 && Gpu.RefreshMode.current(c) == Gpu.RefreshMode.AUTO
                 ? DuoCadence.selected(c) : null;
         String cadenceFile = device == Device.DUO ? DuoCadence.prepare(home, trial) : null;
-        java.util.List<String> gpu;
+        Gpu.Launch graphics;
         if (safe) {
             guestPrep.run();
-            gpu = java.util.Collections.emptyList();
+            graphics = Gpu.Launch.NONE;
         } else {
             Thread prepThread = new Thread(guestPrep, "guest-prep");
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, cadenceFile);
+                graphics = Gpu.start(c, home, display, lighter, camera, awaitPrep, cadenceFile);
             } finally {
                 awaitPrep.run();
             }
         }
+        java.util.List<String> gpu = graphics.options;
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
-        boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
+        boolean enableIap = carPlaySupported && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
-        boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
-        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
-        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        boolean tweaks = packages
+                && panelPrefs.getBoolean(DaemonClient.TWEAKS_ENABLED + device.model, false)
+                && DaemonClient.readLocalBootstrap(root) != null;
+        if (packages && !extra.contains("--packages")) cmd.add("--packages");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         if (device == Device.MAC) {
             cmd.add("--panel");
@@ -462,6 +470,8 @@ final class Kernel {
                 WifiLink.poke();
             }
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
+            if (graphics.displayHost != null && program.isEmpty() && !customArgs && !WatchActivity.companion)
+                watchDisplay(c.getApplicationContext(), graphics.displayHost, process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
             closeVideo();
@@ -901,6 +911,80 @@ final class Kernel {
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
+    }
+
+    // The failure belongs to a visit, not an Activity. The UI can retire the
+    // exact failure it showed without waiting on the boot lock in onStop.
+    static final class DisplayFailure {
+        final int boot;
+        final boolean ran;
+        final String detail;
+        private volatile boolean left;
+
+        DisplayFailure(int boot, boolean ran, int status) {
+            this.boot = boot;
+            this.ran = ran;
+            detail = Gpu.HOST + " (" + status + ") · " + LogShare.LOST_GPU;
+        }
+
+        void leave(boolean recreating) {
+            if (!recreating) left = true;
+        }
+    }
+
+    private static volatile DisplayFailure failedDisplay;
+
+    static DisplayFailure displayFailure() {
+        DisplayFailure failure = failedDisplay;
+        return failure != null && failure.boot == generation && !failure.left ? failure : null;
+    }
+
+    private static final java.util.EnumMap<Device, BootWait.DisplayRecovery> displayRecovery =
+            new java.util.EnumMap<>(Device.class);
+
+    // A driver crash takes the display with it but can leave launchd and the panel socket alive.
+    private static void watchDisplay(Context app, Process host, Process child, File marker, int boot) {
+        Thread watcher = new Thread(() -> {
+            try {
+                int status = host.waitFor();
+                // Give a simultaneous launchd exit (including an Android process trim)
+                // to watchEnd, which knows how to diagnose it.
+                if (!child.waitFor(PHANTOM_SETTLE_MS, java.util.concurrent.TimeUnit.MILLISECONDS))
+                    displayEnded(app, child, marker, boot, status);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "gpu-host-end");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    private static synchronized void displayEnded(Context app, Process child, File marker, int boot, int status) {
+        synchronized (bootLock) {
+            if (shuttingDown || process != child || generation != boot || !child.isAlive()
+                    || BootWait.rebootRequest(marker) != null) return;
+            ++generation;  // retire the launchd watcher before stopping this boot
+        }
+        Device device = Device.current(app);
+        boolean restart = displayRecovery.computeIfAbsent(device, d -> new BootWait.DisplayRecovery())
+                .restart(android.os.SystemClock.elapsedRealtime());
+        Log.e(TAG, "GPU host exited with status " + status + (restart ? ", restarting" : ", stopping"));
+        LogShare.saveTail(home(app), "gpu-host.log", LogShare.LOST_GPU);
+        boolean ran = stats != null && stats.wasShown();
+        // A background restart cannot count on an Activity to start the
+        // foreground service again. Keep it until the replacement boot fails.
+        // Giving up ends this device alone, leaving its companion running.
+        if (!restart) failedDisplay = new DisplayFailure(generation, ran, status);
+        powerOff(app, restart);
+        awaitPanelGone(app);
+        EndListener listener = onEnd;
+        if (restart) {
+            if (listener != null) listener.onEnd(true);
+            else if (boot(app) != State.RUNNING) BackgroundService.stop();
+        } else {
+            BackgroundService.stop();
+            if (listener != null) listener.onFailure(ran, false, failedDisplay.detail);
+        }
     }
 
     /**

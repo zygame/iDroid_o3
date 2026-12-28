@@ -12,6 +12,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -50,27 +54,29 @@ final class GuestFiles {
     // fresh inventory with both bundled adapters may enable the Duo preview.
     enum CameraPrep { NONE, ISP, DUO }
 
-    static CameraPrep install(Context c, File root, boolean enableCamera, boolean enableSileo,
+    static CameraPrep install(Context c, File root, boolean enableCamera, boolean enablePackages,
             boolean islandFill, boolean lockScreen, boolean duoPreview) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            daemons(c, root, "assets/daemons-mac/");
+            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
             return CameraPrep.NONE;
         }
-        if (device.tvos()) {
+        if (device == Device.TV) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            tvDaemon(c, root, "idroid-dns");
-            if (device == Device.TV) {
-                tvAudio(c, root);
-                tvDaemon(c, root, "idroid-installd");
-            }
+            copyCached(c, "assets/daemons-tv/", new File(root, "usr/libexec"));
+            deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
+            copyCached(c, "assets/hooks-tvos/", new File(root, "usr/lib"));
+            tvAudio(c, root);
+        } else if (device.tvos()) {
+            // Interrupted boots can otherwise send PreBoard into hardware recovery.
+            new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
         }
-        if (!device.ios()) {  // the daemons and the driver are built for iOS
+        if (!device.ios()) {  // the iOS daemons and audio driver are built for iOS
             // The watch also starts with a UTC Data volume, even alongside a local-time phone.
             timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
@@ -81,58 +87,46 @@ final class GuestFiles {
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        daemons(c, root, "assets/daemons/");
+        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
+        if (device.iphone()) {
+            // SpringBoard keeps previously published status bar overrides over a restart;
+            // idroid-daemon republishes fresh data when cellular is enabled, and clearing
+            // here ensures turning cellular off removes stale overrides.
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        }
+        copyCached(c, "assets/hooks-ios/", new File(root, "usr/lib"));
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
-        int videoEncoders = device == Device.PHONE
-                ? copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) : 0;
-        if (CarPlay.enabled(c) && videoEncoders == 0) {
+        boolean videoEncoderReady = false;
+        if (device == Device.PHONE) {
+            videoEncoderReady = copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) > 0;
+        } else if (device == Device.DUO) {
+            videoEncoderReady = duoCarPlayEncoder(c, root, CarPlay.enabled(c));
+        }
+        if (CarPlay.enabled(c) && !videoEncoderReady) {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
-        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
-        // With the launch daemons of the bootstrap's packages where that setting is on: a
-        // boot without it (off, or a safe boot) runs none of them.
-        boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
+        // Package LaunchDaemons are now managed dynamically at runtime by idroid-daemon;
+        // fwprep job still cleans up any legacy synthetic entries from older boots.
+        boolean jobsReady = daemonJobs(c, root, false,
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
                 device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
         if (!jobsReady && CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
+            if (device == Device.DUO) duoCarPlayEncoder(c, root, false);
         }
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
         CameraPrep cameraReady = enableCamera ? camera(c, root, duoPreview) : CameraPrep.NONE;
-        File downloads = SileoDownload.dir(root.getParentFile());
-        try {
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
-                    root, enableSileo, GuestFiles::setGuestMode);
-            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot prepare rootless bootstrap", e);
-            // Not to be tried again at every boot: Settings shows it off and downloads again.
-            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
-        }
         return cameraReady;
     }
 
-    /**
-     * The bundled daemons into /usr/libexec, said in logcat: fwprep registers the DNS
-     * daemon's job only where its binary is, so a package without it (built without the
-     * iOS SDK) or a copy that failed is otherwise a guest with no DNS and no line saying
-     * why. The count is the package's; the presence is the root's after the copy.
-     */
-    private static void daemons(Context c, File root, String prefix) {
-        int files = copyCached(c, prefix, new File(root, "usr/libexec"));
-        boolean dns = new File(root, "usr/libexec/idroid-dns").isFile();
-        if (files == 0 || !dns) Log.w(TAG, "guest daemons: " + files + " files from " + prefix
-                + ", idroid-dns in root=" + dns);
-        else Log.i(TAG, "guest daemons: " + files + " files, idroid-dns in root");
-    }
 
     /**
      * Cancels any in-flight App cryptex backfill targeting {@code root} and waits briefly for it
@@ -632,29 +626,10 @@ final class GuestFiles {
         return false;
     }
 
-    /**
-     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
-     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
-     */
-    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
-        int guestPerms = mode & 07777;
-        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
-        chmod(f, hostPerms);
-        try {
-            if (guestPerms != hostPerms) {
-                byte[] raw = new byte[] {
-                    (byte) (guestPerms & 0xff),
-                    (byte) ((guestPerms >> 8) & 0xff),
-                };
-                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
-            } else {
-                try {
-                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
-                } catch (android.system.ErrnoException ignored) {
-                }
-            }
-        } catch (android.system.ErrnoException e) {
-            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
+    /** Deletes retired per-service daemon binaries now consolidated into idroid-daemon. */
+    private static void deleteRetiredDaemons(File root, String... names) {
+        for (String name : names) {
+            new File(root, "usr/libexec/" + name).delete();
         }
     }
 
@@ -686,18 +661,35 @@ final class GuestFiles {
         }
     }
 
-    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
-    private static void cellular(Context c, File root) {
-        boolean on = CellularLink.optedIn(c);
-        File daemon = new File(root, "usr/libexec/idroid-cellular");
-        // SpringBoard keeps what the daemon published, and would show it again before there is
-        // anything newer, or for good once the daemon is gone.
-        if (on || daemon.exists())
-            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
-        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
-        else daemon.delete();
+    /** Stage the Duo encoder in its own directory and leave any firmware encoder in place. */
+    private static boolean duoCarPlayEncoder(Context c, File root, boolean enable) {
+        String bundle = "H264H7.videoencoder";
+        File staging = new File(root, "usr/libexec/idroid-carplay");
+        Path slot = new File(root, "System/Library/VideoEncoders/" + bundle).toPath();
+        Path target = Paths.get("../../../usr/libexec/idroid-carplay", bundle);
+        try {
+            boolean ours = Files.isSymbolicLink(slot)
+                    && Files.readSymbolicLink(slot).equals(target);
+            if (!enable) {
+                if (ours) Files.deleteIfExists(slot);
+                return false;
+            }
+            if (!ours && Files.exists(slot, LinkOption.NOFOLLOW_LINKS))
+                return false;
+            if (copyCached(c, "assets/airplay/", staging) == 0 || !new File(staging, bundle).isFile()) {
+                if (ours) Files.deleteIfExists(slot);
+                return false;
+            }
+            if (!ours) {
+                Files.createDirectories(slot.getParent());
+                Files.createSymbolicLink(slot, target);
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "Could not prepare the Duo CarPlay encoder", e);
+            return false;
+        }
     }
-
     /**
      * Stages the bundled iDroidAudio HAL plug-in for Apple TV by adapting its Info.plist
      * to AppleTVOS and retargeting the iOS binary via `fwprep tv-binary`.
@@ -753,44 +745,6 @@ final class GuestFiles {
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
         } catch (IOException e) {
             Log.w(TAG, "cannot install tvOS audio driver", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Stages a bundled iOS daemon for tvOS by retargeting it via `fwprep tv-binary`
-     * (preserving its ad-hoc signature and entitlements).
-     */
-    private static void tvDaemon(Context c, File root, String name) {
-        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
-        File stage = new File(root.getParentFile(), name + ".ios");
-        File target = new File(root, "usr/libexec/" + name);
-        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            ZipEntry entry = apk.getEntry("assets/daemons/" + name);
-            if (entry == null) return;
-            byte[] src;
-            try (InputStream in = apk.getInputStream(entry)) {
-                src = readAll(in);
-            }
-            if (!stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src)) {
-                File tmp = new File(stage.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(tmp)) {
-                    out.write(src);
-                }
-                if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
-            }
-            // Always run tv-binary so a previously interrupted or failed upgrade is retried;
-            // fwprep's replaceFile leaves an already-current target untouched.
-            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-tv-" + name + ".log"))
-                    .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary " + name + " failed");
-        } catch (IOException e) {
-            Log.w(TAG, "cannot install tvOS " + name, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

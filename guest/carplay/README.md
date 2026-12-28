@@ -8,9 +8,15 @@ register only the `avc1` encoder.
 
 ## Wireless setup
 
-This experimental path is on by default. It needs Android 16 or later and
-a regular iPhone14,7 guest on 24B156. The receiver must already be
-paired with Android and support Wireless iAP and an IPv4 CarPlay session:
+Wireless CarPlay requires Android 16 or later. It is on by default for the
+regular iPhone14,7 guest on 24B156. On iPhone Duo (iPhone19,4, 24B91034),
+add a line containing `--carplay` to the Duo guest's `ikernel.args` and
+restart the guest to try it. For the Duo installed in the Android app,
+this file is `files/duo/ikernel.args`. The Duo path still needs testing
+with a receiver.
+
+The receiver must already be paired with Android and support Wireless iAP
+and an IPv4 CarPlay session:
 either a direct `0x4301` session on a WPA2 access point, or a credential-only
 `0x5701`/`0x5703` handoff (WPA2 or WPA3) with DHCP/gateway peer discovery.
 Authentication remains between the guest and
@@ -37,9 +43,12 @@ the receiver. No accessory credentials are provided by this project.
 
 To reconnect, reopen the guest Bluetooth page and start a fresh request
 on the receiver. To leave the local network, turn off Wi-Fi in the guest
-or shut down the guest. To disable the experiment, add a line containing
-`--no-carplay` to `files/ikernel.args` and restart the guest. An unavailable encoder disables the display for
-that boot and produces a warning in the app log.
+or shut down the guest. To turn off CarPlay, add `--no-carplay` to the
+guest's `ikernel.args` and restart. An unavailable encoder or missing
+firmware jobs disable the display for that boot and produce a warning.
+On Duo the encoder uses a separate directory. If the firmware already
+occupies the encoder slot, the experiment leaves it in place and skips
+the display.
 
 For troubleshooting, check for `Requested head unit Wi-Fi` and
 `Head unit network ready` under the Android log tag `iDroidCarPlay`.
@@ -47,12 +56,22 @@ The first records a request. The second requires a usable local IPv4
 address on the receiver's subnet. Connecting the network alone does
 not verify the video stream. Avoid sharing raw traces or network names.
 
-The guest-initiated channel and display were exercised on a Samsung
-Galaxy S25+ running Android 16 with a Xiaomi TV receiver. The reverse
-RFCOMM role was exercised on a Pixel 6 running Android 17 with DiPlay
-0.2.23 as the receiver, including Android's Wi-Fi prompt. The prompt
-can take longer to list the receiver's network than the receiver waits.
-Factory automotive receivers and wireless audio routing have not been
+Android's prompt can take ten seconds or more to list the receiver's
+network, longer than some receivers wait. If the receiver names its
+channel, Android scans that one first. If the prompt stays empty, close
+it and start a fresh request on the receiver.
+
+### Receivers tried
+
+| Receiver | Phone | What worked |
+| --- | --- | --- |
+| Factory head unit of a 2020 BMW X3 | Samsung Galaxy S25+, Android 16 | Credential-only Wi-Fi handoff, picture, wireless audio streaming, touch screen, rotary controller, steering-wheel buttons and navigation, with a drive of 196 seconds without an encoder error |
+| DiPlay 0.2.23 | Pixel 6, Android 17 | Reverse RFCOMM role, Android's Wi-Fi prompt, picture, touch and audio, only while DiPlay offers IPv4 |
+| Xiaomi TV | Samsung Galaxy S25+, Android 16 | Guest-initiated channel and display |
+
+The runs in the car used builds of the separate changes. The version with
+all of them has not been run in a car again. No other factory receiver
+has been tried, and phone calls and Siri through a receiver have not been
 verified.
 
 ## Build and plug-in loading

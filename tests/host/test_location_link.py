@@ -145,10 +145,16 @@ STUBS = {
         static final class Link {}
         static volatile Link active;
         static Link route() { return active; }
+        static boolean enabled(android.content.Context c) {
+            return active != null && Device.current(c).iphone();
+        }
     """,
     "dev.foldora.o3.Device": """
         static final Device PHONE = new Device();
-        static Device current(android.content.Context c) { return PHONE; }
+        static final Device DUO = new Device();
+        static Device selected = PHONE;
+        static Device current(android.content.Context c) { return selected; }
+        boolean iphone() { return this == PHONE || this == DUO; }
     """,
     "dev.foldora.o3.MotionAxes": """
         static float filterSpeed(boolean h, float v) { return v; }
@@ -230,7 +236,8 @@ public class LocationFilterTest {
         app.lm.activeListener.onLocationChanged(new Location(t0 + 1_500_000_000L, true, 8f));
         check(BatteryLink.posted.size() == 3, "subsequent valid fix after future timestamp must not be blocked");
 
-        // CarPlay becomes active without waiting for another location fix -> immediate GPS + FUSED upgrade.
+        // Duo should start GPS + FUSED as soon as the CarPlay route appears.
+        Device.selected = Device.DUO;
         CarPlay.active = new CarPlay.Link();
         LocationLink.onCarPlayRouteChanged();
         check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER)),

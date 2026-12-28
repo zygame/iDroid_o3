@@ -14,7 +14,11 @@ del STUBS["dev.foldora.o3.CarPlay"]
 STUBS.update({
     "dev.foldora.o3.Device": """
         static final Device PHONE = new Device();
-        static Device current(android.content.Context c) { return PHONE; }
+        static final Device DUO = new Device();
+        static final Device PAD = new Device();
+        static Device selected = PHONE;
+        static Device current(android.content.Context c) { return selected; }
+        boolean iphone() { return this == PHONE || this == DUO; }
     """,
     "dev.foldora.o3.BluetoothLink": "static boolean supported(android.content.Context c) { return true; }",
     "dev.foldora.o3.WifiLink": """
@@ -219,6 +223,11 @@ public class RequestReplay {
     public static void main(String[] args) {
         check(CarPlay.requestSession() == 0 && CarPlay.handoffTarget() == null);
         CarPlay.configure(app, true);
+        check(CarPlay.enabled(app));
+        Device.selected = Device.PAD;
+        check(!CarPlay.enabled(app));
+        Device.selected = Device.DUO;
+        check(CarPlay.enabled(app));
         BluetoothHandoff.Target firstBoot = CarPlay.handoffTarget();
         firstBoot.handoff("test", "test-only", null, 0);
         check(CarPlay.requestSession() == 0 && cm.requests == 0 && !firstBoot.joining() && !firstBoot.requested());
