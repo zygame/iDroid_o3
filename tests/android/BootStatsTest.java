@@ -73,6 +73,12 @@ public class BootStatsTest {
     }
 
     public static void main(String[] args) {
+        java.util.List<String> legacy = new java.util.ArrayList<>(java.util.Arrays.asList(
+                "--sileo", "--only", "--sileo", "--sileo", "/bin/test", "--sileo"));
+        BootStats.dropLegacySileo(legacy);
+        if (!legacy.equals(java.util.Arrays.asList("--only", "--sileo", "/bin/test", "--sileo")))
+            throw new AssertionError("changed an option value or guest argument");
+
         if (!Boolean.TRUE.equals(BootStats.macPanelPortrait("650x1440@144")))
             throw new AssertionError("running portrait panel");
         if (!Boolean.FALSE.equals(BootStats.macPanelPortrait("1440x650@144")))
