@@ -128,6 +128,8 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback
 // the host gives it the frame's performance hint (kernel/gpu_link.h's kFrameThread). Returns
 // true when the host accepted the registration, false where there is no host or the RPC failed.
 bool frame_thread(bool compositor = false, bool launch = false);
+// Best effort only. True means the packet was sent, not that the boost was granted.
+bool notify_warm_resume();
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and
 // `not_before_ns` as present_surface's.

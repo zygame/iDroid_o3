@@ -1402,7 +1402,7 @@ static void* resume_warm_main(void*) {
 
 static void on_warm_resume() {
   launch_boost::begin_with(cpu_topo::info(), launch_boost::kWarmLimitNs);
-  (void)gpu::frame_thread(false, true);
+  (void)gpu::notify_warm_resume();
 }
 
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {

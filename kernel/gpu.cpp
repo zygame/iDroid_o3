@@ -1767,6 +1767,25 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return gpulink::swap_reply(result == 0, out);
 }
 
+// The app's main thread may be leaving a suspension inside a signal handler.
+// Never wait for a connection slot, a reply, or a shared GPU client lock.
+// A busy listener just misses this optional hint. Keep cold registration synchronous.
+bool notify_warm_resume() {
+  if (g_host.empty()) return false;
+  const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kFrameThread;
+  rq.scalars_in = 2;
+  rq.in[0] = syscall(SYS_gettid);
+  rq.in[1] = gpulink::kWarmResume;
+  const bool sent = connect_host(fd) &&
+      send(fd, &rq, sizeof rq, MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof rq);
+  ::close(fd);
+  return sent;
+}
+
 bool frame_thread(bool compositor, bool launch) {
   if (g_host.empty()) return false;
   // A connection of its own: the display's is the swap thread's alone, and this is asked once

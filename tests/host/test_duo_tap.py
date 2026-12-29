@@ -81,6 +81,51 @@ int main() {
 }
 """)
 
+    def test_warm_resume_never_waits_for_host(self):
+        src = (ROOT / 'kernel/gpu.cpp').read_text()
+        connect = src[src.index('bool connect_host('):src.index('int dial()')]
+        notify = src[src.index('bool notify_warm_resume()'):src.index('bool frame_thread(bool')]
+        self.run_cpp(r"""
+#include "kernel/gpu_link.h"
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <cassert>
+#include <cstddef>
+#include <string>
+using namespace idroid;
+std::string g_host;
+""" + connect + notify + r"""
+int main() {
+  alarm(4);
+  assert(!notify_warm_resume());
+  g_host = "@duo-resume-" + std::to_string(getpid());
+  assert(!notify_warm_resume());
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path + 1, g_host.data() + 1, g_host.size() - 1);
+  assert(!bind(listener, reinterpret_cast<sockaddr*>(&addr),
+               offsetof(sockaddr_un, sun_path) + g_host.size()));
+  assert(!listen(listener, 1));
+  // No server accepts or replies while the app resumes.
+  assert(notify_warm_resume());
+  int peer = accept(listener, nullptr, nullptr);
+  gpulink::Request rq{};
+  assert(recv(peer, &rq, sizeof rq, 0) == sizeof rq);
+  assert(rq.magic == gpulink::kMagic && rq.op == gpulink::kFrameThread && rq.scalars_in == 2);
+  assert(rq.in[0] == static_cast<uint64_t>(getpid()) && rq.in[1] == gpulink::kWarmResume);
+  assert(recv(peer, &rq, sizeof rq, 0) == 0);
+  close(peer);
+  // Fill the accept queue and ensure the next hint is dropped promptly.
+  int count = 0;
+  while (count < 16 && notify_warm_resume()) ++count;
+  assert(count > 0 && count < 16);
+  close(listener);
+}
+""")
+
     def test_retirement(self):
         src = (ROOT / 'kernel/iokit.cpp').read_text()
         types = src[src.index('struct SwapEvent {'):src.index('constexpr uint32_t kSwapWaitMs')]

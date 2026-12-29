@@ -996,6 +996,11 @@ class Host {
           break;
         case gpulink::kFrameThread: {
           const uint64_t kind = rq.scalars_in > 1 ? rq.in[1] : 0;
+          if (kind == gpulink::kWarmResume) {
+            if (!client && rq.scalars_in == 2 && !rq.struct_in_size)
+              (void)frame_thread(fd, static_cast<int32_t>(rq.in[0]), false, true);
+            continue;  // one-way even if a stale thread was rejected
+          }
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
                                    kind == 1, kind == 2);
           break;
