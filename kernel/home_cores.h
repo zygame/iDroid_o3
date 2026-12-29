@@ -97,6 +97,25 @@ inline void extend(uint32_t duration) {
   }
 }
 
+// No synthetic touch. A rising angle can start the inner scene while Android
+// still reports the cover display. Renew on handoff and once it starts showing.
+inline void unfold_boost(unsigned stage) {
+  if (!until || !continuous_drag || !cd_interactive()) return;
+  extend(kTapMs);
+  cd_add(&cd_page->unfold_boosts, 1);
+  cd_trace("foldCpu", stage, kTapMs, cd_read(&cd_page->panel_epoch), 0);
+}
+
+inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
+  if (!cd_page || !previous || (previous == 1) == (next == 1)) return;
+  const bool opening = previous == 1;
+  cd_write(&cd_page->unfold_ns, opening && cd_interactive() ? now : 0);
+  if (opening) cd_add(&cd_page->unfolds, 1);
+  if (cd_read(&cd_page->trial) == CD_BACKBOARD) cd_add(&cd_page->panel_epoch, 1);
+  cd_trace("panel", previous, next, cd_read(&cd_page->panel_epoch), now);
+  if (opening) unfold_boost(2);
+}
+
 inline void end() {
   if (until && until->load() && until->exchange(0)) shm::futex_wake_all(until);
 }
@@ -188,6 +207,16 @@ inline bool needs_watcher(bool selected) {
     p->compositor.store(0, std::memory_order_release);
   }
   return false;
+}
+
+// A worker can serve both panels. After a switch let the target panel's
+// workers register again, without taking the placement lock on every swap.
+inline bool register_panel_worker(uint64_t& seen, int display, const std::atomic<int>& hinged) {
+  const uint64_t epoch = cd_page ? cd_read(&cd_page->panel_epoch) : 0;
+  if (seen == epoch) return false;
+  if (epoch && cd_interactive() && display != hinged.load(std::memory_order_acquire)) return false;
+  seen = epoch;
+  return true;
 }
 
 inline void register_compositor_thread() {

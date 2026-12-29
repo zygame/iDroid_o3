@@ -16,6 +16,70 @@ class DuoTapTest(unittest.TestCase):
                             '-x', 'c++', '-', '-o', exe], input=source, text=True, check=True)
             subprocess.run([exe], check=True)
 
+    def test_unfold(self):
+        self.run_cpp(r"""
+#include "kernel/home_cores.h"
+#include <cassert>
+namespace idroid::shm { void futex_wake_all(std::atomic<uint32_t>*) {} }
+using namespace idroid::home_cores;
+int main() {
+  static CdPage page{};
+  std::atomic<uint32_t> deadline{};
+  std::atomic<int> target{0};
+  uint64_t seen = UINT64_MAX;
+  assert(register_panel_worker(seen, 0, target));
+  assert(!register_panel_worker(seen, 0, target));
+  assert(!cd_unfold_limit(1, 0, 20, 12));
+  cd_page = &page;
+  page.trial = CD_BACKBOARD;
+  page.kernel_hz = 120;
+  until = &deadline;
+  continuous_drag = true;
+  constexpr uint64_t start = 2000000000ULL;
+  on_panel_change(0, 2, start);
+  on_panel_change(2, 3, start);
+  assert(!deadline && !page.unfold_ns && !page.unfolds);
+  unfold_boost(1);
+  assert(remaining(deadline, now_ms()) > kSwipeMs && !page.unfold_ns);
+  target = 1;
+  on_panel_change(1, 2, start);
+  on_panel_change(2, 3, start + 1000);
+  assert(page.unfold_boosts == 2 && page.unfolds == 1 && page.unfold_ns == start);
+  assert(!page.taps[1].count && remaining(deadline, now_ms()) <= kTapMs);
+  assert(!register_panel_worker(seen, 0, target));  // old worker may serve the new display
+  assert(register_panel_worker(seen, 1, target));
+  assert(!register_panel_worker(seen, 1, target));
+  assert(!cd_unfold_limit(start - 1, 0, 15, 12));
+  assert(cd_unfold_limit(start, 0, 15, 12));
+  assert(!cd_unfold_limit(start, 1, 15, 12));
+  assert(!cd_unfold_limit(start, 0, 11, 12));
+  assert(!cd_unfold_limit(start, 0, 15, 20));  // larger low-RAM floor
+  page.tight = 1;
+  assert(!cd_unfold_limit(start, 0, 15, 12));
+  page.tight = 0;
+  assert(cd_unfold_limit(start + 15999999999ULL, 0, 20, 12));
+  assert(!cd_unfold_limit(start + 16000000000ULL, 0, 20, 12));
+  page.capped = 1;
+  assert(!cd_unfold_limit(start + 1, 0, 20, 12));
+  page.capped = 0;
+  target = 0;
+  on_panel_change(3, 1, start + 2);
+  assert(!page.unfold_ns && !cd_unfold_limit(start + 3, 0, 20, 12));
+  assert(!register_panel_worker(seen, 1, target));
+  assert(register_panel_worker(seen, 0, target));
+  end();
+  for (int mode = 0; mode < 3; ++mode) {
+    page.capped = mode == 0;
+    page.kernel_hz = mode == 1 ? 60 : 120;
+    page.trial = mode == 2 ? CD_AUTO : CD_BACKBOARD;
+    unfold_boost(1);
+    on_panel_change(1, 3, start);
+    assert(!deadline && !page.unfold_ns && !cd_unfold_limit(start, 0, 20, 12));
+    on_panel_change(3, 1, start + 1);
+  }
+}
+""")
+
     def test_tap(self):
         self.run_cpp(r"""
 #include "kernel/home_cores.h"

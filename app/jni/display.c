@@ -837,6 +837,12 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
               (unsigned long long)cd_read(&cd_page->compositor_placements),
               (unsigned long long)cd_read(&cd_page->tap_boosts),
               (unsigned long long)cd_read(&cd_page->warm_resumes));
+    CD_APPEND("\n  unfolds=%llu unfold_boosts=%llu unfold_limited=%llu inner_no_ids=%llu inner_filtered=%llu",
+              (unsigned long long)cd_read(&cd_page->unfolds),
+              (unsigned long long)cd_read(&cd_page->unfold_boosts),
+              (unsigned long long)cd_read(&cd_page->unfold_limited),
+              (unsigned long long)cd_read(&cd_page->inner_no_ids),
+              (unsigned long long)cd_read(&cd_page->inner_filtered));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);

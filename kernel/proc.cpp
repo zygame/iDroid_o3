@@ -2961,8 +2961,10 @@ void shed_under_pressure() {
                               : SwapPressurePolicy{};
   const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const bool unfolding = sp.shed_idle_daemons &&
+                         cd_unfold_limit(now, hidden_since != 0, pct, levels.ondemand_pct);
   const int swap_tier0_cap =
-      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+      (!unfolding && sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
           ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
           : 0;
   const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
@@ -3106,6 +3108,14 @@ void shed_under_pressure() {
   // 1b. Shed excess stale suspended user apps (LRU: oldest suspended first), always sparing the
   // `keep_suspended_apps` most recently suspended user apps for instant warm resume with snapshots.
   shed_suspended_lru(susp_apps, nsusp, sp.keep_suspended_apps, /*helper=*/false);
+
+  // Spend at most one additional swap slot on an idle daemon per tick
+  // while unfolding. Never borrow from or reduce the normal pressure budget.
+  if (unfolding) {
+    sp.swap_budget = std::min(sp.swap_budget, swap_killed + 1);
+    cd_add(&cd_page->unfold_limited, 1);
+    cd_trace("foldMem", pct, early_appex, orig_budget, sp.swap_budget - swap_killed);
+  }
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;

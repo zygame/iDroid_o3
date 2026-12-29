@@ -3107,6 +3107,7 @@ bool shows(int display) {
     hostlink::power(true);
     hinge_said = hinged >= 0;
   }
+  if (display == 1 && cd_since_unfold(cd_clock_ns(), 3000000000ULL)) home_cores::unfold_boost(3);
   logf("framebuffer: the panel link shows display %d (%ux%u)%s", display, panel_width(display),
        panel_height(display), hinge_said ? ", the hinge's" : "");
   return true;
@@ -4781,11 +4782,13 @@ void send_device_state(uint64_t time_ns) {
 void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
   const uint8_t hinge = duo::hinge_device_state(degrees, screen);
   if (hinge == g_state_hinge) return;
+  const uint8_t previous = g_state_hinge;
   g_state_hinge = hinge;
   cd_clear_tap();
   // The panel the host's screen in use is (the app keeps the angle on its side): the link
   // shows it from the compositor's next picture of either display on.
   if (g_displays) g_displays->hinged.store(hinge == 1 ? 0 : 1, std::memory_order_release);
+  home_cores::on_panel_change(previous, hinge, cd_clock_ns());
   send_device_state(time_ns);
 }
 
@@ -4827,6 +4830,9 @@ void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns
   q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
   q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
   q.e.velocity = duo::hinge_velocity(degrees, time_ns, last_degrees, last_ns);
+  if (g_state_hinge == 1 && screen == 1 && q.e.velocity > 0 &&
+      last_degrees < duo::kHingeClosedBelow && degrees >= duo::kHingeClosedBelow)
+    home_cores::unfold_boost(1);
   static double logged = -1000;
   const bool flat_changed =
       logged >= 0 && ((degrees >= duo::kHingeOpenFlatAt) != (logged >= duo::kHingeOpenFlatAt));
@@ -8020,11 +8026,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
           frame_info_enable(display, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
-          static thread_local bool comp_thread = false;
-          if (!comp_thread) {
-            comp_thread = true;
+          static thread_local uint64_t begin_epoch = UINT64_MAX;
+          if (home_cores::register_panel_worker(begin_epoch, display, g_displays->hinged))
             home_cores::register_compositor_thread();
-          }
           static std::atomic<uint32_t> swap_id{0};
           oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
@@ -8040,10 +8044,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           cd_trace("endEnter", display, inband.size(), 0, 0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
+          static thread_local uint64_t end_epoch = UINT64_MAX;
+          if (home_cores::register_panel_worker(end_epoch, display, g_displays->hinged))
+            home_cores::register_compositor_thread();
           static thread_local bool frame_thread = false;
           if (!frame_thread) {
             frame_thread = true;
-            home_cores::register_compositor_thread();
             gpu::frame_thread(true);
           }
           if (log_on(Log::kMissing)) {
@@ -8116,6 +8122,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (log_on(Log::kMissing) && !said_before(0xD15900000ull | (static_cast<uint64_t>(display) << 4)))
             logf("framebuffer: first swap on display %d (%ux%u), surfaces %u %u %u %u", display, pw, ph, ids[1], ids[2],
                  ids[3], ids[4]);
+          uint32_t missing = 0, small = 0;
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -8123,7 +8130,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
-              if (!iosurface::hold(ids[l], &lay, &base)) continue;
+              if (!iosurface::hold(ids[l], &lay, &base)) {
+                missing |= 1u << (l - 1);
+                continue;
+              }
               const bool full = lay.width >= pw / 2 && lay.height >= ph / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
@@ -8131,9 +8141,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                      (unsigned long)lay.bytes_per_row);
               }
               iosurface::unhold(ids[l]);
-              if (!full) continue;
+              if (!full) {
+                small |= 1u << (l - 1);
+                continue;
+              }
             }
             swap.surface = ids[l];
+          }
+          if (cd_page && display == 1 && !swap.surface) {
+            uint32_t named = 0;
+            for (int l = 1; l <= 4; ++l)
+              if (ids[l]) named |= 1u << (l - 1);
+            cd_add(named ? &cd_page->inner_filtered : &cd_page->inner_no_ids, 1);
+            cd_trace("noSurf", swap.id, named, missing, small);
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).

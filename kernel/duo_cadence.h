@@ -20,7 +20,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313e, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313f, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -60,6 +60,8 @@ struct CdPage {
   struct CdTap taps[2];
   uint64_t hidden_pace_skips, stale_copies_skipped;
   uint64_t compositor_placements, tap_boosts, warm_resumes;
+  uint64_t panel_epoch, unfold_ns, unfolds, unfold_boosts, unfold_limited;
+  uint64_t inner_no_ids, inner_filtered;
   uint64_t dump_ns, dump_frames, swap_tid;
   uint32_t dump_gen, reserved;
   struct CdHistory history[2];
@@ -212,6 +214,19 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
 static inline int cd_interactive(void) {
   return cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && !cd_read(&cd_page->capped) &&
          cd_read(&cd_page->kernel_hz) == 120;
+}
+
+static inline int cd_since_unfold(uint64_t now, uint64_t window) {
+  if (!cd_interactive()) return 0;
+  const uint64_t start = cd_read(&cd_page->unfold_ns);
+  return start && now >= start && now - start < window;
+}
+
+// During the panel transition avoid a burst of widget exits and relaunches.
+// Keep the normal RAM-pressure budget and suspended-app policy independent.
+static inline int cd_unfold_limit(uint64_t now, int hidden, long pct, long floor_pct) {
+  return !hidden && pct >= floor_pct && cd_since_unfold(now, 16000000000ULL) &&
+         !cd_read(&cd_page->tight);
 }
 
 // One primary contact. A new press, cancellation or panel change invalidates both panels.
