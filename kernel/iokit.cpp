@@ -3513,6 +3513,7 @@ void* show_swaps(void*) {
       // A previous surface still on the glass must be released first.
       copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
+    cd_trace("return", swap.display, swap.id, swap.surface, copied);
     g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
     last_present_ms = frames_now_ms();
     if (asked_ns && copied) {
@@ -3683,6 +3684,9 @@ void swap_end(Swap swap) {
   swap.queued_ns = frames_now_ns();
   if (cd_page) {
     cd_tick(CD_QUEUE, swap.queued_ns);
+    cd_trace("queue", swap.display, swap.id, swap.surface, swap.queued_ns);
+    for (const auto& e : swap.waits) cd_trace("waitFor", swap.display, swap.id, e.name, e.value);
+    for (const auto& e : swap.signals) cd_trace("release", swap.display, swap.id, e.name, e.value);
     // Count only plausible presentation targets. Missing timestamps must
     // not push the previous target arbitrarily far into the future.
     if (swap.requested) {
@@ -5873,6 +5877,7 @@ void input_from_host(const hostlink::Input& in) {
         }
         if (retry || now - d->last_trace_ms >= 3000) {
           d->last_trace_ms = now;
+          cd_trace("down", panel, head, tail, g_displays->queued[panel].load());
           logf("ikernel: Duo down ms=%llu panel=%d hinge=%d on=%d ready=%d head=%u tail=%u queued=%u returned=%u",
                (unsigned long long)now, panel, g_displays->hinged.load(), int(g_displays->on[panel].load()),
                int(d->queue && d->notify_port), head, tail, g_displays->queued[panel].load(),
@@ -7943,6 +7948,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (cd_page) {
             const uint64_t now = frames_now_ns();
             cd_tick(CD_BEGIN, now);
+            cd_trace("begin", display, oscal[0], now, 0);
             swap_pairs[display].begin(oscal[0], now);
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
@@ -8016,7 +8022,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           if (cd_page) {
             const uint64_t now = frames_now_ns();
-            swap_pairs[display].finish(swap.id, now);
+            const auto elapsed = swap_pairs[display].finish(swap.id, now);
+            cd_trace("end", display, swap.id, elapsed, now);
             swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
           }
           swap.requested = delta ? 0 : stamps[0];

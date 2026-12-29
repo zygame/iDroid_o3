@@ -1480,12 +1480,14 @@ void thread_startup_leave(ThreadHost* th) {
   __atomic_store_n(&th->in_call, nullptr, __ATOMIC_RELEASE);
 }
 
-void log_guest_frames(uint64_t fp) {
+void log_guest_frames(uint64_t fp, int tid) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && (fp & 7) == 0 && vm::range_in_guest(fp, 16); ++i) {
     uint64_t pair[2];
     if (!read_guest(fp, pair, sizeof pair)) break;
-    logf("  frame %2d %#llx", i, (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull));
+    const auto pc = (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull);
+    if (tid) logf("  thread %d frame %2d %#llx", tid, i, pc);
+    else logf("  frame %2d %#llx", i, pc);
     if (pair[0] <= fp) break;
     fp = pair[0];
   }
@@ -1988,7 +1990,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
          (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
-    log_guest_frames(m.regs[29]);
+    log_guest_frames(m.regs[29], self);
   }
   errno = saved;
 }

@@ -9,12 +9,18 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
+#include <string.h>
+#include <stdio.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313b, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313c, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -27,6 +33,16 @@ struct CdBucket {
   uint64_t stalls[4], longest, overlap;
   uint64_t depth[4], untimed;
 };
+// Diagnostic build. Keep the history before the first stall even if the
+// display recovers. Names are fixed ASCII tags, never guest strings.
+enum { CD_ROWS = 8192 };
+struct CdRow {
+  uint64_t seq, ns, thread, tag, a, b, c, d;
+};
+struct CdHistory {
+  uint64_t next;
+  struct CdRow rows[CD_ROWS];
+};
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
   // Mode requests include no-op changes. Count boundaries even if a switch never finishes.
@@ -38,6 +54,9 @@ struct CdPage {
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];
   uint64_t last[CD_STAGES];
+  uint64_t dump_ns, dump_frames;
+  uint32_t dump_gen, reserved;
+  struct CdHistory history[2];
 };
 
 #ifdef __cplusplus
@@ -51,6 +70,70 @@ static struct CdPage* cd_page;
 static inline uint64_t cd_read(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void cd_write(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline void cd_add(uint64_t* p, uint64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+
+static inline uint64_t cd_clock_ns(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// Multiple processes write here. Never wait for another writer, including a
+// process killed halfway through a row. Readers skip torn or overwritten rows.
+static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  if (!cd_page) return;
+  struct CdHistory* h = &cd_page->history[__atomic_load_n(&cd_page->dump_gen, __ATOMIC_ACQUIRE) != 0];
+  uint64_t n = __atomic_add_fetch(&h->next, 1, __ATOMIC_RELAXED);
+  struct CdRow* r = &h->rows[n % CD_ROWS];
+  uint64_t prev = cd_read(&r->seq);
+  if (prev >= n || !__atomic_compare_exchange_n(&r->seq, &prev, UINT64_MAX, 0,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  uint64_t word = 0;
+  memcpy(&word, tag, strlen(tag) < 8 ? strlen(tag) : 8);
+  cd_write(&r->ns, cd_clock_ns());
+  uint64_t thread = (uint64_t)getpid() << 32;
+#ifdef SYS_gettid
+  thread |= (uint32_t)syscall(SYS_gettid);
+#endif
+  cd_write(&r->thread, thread);
+  cd_write(&r->tag, word);
+  cd_write(&r->a, a);
+  cd_write(&r->b, b);
+  cd_write(&r->c, c);
+  cd_write(&r->d, d);
+  cd_write(&r->seq, n);
+}
+
+// Only called from the foreground touch stall detector under interval_lock.
+static inline int cd_request_dump(uint64_t now, uint64_t frames) {
+  if (!cd_page || !frames) return 0;
+  const uint64_t last = cd_read(&cd_page->dump_ns);
+  if (last && (now < last + 60000000000ULL || frames == cd_read(&cd_page->dump_frames))) return 0;
+  cd_trace("stall", frames, cd_read(&cd_page->last[CD_BEGIN]), cd_read(&cd_page->last[CD_QUEUE]),
+           cd_read(&cd_page->last[CD_GLASS]));
+  cd_write(&cd_page->dump_frames, frames);
+  cd_write(&cd_page->dump_ns, now);
+  __atomic_add_fetch(&cd_page->dump_gen, 1, __ATOMIC_RELEASE);
+  return 1;
+}
+
+static inline void cd_format(const struct CdHistory* h, char* buf, size_t size) {
+  int used = snprintf(buf, size, "seq,monotonic_ns,pid,tid,event,a,b,c,d\n");
+  uint64_t end = cd_read(&h->next);
+  for (uint64_t i = end > CD_ROWS ? end - CD_ROWS : 0; i < end && used >= 0 && (size_t)used < size; ++i) {
+    const struct CdRow* r = &h->rows[(i + 1) % CD_ROWS];
+    if (cd_read(&r->seq) != i + 1) continue;
+    unsigned long long ns = cd_read(&r->ns), thread = cd_read(&r->thread);
+    uint64_t tag = cd_read(&r->tag);
+    unsigned long long a = cd_read(&r->a), b = cd_read(&r->b), c = cd_read(&r->c), d = cd_read(&r->d);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (cd_read(&r->seq) != i + 1) continue;
+    int n = snprintf(buf + used, size - used, "%llu,%llu,%u,%u,%.8s,%llu,%llu,%llu,%llu\n",
+                     (unsigned long long)(i + 1), ns, (unsigned)(thread >> 32), (unsigned)thread,
+                     (const char*)&tag, a, b, c, d);
+    if (n < 0) break;
+    used += n;
+  }
+}
 
 static inline int cd_valid_trial(uint64_t trial) {
   return trial == CD_AUTO || trial == CD_BACKBOARD;
@@ -202,15 +285,16 @@ struct CdPairs {
     if (auto* b = cd_at(prev, now)) cd_record(&b->delay[CD_PAIR_GAP], now - prev);
   }
 
-  void finish(uint32_t id, uint64_t now) {
+  uint64_t finish(uint32_t id, uint64_t now) {
     Slot& s = slots[id % 32];
-    if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return 0;
     uint64_t start = s.id == id ? s.time : 0;
     if (start) s.time = 0;
     __atomic_clear(&s.busy, __ATOMIC_RELEASE);
-    if (!start || now < start) return;
+    if (!start || now < start) return 0;
     cd_write(&last_end, now);
     if (auto* b = cd_at(start, now)) cd_record(&b->delay[CD_PAIR_WALL], now - start);
+    return now - start;
   }
 };
 

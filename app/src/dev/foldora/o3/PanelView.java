@@ -2511,6 +2511,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!duoRecovery.stalled(SystemClock.uptimeMillis(), frames)) return;
         android.util.Log.w("iDroidDisplay", "Duo stalled frames=" + frames + " ms=" + System.nanoTime()/1000000
                 + (DisplayLink.LOADED ? DisplayLink.frameSummary() : ""));
+        if (DisplayLink.LOADED) DisplayLink.stallDump(frames);
         link.resyncDuoInput();
     }
 

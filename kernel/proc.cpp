@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <linux/futex.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1365,6 +1366,26 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   return request.error;
 }
 
+// Each guest signals itself, never a PID read from a potentially stale log.
+// A process-shared futex keeps this independent of the compositor and PID 1.
+static void* duo_dump_main(void*) {
+  pthread_setname_np(pthread_self(), "duo-dump");
+  auto* gen = &cd_page->dump_gen;
+  uint32_t seen = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (syscall(SYS_futex, gen, FUTEX_WAIT, seen, nullptr, nullptr, 0) < 0 &&
+        errno != EAGAIN && errno != EINTR) return nullptr;
+    uint32_t current = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
+    if (seen == current) continue;
+    seen = current;
+    const int rc = ::kill(getpid(), kDumpSignal);
+    const int error = rc ? errno : 0;
+    cd_trace("dump", seen, error, 0, 0);
+    logf("ikernel: Duo dump gen=%u host=%d requested_ms=%llu error=%d", seen, getpid(),
+         (unsigned long long)(cd_read(&cd_page->dump_ns) / 1000000), error);
+  }
+}
+
 static void* resume_warm_main(void*) {
   pthread_setname_np(pthread_self(), "resume-warm");
   (void)setpriority(PRIO_PROCESS, 0, 2);
@@ -1829,9 +1850,22 @@ static void clear_assumed_identity();
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
-                               (!strcmp(resolved, "/usr/libexec/backboardd") ||
-                                !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"));
+  const bool backboard = !strcmp(resolved, "/usr/libexec/backboardd") ||
+                         !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
+  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && backboard;
+  if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    static std::atomic<pid_t> watcher{0};
+    const pid_t me = getpid();
+    if (watcher.exchange(me) != me) {
+      pthread_t thread;
+      if (int err = create_host_thread(&thread, nullptr, duo_dump_main, nullptr)) {
+        logf("ikernel: Duo dump watcher failed error=%d", err);
+        watcher.store(0);
+      } else {
+        pthread_detach(thread);
+      }
+    }
+  }
   if (home_cores::until && home_cores::needs_watcher(boost_backboard ||
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     auto* placement = new home_cores::Placement;
@@ -2767,7 +2801,11 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
   const bool tight = cd_tight(total, avail, was);
   cd_write(&cd_page->tight, tight);
   static int64_t last;
-  if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  static uint64_t last_dump;
+  const uint64_t dump = cd_read(&cd_page->dump_ns);
+  const bool recent = dump && (uint64_t)now >= dump && (uint64_t)now - dump < 12000000000ULL;
+  if (dump == last_dump && !recent && tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  last_dump = dump;
   last = now;
   long in = -1, out = -1, some = -1, full = -1;
   char line[320];
@@ -2820,6 +2858,9 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
       fclose(f);
     }
   }
+  cd_trace("mem", avail, swap > 0 && free_swap >= 0 ? swap - free_swap : 0, tight, now);
+  for (const auto& task : tasks)
+    if (task.pid > 0) cd_trace("task", task.pid, task.rss, task.swapped, task.major);
   logf("ikernel: Duo mem ms=%lld avail_kb=%ld swap_kb=%ld io_pages=%ld/%ld psi_us=%ld/%ld tight=%d "
        "pid/rss_kb/swap_kb/majflt gpu=%d/%ld/%ld/%ld sb=%d/%ld/%ld/%ld bb=%d/%ld/%ld/%ld",
        (long long)(now / 1000000), avail, swap > 0 && free_swap >= 0 ? swap - free_swap : -1L,

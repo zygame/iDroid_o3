@@ -23,6 +23,7 @@
 #include <sched.h>
 #include <jni.h>
 #include <linux/sync_file.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -640,7 +641,10 @@ static void note_motion(int64_t now, int kind) {
 static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_lock(&interval_lock);
   if (generation != s->generation) *s = (struct Intervals){.generation = generation};
-  if (ns > 0) cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
+  if (ns > 0) {
+    cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
+    cd_trace(s == &applied ? "submit" : "glass", generation, ns, s->last, 0);
+  }
   if (ns <= 0) ++s->missing;
   else if (ns > s->last) {
     int64_t delta = ns - s->last;
@@ -711,8 +715,9 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
     if (name) {
       int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
       if (fd >= 0) {
-        struct CdPage initial = {.magic = CD_MAGIC, .trial = (uint64_t)trial};
-        if (write(fd, &initial, sizeof initial) == (ssize_t)sizeof initial) next = cd_map(name);
+        const uint64_t initial[] = {CD_MAGIC, (uint64_t)trial};
+        if (!ftruncate(fd, sizeof(struct CdPage)) &&
+            write(fd, initial, sizeof initial) == (ssize_t)sizeof initial) next = cd_map(name);
         close(fd);
       }
       (*env)->ReleaseStringUTFChars(env, path, name);
@@ -728,6 +733,36 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
   pthread_mutex_unlock(&interval_lock);
   if (old) munmap(old, sizeof *old);
   return next != NULL;
+}
+
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_stallDump(JNIEnv* env, jclass cls, jlong frames) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&interval_lock);
+  if (cd_request_dump(mono_ns(), frames))
+    syscall(SYS_futex, &cd_page->dump_gen, FUTEX_WAKE, 2, NULL, NULL, 0);
+  pthread_mutex_unlock(&interval_lock);
+}
+
+// Map separately on the export worker so formatting never holds the frame
+// lock and logs can still be collected after the Android process has exited.
+JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_duoTrace(JNIEnv* env, jclass cls, jstring path, jint bank) {
+  (void)cls;
+  if (!path || bank < 0 || bank > 1) return NULL;
+  const char* name = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!name) return NULL;
+  struct CdPage* page = cd_map(name);
+  (*env)->ReleaseStringUTFChars(env, path, name);
+  if (!page) return NULL;
+  char* buf = malloc(CD_ROWS * 192 + 128);
+  jstring result = NULL;
+  if (buf && cd_read(&page->history[bank].next)) {
+    cd_format(&page->history[bank], buf, CD_ROWS * 192 + 128);
+    result = (*env)->NewStringUTF(env, buf);
+  }
+  free(buf);
+  munmap(page, sizeof *page);
+  return result;
 }
 
 JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv* env, jclass cls) {
