@@ -3096,6 +3096,13 @@ bool shows(int display) {
       if (display != hinged) return false;
       g_displays->fresh[display].store(false);
     } else if (hinged >= 0) {
+      // Ignore inner transition pictures while the just-selected cover
+      // briefly cycles power. Retain the normal fallback after the grace.
+      if (hinged == 0 && display == 1 && g_displays->shown.load() == 0 &&
+          cd_cover_grace(frames_now_ns())) {
+        cd_panel("cover", display, hinged, 0, 0);
+        return false;
+      }
       // The hinge's display off: iOS is on this one, whatever the hinge says.
       g_displays->fresh[display].store(false);
     } else if (!g_displays->fresh[display].exchange(false)) {
@@ -8055,11 +8062,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             cd_tick(CD_BEGIN, now);
             if (display == g_displays->shown.load()) cd_tap_begin(display, now);
             cd_trace("begin", display, oscal[0], now, 0);
-            swap_pairs[display].begin(oscal[0], now);
+            swap_pairs[display].begin(oscal[0], now, gettid());
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
+          const uint64_t entered = cd_page ? frames_now_ns() : 0;
           cd_trace("endEnter", display, inband.size(), 0, 0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
@@ -8132,7 +8140,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           if (cd_page) {
             const uint64_t now = frames_now_ns();
-            const auto elapsed = swap_pairs[display].finish(swap.id, now);
+            const auto elapsed = swap_pairs[display].finish(swap.id, now, entered);
             cd_trace("end", display, swap.id, elapsed, now);
             if (elapsed >= 100000000ULL)
               cd_panel("slowSwap", display, swap.id, elapsed, now);

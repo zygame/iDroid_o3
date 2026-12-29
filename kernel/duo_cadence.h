@@ -20,7 +20,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443141, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443142, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -64,7 +64,7 @@ struct CdPage {
   uint64_t inner_no_ids, inner_filtered;
   uint64_t dump_ns, dump_frames, swap_tid;
   uint32_t dump_gen, reserved;
-  uint64_t opening_ns;
+  uint64_t opening_ns, closed_ns;
   uint64_t inner_size;  // width in high word, height in low word
   struct CdHistory history[3];
 };
@@ -236,6 +236,20 @@ static inline int cd_interactive(void) {
          cd_read(&cd_page->kernel_hz) == 120;
 }
 
+// A closing transition can temporarily power off the cover after its first
+// frame. Give subsequent swaps a bounded grace period, without sleeping.
+static inline int cd_cover_grace(uint64_t now) {
+  if (!cd_interactive()) return 0;
+  const uint64_t closed = cd_read(&cd_page->closed_ns);
+  return closed && now >= closed && now - closed < 1000000000ULL;
+}
+
+// A previous panel's present fence may arrive after newer frames.
+// Preserve the completion, but report an unknown time to the host.
+static inline int64_t cd_glass_time(int64_t stamp, int64_t last, uint32_t gen, uint32_t prior) {
+  return gen == prior && stamp > 0 && stamp < last ? 0 : stamp;
+}
+
 static inline int cd_since_unfold(uint64_t now, uint64_t window) {
   if (!cd_interactive()) return 0;
   const uint64_t start = cd_read(&cd_page->unfold_ns);
@@ -263,6 +277,7 @@ static inline void cd_tap_lift(int display, uint64_t ns) {
   cd_write(&tap->lift, ns);
   cd_write(&tap->pending, ns);
   cd_add(&tap->count, 1);
+  cd_panel("tapLift", display, ns, cd_read(&cd_page->last[CD_BEGIN]), cd_read(&cd_page->last[CD_GLASS]));
 }
 
 static inline int cd_tap_pace(int display, uint64_t queued, uint64_t now) {
@@ -277,6 +292,7 @@ static inline void cd_tap_begin(int display, uint64_t now) {
   uint64_t lift = cd_read(&tap->pending);
   if (!lift || now < lift || !__atomic_compare_exchange_n(&tap->pending, &lift, 0, 0,
                                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+  cd_panel("tapBegin", display, lift, now, now - lift);
   if (now - lift > 1000000000) return;  // no frame during the interaction
   cd_add(&tap->samples, 1);
   cd_add(&tap->total_ns, now - lift);
@@ -351,27 +367,31 @@ static inline void cd_delay(int stage, uint64_t start, uint64_t end) {
 // Process-local, one ring per display. A thread handoff is common. Drop a
 // colliding sample rather than blocking the compositor or mixing CPU clocks.
 struct CdPairs {
-  struct Slot { uint64_t time = 0; uint32_t id = 0; bool busy = false; };
+  struct Slot { uint64_t time = 0; uint32_t id = 0, worker = 0; bool busy = false; };
   Slot slots[32]{};
   uint64_t last_end = 0;
 
-  void begin(uint32_t id, uint64_t now) {
+  void begin(uint32_t id, uint64_t now, uint32_t worker = 0) {
     Slot& s = slots[id % 32];
     if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return;
     s.id = id;
     s.time = now;
+    s.worker = worker;
     __atomic_clear(&s.busy, __ATOMIC_RELEASE);
     uint64_t prev = __atomic_exchange_n(&last_end, 0, __ATOMIC_ACQ_REL);
     if (auto* b = cd_at(prev, now)) cd_record(&b->delay[CD_PAIR_GAP], now - prev);
   }
 
-  uint64_t finish(uint32_t id, uint64_t now) {
+  uint64_t finish(uint32_t id, uint64_t now, uint64_t entered = 0) {
     Slot& s = slots[id % 32];
     if (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) return 0;
     uint64_t start = s.id == id ? s.time : 0;
+    const uint32_t worker = s.worker;
     if (start) s.time = 0;
     __atomic_clear(&s.busy, __ATOMIC_RELEASE);
     if (!start || now < start) return 0;
+    if (now - start >= 100000000ULL && entered >= start && entered <= now)
+      cd_panel("swapPart", id, worker, entered - start, now - entered);
     cd_write(&last_end, now);
     if (auto* b = cd_at(start, now)) cd_record(&b->delay[CD_PAIR_WALL], now - start);
     return now - start;

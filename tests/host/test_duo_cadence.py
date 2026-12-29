@@ -175,6 +175,15 @@ int main(int argc, char** argv) {
   for (int n=0; n<CD_ROWS; ++n) cd_trace("begin", 1, n, 0, 0);
   cd_format(&cd_page->history[2], csv, sizeof csv);
   assert(strstr(csv, ",panel,1,2,3,4") && strstr(csv, ",glass,5,6,7,8") && !strstr(csv, ",begin,"));
+  assert(cd_glass_time(10, 20, 1, 1) == 0);
+  assert(cd_glass_time(10, 20, 2, 1) == 10);
+  assert(cd_glass_time(20, 20, 1, 1) == 20);
+  assert(cd_glass_time(21, 20, 1, 1) == 21);
+  CdPairs slow;
+  slow.begin(51, 1000000000, 123);
+  assert(slow.finish(51, 1200000000, 1190000000) == 200000000);
+  cd_format(&cd_page->history[2], csv, sizeof csv);
+  assert(strstr(csv, ",swapPart,51,123,190000000,10000000"));
   CdPairs pairs;
   pairs.begin(1,71000000);
   pairs.begin(33,72000000);

@@ -72,6 +72,15 @@ int main() {
   target = 0;
   on_panel_change(3, 1, start + 2);
   assert(!page.unfold_ns && !cd_unfold_limit(start + 3, 0, 20, 12));
+  assert(!cd_cover_grace(start + 1));
+  assert(cd_cover_grace(start + 2 + 711000000));
+  assert(!cd_cover_grace(start + 2 + 1000000000));
+  page.capped = 1;
+  assert(!cd_cover_grace(start + 3));
+  page.capped = 0;
+  on_panel_change(1, 2, start + 4);
+  assert(!cd_cover_grace(start + 5));
+  on_panel_change(2, 1, start + 6);
   assert(!register_panel_worker(seen, 1, target));
   assert(register_panel_worker(seen, 0, target));
   end();
@@ -140,6 +149,12 @@ int main() {
   touch(0, 1000000); touch(2, 281000000); // exact 280 ms tap counts
   assert(tap.count == 5 && tap.pending == 281000000);
   page.inner = 1;
+  end();
+  touch(0, 100000000);
+  assert(remaining(deadline, now_ms()) > kPressMs && remaining(deadline, now_ms()) <= kInnerPressMs);
+  extend(kTapMs);
+  touch(0, 100000001);
+  assert(remaining(deadline, now_ms()) > kInnerPressMs);
   lift();
   assert(page.taps[1].pending && !tap.pending);
   touch(0, 300000000);

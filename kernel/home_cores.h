@@ -21,6 +21,7 @@ namespace idroid::home_cores {
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
 constexpr uint32_t kPressMs = 160;
+constexpr uint32_t kInnerPressMs = 280;
 constexpr uint32_t kSwipeMs = 240;
 constexpr uint32_t kTapMs = 600;
 constexpr uint32_t kMaxWindowMs = kTapMs;
@@ -110,6 +111,7 @@ inline void unfold_boost(unsigned stage) {
 inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
   if (!cd_page || !previous || (previous == 1) == (next == 1)) return;
   cd_write(&cd_page->opening_ns, 0);
+  cd_write(&cd_page->closed_ns, next == 1 && cd_interactive() ? now : 0);
   const bool opening = previous == 1;
   cd_write(&cd_page->unfold_ns, opening && cd_interactive() ? now : 0);
   if (opening) cd_add(&cd_page->unfolds, 1);
@@ -134,6 +136,7 @@ inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
   static Swipe primary{};
   if (continuous_drag && (phase == 0 || touch_cancels(phase))) cd_clear_tap();
   auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
+  const bool inner_press = continuous_drag && phase == 0 && cd_interactive() && cd_read(&cd_page->inner);
   if (continuous_drag && phase == 0 && cd_interactive()) duration = kPressMs;
   // A short tap can launch a scene well after the ordinary 80 ms placement ends.
   // Share the bounded window without counting the tap as a fling.
@@ -142,7 +145,9 @@ inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
     if (cd_interactive()) duration = kTapMs;
     cd_tap_lift(cd_read(&cd_page->inner) != 0, ns);
   }
-  if (touch_starts(phase)) begin(duration);
+  // Cover the whole tap dwell and keep an existing launch/unfold boost.
+  if (inner_press) extend(kInnerPressMs);
+  else if (touch_starts(phase)) begin(duration);
   else if (touch_cancels(phase)) end();
   else if (continuous_drag && renew_drag(phase, remaining(until->load(), now_ms()))) begin(kLimitMs);
 }

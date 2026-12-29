@@ -924,6 +924,13 @@ static void* glass_main(void* arg) {
       if (!signal) ready = 0;
       else if (signal > ready) ready = signal;
     }
+    if (atomic_load(&cadence_active) && glass_ns > 0 &&
+        !cd_glass_time(glass_ns, last, frame.generation, generation)) {
+      pthread_mutex_lock(&interval_lock);
+      cd_panel("oldGlass", frame.seq, glass_ns, last, frame.generation);
+      pthread_mutex_unlock(&interval_lock);
+      glass_ns = 0;
+    }
     // With no time of the panel's, the frame was shown all the same: the host says so with none.
     int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
     if (lead_ns > 100000000LL) lead_ns = 0;
