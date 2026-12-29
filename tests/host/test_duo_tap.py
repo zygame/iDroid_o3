@@ -32,12 +32,16 @@ int main() {
   continuous_drag = true;
   auto touch = [](int phase, uint64_t ns, float x=.5f) { on_touch_phase(phase, x, .5f, ns); };
   auto lift = [&] { touch(0, 100000000); touch(2, 206000000); };
-  lift();
-  assert(remaining(deadline.load(), now_ms()) > kLimitMs);
+  touch(0, 100000000);
+  assert(remaining(deadline.load(), now_ms()) > kLimitMs &&
+         remaining(deadline.load(), now_ms()) <= kPressMs);
+  touch(2, 206000000);
+  assert(remaining(deadline.load(), now_ms()) > kSwipeMs &&
+         remaining(deadline.load(), now_ms()) <= kTapMs);
   assert(!cd_tap_pace(0, 205999999, 206000000));
   assert(!cd_tap_pace(1, 206000000, 206000000));
-  assert(cd_tap_pace(0, 206000000, 445999999));
-  assert(!cd_tap_pace(0, 206000000, 446000000));
+  assert(cd_tap_pace(0, 206000000, 655999999));
+  assert(!cd_tap_pace(0, 206000000, 656000000));
   cd_tap_begin(1, 209000000);
   cd_tap_begin(0, 205999999);
   cd_tap_begin(0, 444000000);
@@ -57,11 +61,13 @@ int main() {
   page.kernel_hz = 60;
   lift();
   page.kernel_hz = 120;
-  touch(0, 1); touch(2, 200000002); // long press
+  touch(0, 1); touch(2, 280000002); // long press past kTapDwellNs
   touch(0, 9); touch(2, 8); // bad timestamp
   touch(0, 1); touch(2, 100, .7f); // lift outside slop, no MOVE
   touch(0, 1); touch(1, 20, .8f); touch(2, 100); // return to origin
   assert(tap.count == 4 && !tap.pending);
+  touch(0, 1000000); touch(2, 281000000); // exact 280 ms tap counts
+  assert(tap.count == 5 && tap.pending == 281000000);
   page.inner = 1;
   lift();
   assert(page.taps[1].pending && !tap.pending);

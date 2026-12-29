@@ -297,11 +297,45 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
     const int64_t now = seams_.now();
-    if (last_report_at_ < 0 || now - last_report_at_ <= kIdleGapNs) return;
+    const bool idle_gap = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
+    const bool sparse_idle = sparse_since_ >= 0 && last_report_at_ >= 0 &&
+                             last_report_at_ - sparse_since_ > kIdleGapNs;
+    if (!idle_gap && !sparse_idle) return;
     if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
     if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
     resume_notified_at_ = now;
+  }
+
+  // Signals PowerHAL before touch processing (kind 1 = press) or right at short-tap lift
+  // (kind 2 = tap) so CPU/GPU clocks ramp before the first compositor swap arrives, and keeps
+  // a bounded floor across short early zoom frames so headroom does not collapse mid-launch.
+  void notify_interaction(uint32_t kind, uint32_t duration_ms) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || threads_at_ < 0 || (!session_ && !guest_session_) || (kind != 1 && kind != 2))
+      return;
+    const int64_t now = seams_.now();
+    const int64_t cooldown = (kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs;
+    int64_t& last = (kind == 1) ? last_press_boost_at_ : last_tap_boost_at_;
+    if (last >= 0 && now >= last && now - last < cooldown) return;
+    last = now;
+    const uint32_t clamped_ms = duration_ms < 80 ? 80 : (duration_ms > 600 ? 600 : duration_ms);
+    const int64_t floor_until = now + static_cast<int64_t>(clamped_ms) * 1000000LL;
+    if (floor_until > interaction_floor_until_) interaction_floor_until_ = floor_until;
+    const int64_t boost_target = guest_target_ns_     ? guest_target_ns_
+                                 : target_ns_         ? target_ns_
+                                 : initial_target_ns_ ? initial_target_ns_
+                                                      : kSecondNs / 60;
+    const int64_t boost_ns = boost_target * 2;
+    const char* debug_name = (kind == 2) ? "idroid-tap" : "idroid-touch";
+    if (seams_.notify_workload_increase) {
+      if (session_) seams_.notify_workload_increase(session_, true, true, debug_name);
+      if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, debug_name);
+      resume_notified_at_ = now;
+    }
+    if (session_) seams_.report(session_, boost_ns);
+    if (guest_session_ && seams_.report(guest_session_, boost_ns) && seams_.guest_runtime)
+      ++guest_errors_;
   }
 
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
@@ -398,6 +432,14 @@ class FrameHint {
         guest_ns = std::max(guest_ns, effective_target * 2);
       }
     }
+    if (interaction_floor_until_ > 0) {
+      if (now >= interaction_floor_until_) {
+        interaction_floor_until_ = 0;
+      } else {
+        reported_ns = std::max(reported_ns, effective_target + effective_target / 2);
+        guest_ns = std::max(guest_ns, effective_target * 2);
+      }
+    }
     send(session_, reported_ns);
     if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
@@ -418,7 +460,11 @@ class FrameHint {
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
-      if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
+      if (it->comm == comm && (it->compositor || !compositor)) {
+        if (!launch || compositor || is_shell_guest(comm)) return;
+        guests_.erase(it);
+        break;
+      }
       if (seams_.guest_runtime) guest_work_.forget(tid);
       guests_.erase(it);
       break;
@@ -471,6 +517,8 @@ class FrameHint {
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr int64_t kLaunchBoostCooldownNs = 100000000;
+  static constexpr int64_t kPressBoostCooldownNs = 80000000;
+  static constexpr int64_t kTapBoostCooldownNs = 25000000;
   // Bridge the initial 50 ms GuestWork scan + one frame pair so short compositor swaps
   // during SpringBoard's zoom animation do not immediately pull ADPF headroom back down.
   static constexpr int64_t kLaunchFloorNs = 100000000;
@@ -1167,6 +1215,9 @@ class FrameHint {
   int64_t last_launch_boost_at_ = -1;
   int64_t launch_floor_until_ = 0;
   int32_t launch_tid_ = 0;
+  int64_t last_press_boost_at_ = -1;
+  int64_t last_tap_boost_at_ = -1;
+  int64_t interaction_floor_until_ = 0;
   std::vector<int32_t> all_;   // this process's, as last read
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;

@@ -29,6 +29,8 @@ namespace idroid::launch_boost {
 
 constexpr int64_t kLimitMs = 1500;
 constexpr int64_t kLimitNs = kLimitMs * 1000000LL;
+constexpr int64_t kWarmLimitMs = 800;
+constexpr int64_t kWarmLimitNs = kWarmLimitMs * 1000000LL;
 
 struct Seams {
   int64_t (*now_ns)() = nullptr;

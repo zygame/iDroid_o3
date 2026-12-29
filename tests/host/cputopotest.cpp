@@ -12,6 +12,9 @@
 
 namespace idroid {
 void logf(const char*, ...) {}
+namespace shm {
+void futex_wake_all(std::atomic<uint32_t>*) {}
+}  // namespace shm
 }  // namespace idroid
 
 namespace cpu_topo = idroid::cpu_topo;
@@ -50,6 +53,44 @@ int main() {
     check(!home_cores::needs_watcher(false) && !state.enabled, "exec of a different image disables placement");
     check(!home_cores::needs_watcher(true) && state.enabled, "reuse the watcher on exec");
     check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
+    home_cores::owner = nullptr;
+  }
+  {
+    std::atomic<uint32_t> deadline{0};
+    home_cores::until = &deadline;
+    home_cores::continuous_drag = true;
+    home_cores::extend(home_cores::kTapMs);
+    check(home_cores::remaining(deadline.load(), home_cores::now_ms()) > home_cores::kSwipeMs,
+          "home_cores::extend activates expired deadline");
+    const uint32_t long_end = deadline.load();
+    home_cores::extend(home_cores::kLimitMs);
+    check(deadline.load() == long_end, "home_cores::extend never shortens a longer window");
+    home_cores::until = nullptr;
+    home_cores::continuous_drag = false;
+  }
+  {
+    home_cores::Placement state;
+    state.backboard = true;
+    home_cores::owner = &state;
+    const pid_t self_tid = gettid();
+    // Simulate a registered compositor thread distinct from main (fake main is bypassed by calling
+    // before_clone only when main != self_tid, or test direct restore/disable semantics).
+    state.compositor.store(self_tid + 1, std::memory_order_release);
+    home_cores::register_compositor_thread();
+    check(state.compositor.load() == self_tid + 1,
+          "register_compositor_thread ignores main thread");
+    check(!home_cores::needs_watcher(false) && !state.enabled && state.compositor.load() == 0,
+          "needs_watcher(false) clears compositor registration");
+    // When compositor matches calling thread in a forked/worker thread, before_clone locks it.
+    std::atomic<bool> comp_locked{false};
+    std::thread worker([&] {
+      state.enabled = true;
+      home_cores::register_compositor_thread();
+      comp_locked.store(state.compositor.load() == gettid() && home_cores::before_clone().owns_lock());
+    });
+    worker.join();
+    check(comp_locked.load(), "compositor thread registers and serializes clone under placement lock");
+    state.restore();
     home_cores::owner = nullptr;
   }
   {
@@ -225,7 +266,7 @@ int main() {
     };
     check(lift(.7f, 40000000) == 240 && lift(.51f, 1) == 80 && lift(.7f, 40000001) == 80 &&
               lift(.7f, 1, 3) == 80 && swipe.window(2, .7f, .5f, 103) == 80 &&
-              home_cores::remaining(239, UINT32_MAX) == 240 && !home_cores::remaining(242, 1),
+              home_cores::remaining(599, UINT32_MAX) == 600 && !home_cores::remaining(602, 1),
           "only a recent substantial swipe gets the bounded post-lift window");
     check(home_cores::renew_drag(1, 0) && home_cores::renew_drag(1, 40) &&
               !home_cores::renew_drag(1, 41) && !home_cores::renew_drag(3, 0),

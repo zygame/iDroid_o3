@@ -14,7 +14,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313c, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313d, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -43,6 +43,7 @@ struct CdPage {
   uint64_t last[CD_STAGES];
   struct CdTap taps[2];
   uint64_t hidden_pace_skips, stale_copies_skipped;
+  uint64_t compositor_placements, tap_boosts, warm_resumes;
 };
 
 #ifdef __cplusplus
@@ -82,6 +83,19 @@ static inline struct CdPage* cd_map(const char* path) {
 static inline int cd_tight(long total, long available, int previous) {
   if (total <= 0 || available < 0 || available > total) return 0;
   return (double)available / total < (previous ? 0.16 : 0.12);
+}
+
+// Detect heavy ZRAM swap pressure even when kswapd keeps MemAvailable above 12%.
+static inline int cd_tight_swap(long total, long available, long swap_total, long swap_free,
+                                int previous) {
+  if (cd_tight(total, available, previous)) return 1;
+  if (total <= 0 || available < 0 || available > total || swap_total <= 0 || swap_free < 0 ||
+      swap_free > swap_total)
+    return 0;
+  const double avail_ratio = (double)available / total;
+  const double swap_ratio = (double)(swap_total - swap_free) / total;
+  if (previous) return avail_ratio < 0.24 && swap_ratio >= 0.35;
+  return avail_ratio < 0.20 && swap_ratio >= 0.40;
 }
 
 static inline int cd_rate(int hz) {
@@ -149,7 +163,7 @@ static inline void cd_tap_lift(int display, uint64_t ns) {
 static inline int cd_tap_pace(int display, uint64_t queued, uint64_t now) {
   if (!cd_interactive()) return 0;
   uint64_t lift = cd_read(&cd_page->taps[display].lift);
-  return lift && queued >= lift && now >= queued && now - lift < 240000000;
+  return lift && queued >= lift && now >= queued && now - lift < 450000000;
 }
 
 // This is the next visible SwapBegin, which may still belong to a previous animation.

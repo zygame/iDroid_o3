@@ -158,6 +158,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     readahead::reset_launch_window();
     g_reaper.store(kIdle, std::memory_order_relaxed);
     g_frame_thread_sent = false;
+    arm_task_hold_resumed(nullptr);
   }
   gpu::after_fork(child == 0);
   if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
@@ -228,6 +229,7 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
+  bool app_boostable;             // foreground .app eligible for launch/warm-resume boost
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
@@ -1224,6 +1226,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
       ++me.argc;
     }
     // Here, for pid_suspend may already hold this process, and sets this under the same lock.
+    me.app_boostable = false;
     set_oom_score_adj(getpid(), stored, me.hold.held);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
@@ -1397,6 +1400,11 @@ static void* resume_warm_main(void*) {
   return nullptr;
 }
 
+static void on_warm_resume() {
+  launch_boost::begin_with(cpu_topo::info(), launch_boost::kWarmLimitNs);
+  (void)gpu::frame_thread(false, true);
+}
+
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
   // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
@@ -1501,6 +1509,7 @@ static void clear_assumed_identity();
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
   launch_boost::end();
   g_frame_thread_sent = false;
+  arm_task_hold_resumed(nullptr);
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
   // cameracaptured's starts are counted in the shared log (LogShare): its
@@ -1888,9 +1897,16 @@ static void clear_assumed_identity();
     readahead::begin_launch_window();
     loader::start_cache_prefetch();
   }
-  if (launch_boost::should_boost(resolved, spawned_as_app())) {
+  const bool boostable = launch_boost::should_boost(resolved, spawned_as_app());
+  if (g) {
+    shm::Hold h(g->lock);
+    self().app_boostable = boostable;
+  }
+  if (boostable) {
     launch_boost::begin_with(cpu_topo::info());
+    if (home_cores::continuous_drag && cd_interactive()) home_cores::extend(home_cores::kTapMs);
     if (gpu::frame_thread(false, true)) g_frame_thread_sent = true;
+    arm_task_hold_resumed(&on_warm_resume);
   }
   idroid_enter_guest_regs(&r.x[0]);
 }
@@ -2764,7 +2780,7 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
 static void sample_duo_memory(int64_t now, long total, long avail, long swap, long free_swap) {
   if (!cd_page) return;
   const bool was = cd_read(&cd_page->tight);
-  const bool tight = cd_tight(total, avail, was);
+  const bool tight = cd_tight_swap(total, avail, swap, free_swap, was);
   cd_write(&cd_page->tight, tight);
   static int64_t last;
   if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
@@ -6152,6 +6168,8 @@ trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); 
 // one resume ends the hold (task_pidsuspend, task_pidresume).
 trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
   if (pid <= 0) return trap::Sys::fail(d::EPERM_);
+  bool warm_app = false;
+  bool was_held = false;
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(pid);
@@ -6168,12 +6186,20 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
       return trap::Sys::ok();
     }
     if (p->hold.held) {
+      warm_app = p->app_boostable;
+      was_held = true;
       set_oom_score_adj(p->host_pid, p->path, false);
       p->held_since_ns = 0;
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
-      return trap::Sys::ok();
     }
+  }
+  if (was_held) {
+    if (warm_app && home_cores::continuous_drag && cd_interactive()) {
+      home_cores::extend(home_cores::kTapMs);
+      if (cd_page) cd_add(&cd_page->warm_resumes, 1);
+    }
+    return trap::Sys::ok();
   }
   return suspend_resume(pid, false);  // a child still held by POSIX_SPAWN_START_SUSPENDED
 }

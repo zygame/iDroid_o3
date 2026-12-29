@@ -3448,6 +3448,14 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
+  {
+    const auto& topo = cpu_topo::info();
+    cpu_set_t allowed{}, fast{};
+    if (topo.p_cpus >= 4 && sched_getaffinity(0, sizeof allowed, &allowed) == 0 &&
+        home_cores::choose(topo, allowed, &fast)) {
+      (void)sched_setaffinity(0, sizeof fast, &fast);
+    }
+  }
   constexpr uint64_t kHiddenRetryIntervalMs = 100;
   std::vector<SwapEvent> on_glass[kDisplays];  // the signals of the swap on each display's glass
   bool settle = false;
@@ -8005,6 +8013,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
           frame_info_enable(display, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
+          static thread_local bool comp_thread = false;
+          if (!comp_thread) {
+            comp_thread = true;
+            home_cores::register_compositor_thread();
+          }
           static std::atomic<uint32_t> swap_id{0};
           oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
@@ -8021,6 +8034,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static thread_local bool frame_thread = false;
           if (!frame_thread) {
             frame_thread = true;
+            home_cores::register_compositor_thread();
             gpu::frame_thread(true);
           }
           if (log_on(Log::kMissing)) {

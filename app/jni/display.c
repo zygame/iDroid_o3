@@ -271,6 +271,8 @@ static void send_showing(void) {  // g_lock held
 
 static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
 static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
+static int64_t g_press_boost_sent_ns;               // last press kDisplayBoost timestamp on g_client (g_client_lock)
+static int64_t g_tap_boost_sent_ns;                 // last tap kDisplayBoost timestamp on g_client (g_client_lock)
 static int64_t g_frame_times[kDisplayFlowFrames];   // recent frame arrival timestamps (g_client_lock)
 static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
 
@@ -297,6 +299,26 @@ static void send_display_refresh_locked(void) {  // g_client_lock held
 static void send_display_refresh(void) {
   pthread_mutex_lock(&g_client_lock);
   send_display_refresh_locked();
+  pthread_mutex_unlock(&g_client_lock);
+}
+
+static void send_display_boost(uint32_t kind, uint32_t duration_ms) {
+  if (atomic_load_explicit(&cadence_capped, memory_order_relaxed)) return;
+  pthread_mutex_lock(&g_client_lock);
+  const int64_t now = mono_ns();
+  const int64_t cooldown = (kind == kDisplayBoostPress) ? 80000000LL : 25000000LL;
+  int64_t* last = (kind == kDisplayBoostPress) ? &g_press_boost_sent_ns : &g_tap_boost_sent_ns;
+  if (g_client >= 0 && (!*last || now < *last || now - *last >= cooldown)) {
+    struct DisplayPacket p = display_make_boost_packet(kind, duration_ms);
+    ssize_t sent;
+    do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
+    while (sent < 0 && errno == EINTR);
+    if (sent == (ssize_t)sizeof p) {
+      *last = now;
+    } else if (!(sent < 0 && errno == EAGAIN)) {
+      shutdown(g_client, SHUT_RDWR);
+    }
+  }
   pthread_mutex_unlock(&g_client_lock);
 }
 
@@ -774,9 +796,12 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
                 (unsigned long long)cd_read(&tap->samples), (unsigned long long)(cd_read(&tap->total_ns) / 1000),
                 (unsigned long long)cd_read(&tap->over100));
     }
-    CD_APPEND("\n  hidden_pace_skips=%llu stale_copies_skipped=%llu",
+    CD_APPEND("\n  hidden_pace_skips=%llu stale_copies_skipped=%llu compositor_placements=%llu tap_boosts=%llu warm_resumes=%llu",
               (unsigned long long)cd_read(&cd_page->hidden_pace_skips),
-              (unsigned long long)cd_read(&cd_page->stale_copies_skipped));
+              (unsigned long long)cd_read(&cd_page->stale_copies_skipped),
+              (unsigned long long)cd_read(&cd_page->compositor_placements),
+              (unsigned long long)cd_read(&cd_page->tap_boosts),
+              (unsigned long long)cd_read(&cd_page->warm_resumes));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);
@@ -1561,6 +1586,8 @@ static void serve(int fd) {
   g_client = -1;
   ++g_generation;
   g_display_sent_ns = 0;
+  g_press_boost_sent_ns = 0;
+  g_tap_boost_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
   // Wake the release worker if it holds a duplicate of this socket.
@@ -1832,7 +1859,14 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onPress(JNIEnv* env, jcla
   (void)env;
   (void)cls;
   note_motion(mono_ns(), 0);
+  send_display_boost(kDisplayBoostPress, 160);
   if (g_on_commit) press(period_ns);
+}
+
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onTap(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  send_display_boost(kDisplayBoostTap, 450);
 }
 
 JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setPacing(JNIEnv* env, jclass cls, jlong period_ns,

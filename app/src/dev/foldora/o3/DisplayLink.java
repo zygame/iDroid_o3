@@ -145,6 +145,13 @@ final class DisplayLink {
 
     private static native void onPress(long periodNanos);
 
+    static synchronized void tap(PanelView view) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        onTap();
+    }
+
+    private static native void onTap();
+
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;

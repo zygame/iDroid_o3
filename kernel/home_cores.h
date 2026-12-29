@@ -20,7 +20,11 @@ namespace idroid::home_cores {
 
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
+constexpr uint32_t kPressMs = 160;
 constexpr uint32_t kSwipeMs = 240;
+constexpr uint32_t kTapMs = 600;
+constexpr uint32_t kMaxWindowMs = kTapMs;
+constexpr uint64_t kTapDwellNs = 280000000ULL;
 
 // Only the primary Duo contact uses this, on the same path as g_fingers.
 // Coordinates are normalized. Ignore tap jitter and a lift after a pause.
@@ -44,7 +48,7 @@ struct Swipe {
     } else if (phase == 1) {
       if (!within_slop(x, y)) moved = ns;
     } else {
-      tap = phase == 2 && down && ns >= down && ns - down <= 200000000 &&
+      tap = phase == 2 && down && ns >= down && ns - down <= kTapDwellNs &&
             !moved && within_slop(x, y);
       down = 0;
       const bool fresh = moved && ns >= moved && ns - moved <= 40000000;
@@ -63,7 +67,7 @@ inline uint32_t now_ms() {
 
 inline uint32_t remaining(uint32_t end, uint32_t now) {
   const uint32_t left = end - now;  // monotonic milliseconds wrap
-  return end && left <= kSwipeMs ? left : 0;
+  return end && left <= kMaxWindowMs ? left : 0;
 }
 
 inline bool renew_drag(uint32_t phase, uint32_t left) {
@@ -76,6 +80,21 @@ inline void begin(uint32_t duration) {
   const uint32_t now = now_ms();
   const auto old = until->exchange(now + duration);
   if (!continuous_drag || !remaining(old, now)) shm::futex_wake_all(until);
+}
+
+inline void extend(uint32_t duration) {
+  if (!until || !duration) return;
+  const uint32_t now = now_ms();
+  uint32_t cur = until->load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t left = remaining(cur, now);
+    if (left >= duration) return;
+    if (until->compare_exchange_weak(cur, now + duration, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+      if (!continuous_drag || !left) shm::futex_wake_all(until);
+      return;
+    }
+  }
 }
 
 inline void end() {
@@ -94,11 +113,12 @@ inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
   static Swipe primary{};
   if (continuous_drag && (phase == 0 || touch_cancels(phase))) cd_clear_tap();
   auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
+  if (continuous_drag && phase == 0 && cd_interactive()) duration = kPressMs;
   // A short tap can launch a scene well after the ordinary 80 ms placement ends.
-  // Share the fling's hard deadline without counting the tap as a fling.
+  // Share the bounded window without counting the tap as a fling.
   if (continuous_drag && primary.tap && cd_page) {
     // Measure A as well so a control boot can be compared with E.
-    if (cd_interactive()) duration = kSwipeMs;
+    if (cd_interactive()) duration = kTapMs;
     cd_tap_lift(cd_read(&cd_page->inner) != 0, ns);
   }
   if (touch_starts(phase)) begin(duration);
@@ -117,18 +137,41 @@ struct Placement {
   const pid_t main = getpid();
   cpu_set_t saved{}, fast{};
   bool enabled = true, placed = false, backboard = false;
+  std::atomic<pid_t> compositor{0};
+  cpu_set_t comp_saved{}, comp_fast{};
+  bool comp_placed = false;
 
-  void restore() {
-    if (!placed) return;
+  static bool place_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
+    if (p || tid <= 0) return false;
+    if (sched_getaffinity(tid, sizeof s, &s) != 0 || !choose(cpu_topo::info(), s, &f)) return false;
+    p = sched_setaffinity(tid, sizeof f, &f) == 0;
+    return p;
+  }
+
+  static void restore_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
+    if (!p || tid <= 0) return;
     cpu_set_t current{};
     // Leave an intervening change of cpuset or affinity alone.
-    if ((sched_getaffinity(main, sizeof current, &current) || CPU_EQUAL(&current, &fast)) &&
-        sched_setaffinity(main, sizeof saved, &saved) != 0) {
+    const int rc = sched_getaffinity(tid, sizeof current, &current);
+    if (rc != 0 && errno == ESRCH) {
+      p = false;
+      return;
+    }
+    if ((rc != 0 || CPU_EQUAL(&current, &f)) && sched_setaffinity(tid, sizeof s, &s) != 0) {
+      if (errno == ESRCH) {
+        p = false;
+        return;
+      }
       // Do not overwrite the original mask on the next touch.
       logf("home-cores: cannot restore affinity (errno %d)", errno);
       return;
     }
-    placed = false;
+    p = false;
+  }
+
+  void restore() {
+    restore_tid(main, saved, fast, placed);
+    restore_tid(compositor.load(std::memory_order_acquire), comp_saved, comp_fast, comp_placed);
   }
 };
 
@@ -140,18 +183,50 @@ inline bool needs_watcher(bool selected) {
   if (!p || p->main != getpid()) return selected && gettid() == getpid();
   std::lock_guard guard(p->lock);
   p->enabled = selected;
-  if (!selected) p->restore();
+  if (!selected) {
+    p->restore();
+    p->compositor.store(0, std::memory_order_release);
+  }
   return false;
+}
+
+inline void register_compositor_thread() {
+  auto* p = owner.load(std::memory_order_acquire);
+  if (!p || !p->backboard || p->main != getpid()) return;
+  const pid_t me = gettid();
+  if (me == p->main || p->compositor.load(std::memory_order_acquire) == me) return;
+  std::lock_guard guard(p->lock);
+  if (!p->enabled || !p->backboard || p->main != getpid()) return;
+  const pid_t prev = p->compositor.load(std::memory_order_relaxed);
+  if (prev == me) return;
+  if (prev > 0) p->restore_tid(prev, p->comp_saved, p->comp_fast, p->comp_placed);
+  p->compositor.store(me, std::memory_order_release);
+  if (until && remaining(until->load(std::memory_order_acquire), now_ms()) &&
+      (!cd_page || !cd_read(&cd_page->capped))) {
+    if (p->place_tid(me, p->comp_saved, p->comp_fast, p->comp_placed) && cd_page) {
+      cd_add(&cd_page->compositor_placements, 1);
+    }
+  }
 }
 
 // A child inherits its creator's affinity. End the placement before cloning
 // a thread or process and keep the watcher out until creation has finished.
 inline std::unique_lock<std::mutex> before_clone() {
-  auto* p = owner.load();
-  if (!p || p->main != gettid()) return {};
-  std::unique_lock guard(p->lock);
-  p->restore();
-  return guard;
+  auto* p = owner.load(std::memory_order_acquire);
+  if (!p) return {};
+  const pid_t me = gettid();
+  if (me == p->main) {
+    std::unique_lock guard(p->lock);
+    p->restore_tid(p->main, p->saved, p->fast, p->placed);
+    return guard;
+  }
+  if (me == p->compositor.load(std::memory_order_acquire)) {
+    std::unique_lock guard(p->lock);
+    if (me == p->compositor.load(std::memory_order_relaxed))
+      p->restore_tid(me, p->comp_saved, p->comp_fast, p->comp_placed);
+    return guard;
+  }
+  return {};
 }
 
 // A drag extension can keep the placement across iterations. Cancel may
@@ -178,12 +253,15 @@ inline void* watch(void* arg) {
     }
     {
       std::lock_guard guard(p.lock);
-      if (p.enabled && !p.placed && (!p.backboard || !cd_read(&cd_page->capped)) &&
-          remaining(end, now_ms()) && until->load() == end &&
-          !sched_getaffinity(p.main, sizeof p.saved, &p.saved) &&
-          choose(cpu_topo::info(), p.saved, &p.fast)) {
-        p.placed = sched_setaffinity(p.main, sizeof p.fast, &p.fast) == 0;
-        if (p.placed && p.backboard) cd_add(&cd_page->placements, 1);
+      if (p.enabled && (!p.backboard || !cd_page || !cd_read(&cd_page->capped)) &&
+          remaining(end, now_ms()) && until->load() == end) {
+        if (!p.placed && p.place_tid(p.main, p.saved, p.fast, p.placed) && p.backboard && cd_page)
+          cd_add(&cd_page->placements, 1);
+        if (p.backboard && !p.comp_placed) {
+          const pid_t comp = p.compositor.load(std::memory_order_acquire);
+          if (comp > 0 && p.place_tid(comp, p.comp_saved, p.comp_fast, p.comp_placed) && cd_page)
+            cd_add(&cd_page->compositor_placements, 1);
+        }
       }
     }
     while (until->load() == end) {

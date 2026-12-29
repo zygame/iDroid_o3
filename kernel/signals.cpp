@@ -293,6 +293,18 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
   pthread_exit(nullptr);
 }
 
+void check_task_hold_resumed() {
+  auto fn = g_task_hold_resumed;
+  if (__builtin_expect(!fn || !g_task_hold, 1)) return;
+  const uint32_t seq = g_task_hold->seq.load(std::memory_order_acquire);
+  if (__builtin_expect(seq == g_task_hold_seen_seq.load(std::memory_order_relaxed), 1)) return;
+  if (gettid() != getpid() || task_held() || thread_ending()) return;
+  g_task_hold_seen_seq.store(seq, std::memory_order_relaxed);
+  const int saved = errno;
+  fn();
+  errno = saved;
+}
+
 // Stands still with the guest registers `uc` while the thread is suspended. Where it would
 // stand, a thread thread_terminate asked to end ends (the request is taken here, so the caller
 // can no longer take it back).
@@ -313,6 +325,7 @@ void park(ThreadHost* th, ucontext_t* uc) {
     // it stays so.
     if (load(&th->suspend_count) == 0 && !task_held() && !load(&th->terminating)) break;
   }
+  check_task_hold_resumed();
   errno = saved;
 }
 
@@ -679,6 +692,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
   if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0 || task_held(), 0)) park(th, uc);
   th->in_call = nullptr;
+  check_task_hold_resumed();
   // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
   const uint32_t work =

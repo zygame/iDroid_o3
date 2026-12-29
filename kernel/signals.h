@@ -224,6 +224,15 @@ inline bool task_held() {
 }
 // Waits out the hold; returns early in a thread that thread_terminate is ending.
 void wait_task_hold();
+// Optional main-thread callback invoked when the process resumes from a TaskHold.
+inline void (*g_task_hold_resumed)() = nullptr;
+inline std::atomic<uint32_t> g_task_hold_seen_seq{0};
+inline void arm_task_hold_resumed(void (*fn)()) {
+  g_task_hold_seen_seq.store(
+      g_task_hold ? g_task_hold->seq.load(std::memory_order_acquire) : 0,
+      std::memory_order_relaxed);
+  g_task_hold_resumed = fn;
+}
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);

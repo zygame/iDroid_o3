@@ -2388,7 +2388,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (velocity != null) velocity.recycle();
             DisplayLink.press(this, !saverOn && hasWindowFocus() ? requestedHz : 0);
             velocity = VelocityTracker.obtain();
-            scroll.down(e.getX(), e.getY(), ViewConfiguration.get(getContext()).getScaledTouchSlop());
+            scroll.down(e.getX(), e.getY(), ViewConfiguration.get(getContext()).getScaledTouchSlop(),
+                    e.getEventTime());
         } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
             endFling();
         }
@@ -2402,8 +2403,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             ViewConfiguration config = ViewConfiguration.get(getContext());
             velocity.computeCurrentVelocity(1000);
             double speed = Math.hypot(velocity.getXVelocity(), velocity.getYVelocity());
-            DisplayLink.fling(this, scroll.fling(e.getX(), e.getY(), e.getEventTime(), speed,
-                    config.getScaledMinimumFlingVelocity()));
+            boolean isFling = scroll.fling(e.getX(), e.getY(), e.getEventTime(), speed,
+                    config.getScaledMinimumFlingVelocity());
+            boolean isTap = !isFling && scroll.tap(e.getX(), e.getY(), e.getEventTime());
+            DisplayLink.fling(this, isFling);
+            if (isTap && !saverOn && hasWindowFocus()) DisplayLink.tap(this);
             velocity.recycle();
             velocity = null;
         }

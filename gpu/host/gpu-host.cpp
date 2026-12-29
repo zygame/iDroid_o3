@@ -483,6 +483,13 @@ class Host {
             static_cast<Host*>(ctx)->warm_.on_visibility(showing);
           },
           this);
+      display_out_->set_boost_callback(
+          [](void* ctx, uint32_t kind, uint32_t duration_ms) {
+            auto* h = static_cast<Host*>(ctx);
+            if (g_frame_hint) h->frame_hint_.notify_interaction(kind, duration_ms);
+            if (cd_page) cd_add(&cd_page->tap_boosts, 1);
+          },
+          this);
     }
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};

@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
             subprocess.run(['c++', '-std=c++17', '-I', ROOT, '-x', 'c++', '-', '-o', reader],
                            input=r'''
 #include "kernel/duo_cadence.h"
+#include "kernel/display_link.h"
 #include <cassert>
 int main(int argc, char** argv) {
   cd_page = cd_map(argv[1]);
@@ -142,6 +143,26 @@ int main(int argc, char** argv) {
   assert(!cd_tight(100,12,0) && cd_tight(100,11,0));
   assert(cd_tight(100,15,1) && !cd_tight(100,16,1));
   assert(!cd_tight(0,0,1) && !cd_tight(100,-1,1));
+  assert(cd_tight_swap(100, 19, 100, 60, 0));
+  assert(!cd_tight_swap(100, 20, 100, 60, 0));
+  assert(!cd_tight_swap(100, 19, 100, 61, 0));
+  assert(cd_tight_swap(100, 22, 100, 62, 1));
+  assert(!cd_tight_swap(100, 24, 100, 62, 1));
+  assert(!cd_tight_swap(100, 22, 100, 66, 1));
+  assert(cd_tight_swap(100, 11, 0, 0, 0));
+  assert(!cd_tight_swap(100, 19, 0, 0, 0));
+  assert(!cd_tight_swap(100, 19, 100, -1, 0));
+  uint32_t kind = 0, ms = 0;
+  struct DisplayPacket bp = display_make_boost_packet(kDisplayBoostTap, 450);
+  assert(display_parse_boost_packet(&bp, &kind, &ms) && kind == kDisplayBoostTap && ms == 450);
+  bp = display_make_boost_packet(kDisplayBoostPress, 0);
+  assert(display_parse_boost_packet(&bp, &kind, &ms) && kind == kDisplayBoostPress && ms == kDisplayBoostMinMs);
+  bp = display_make_boost_packet(kDisplayBoostTap, 2000);
+  assert(display_parse_boost_packet(&bp, &kind, &ms) && kind == kDisplayBoostTap && ms == kDisplayBoostMaxMs);
+  bp = display_make_boost_packet(99, 160);
+  assert(!display_parse_boost_packet(&bp, &kind, &ms));
+  bp = (struct DisplayPacket){kDisplayRefresh, kDisplayBoostTap, 160, 0, 0};
+  assert(!display_parse_boost_packet(&bp, &kind, &ms));
   CdPairs pairs;
   pairs.begin(1,71000000);
   pairs.begin(33,72000000);

@@ -119,6 +119,13 @@ class DisplayOut {
     showing_ctx_ = ctx;
   }
 
+  using BoostFn = void (*)(void* ctx, uint32_t kind, uint32_t duration_ms);
+  void set_boost_callback(BoostFn fn, void* ctx) {
+    std::lock_guard<std::mutex> hold(lock_);
+    boost_cb_ = fn;
+    boost_ctx_ = ctx;
+  }
+
   // Schedules a swap surface release on the physical display's live period when
   // Android caps it below the guest's nominal rate. Returns true if deferred;
   // returns false when the caller should signal immediately (native refresh,
@@ -721,6 +728,9 @@ class DisplayOut {
         ShowingFn notify_fn = nullptr;
         void* notify_ctx = nullptr;
         bool notify_showing = false;
+        BoostFn boost_fn = nullptr;
+        void* boost_ctx = nullptr;
+        uint32_t boost_kind = 0, boost_ms = 0;
         HeldAhb released_ahb = {};
         int released_ahb_fence = -1;
         {
@@ -800,6 +810,11 @@ class DisplayOut {
                      1e9 / static_cast<double>(active_ns));
               }
             }
+          } else if (p.magic == kDisplayBoost) {
+            if (display_parse_boost_packet(&p, &boost_kind, &boost_ms) && boost_cb_) {
+              boost_fn = boost_cb_;
+              boost_ctx = boost_ctx_;
+            }
           }
         }
         if (released_ahb.release_cb) {
@@ -807,6 +822,7 @@ class DisplayOut {
           AHardwareBuffer_release(released_ahb.buffer);
         }
         if (notify_fn) notify_fn(notify_ctx, notify_showing);
+        if (boost_fn) boost_fn(boost_ctx, boost_kind, boost_ms);
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
@@ -880,6 +896,8 @@ class DisplayOut {
   bool showing_ = false;
   ShowingFn showing_cb_ = nullptr;
   void* showing_ctx_ = nullptr;
+  BoostFn boost_cb_ = nullptr;
+  void* boost_ctx_ = nullptr;
   bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
   unsigned feedback_ = 0;
