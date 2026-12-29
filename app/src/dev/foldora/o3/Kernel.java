@@ -169,6 +169,7 @@ final class Kernel {
         File home = home(c);
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
+        BootStats.dropLegacySileo(extra);
         boolean hadArgs = !extra.isEmpty();
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra, device == Device.PHONE);
         // On Duo, the CarPlay opt-in alone is compatible with normal display and camera setup.

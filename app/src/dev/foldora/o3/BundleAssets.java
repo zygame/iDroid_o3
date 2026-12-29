@@ -52,6 +52,37 @@ final class BundleAssets {
         return install(archive, prefix, to, executableFiles, chmod, null);
     }
 
+    // A daemon without both hooks is an incomplete upgrade. Check the
+    // entire set first, then publish the daemon last so fwprep can select it.
+    static void installDaemon(File archive, File root, File stamps, boolean tv, ModeSetter chmod)
+            throws IOException {
+        String hooks = tv ? "assets/hooks-tvos/" : "assets/hooks-ios/";
+        String daemons = tv ? "assets/daemons-tv/" : "assets/daemons/";
+        File lib = new File(root, "usr/lib");
+        File exec = new File(root, "usr/libexec");
+        try (ZipFile apk = new ZipFile(archive)) {
+            String[] libraries = { "launchdhook-idroid.dylib", "SystemHook-idroid.dylib" };
+            requireEntry(apk, daemons + "idroid-daemon");
+            for (String name : libraries) requireEntry(apk, hooks + name);
+            install(archive, hooks, lib, true, chmod, stampFile(stamps, hooks, lib));
+            for (String name : libraries) verifyInstalled(apk, hooks, lib, name);
+            install(archive, daemons, exec, true, chmod, stampFile(stamps, daemons, exec));
+            verifyInstalled(apk, daemons, exec, "idroid-daemon");
+        }
+    }
+
+    private static void requireEntry(ZipFile apk, String name) throws IOException {
+        ZipEntry e = apk.getEntry(name);
+        if (e == null || e.getSize() <= 0) throw new IOException("Missing " + name);
+    }
+
+    private static void verifyInstalled(ZipFile apk, String prefix, File dir, String name) throws IOException {
+        File target = new File(dir, name);
+        if (!Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+                || target.length() != apk.getEntry(prefix + name).getSize())
+            throw new IOException("Could not install " + prefix + name);
+    }
+
     /** Returns a deterministic stamp file path outside the guest root for {@code prefix} and {@code to}. */
     static File stampFile(File stampDir, String prefix, File to) throws IOException {
         return new File(stampDir, sha256Hex(prefix + "\0" + RealPath.canonical(to)) + ".stamp");

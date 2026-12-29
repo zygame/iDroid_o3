@@ -353,6 +353,61 @@ public final class DaemonClientTest {
         }
     }
 
+    private static void testMigrationGuards() throws Exception {
+        Path home = Files.createTempDirectory("bootstrap-migration-");
+        try {
+            File root = Files.createDirectory(home.resolve("root")).toFile();
+            Path jb = root.toPath().resolve("private/var/jb");
+            Path dpkg = Files.createDirectories(jb.resolve("Library/dpkg"));
+            check(!DaemonClient.deleteLegacyBootstrap(root) && Files.exists(jb), "unknown tree protected");
+            Files.createFile(dpkg.resolve("status"));
+            check(DaemonClient.hasLegacyBootstrap(root), "1534 status-only install");
+            Path pending = Files.createFile(home.resolve(".sileo-installing"));
+            check(!DaemonClient.deleteLegacyBootstrap(root), "unfinished install protected");
+            Files.delete(pending);
+
+            Path record = root.toPath().resolve(DaemonClient.BOOTSTRAP_RECORD_REL);
+            Files.createDirectories(record.getParent());
+            Files.write(record, "<plist><dict/></plist>".getBytes(StandardCharsets.UTF_8));
+            check(!DaemonClient.deleteLegacyBootstrap(root), "invalid managed record protected");
+            Files.delete(record);
+            Files.createSymbolicLink(record, home.resolve("missing"));
+            check(!DaemonClient.deleteLegacyBootstrap(root), "dangling record protected");
+            Files.delete(record);
+            Path old = root.toPath().resolve("private/var/db/vphoned/bootstrap.json");
+            Files.createDirectories(old.getParent());
+            Files.createFile(old);
+            check(!DaemonClient.deleteLegacyBootstrap(root), "old managed record protected");
+            Files.delete(old);
+
+            Path tracker = root.toPath().resolve("private/var/idroid/jb-apps.plist");
+            Files.createDirectories(tracker.getParent());
+            Files.createFile(tracker);
+            check(DaemonClient.legacyNeedsDaemon(root), "registered apps need guest cleanup");
+            check(!DaemonClient.deleteLegacyBootstrap(root) && Files.exists(jb) && Files.exists(tracker),
+                    "offline cleanup keeps registered apps intact");
+            MockTransport mock = new MockTransport();
+            DaemonClient client = new DaemonClient(mock);
+            mock.enqueueJson(200, "{\"result\":{\"installed\":true,\"roots\":[\"/var/jb\",\"/other\"]}}");
+            check(!client.uninstallLegacy(root) && mock.requests.size() == 1, "refuse multiple roots");
+            mock.enqueueJson(200, "{\"result\":{\"installed\":true,\"roots\":[\"/var/jb\"]}}");
+            mock.enqueueJson(200, "{\"result\":{\"deleted\":true}}");
+            check(client.uninstallLegacy(root) && mock.requests.get(2).contains("\"roots\":[\"/var/jb\"]")
+                    && mock.requests.get(2).contains("\"reboot\":false"), "guest unregisters only legacy root");
+
+            String plist = "<plist><dict><key>layout</key><string>rootless</string>"
+                    + "<key>jbroot</key><string>/var/jb</string></dict></plist>";
+            Files.write(record, plist.getBytes(StandardCharsets.UTF_8));
+            check(DaemonClient.packageServices(root, true), "Rootless IOKit services enabled");
+            check(!DaemonClient.packageServices(root, false), "safe boot skips package services");
+            Files.write(record, plist.replace("rootless", "roothide").replace("/var/jb", DaemonClient.ROOTHIDE_ROOT)
+                    .getBytes(StandardCharsets.UTF_8));
+            check(!DaemonClient.packageServices(root, true), "RootHide does not scan /var/jb");
+        } finally {
+            deleteRecursive(home);
+        }
+    }
+
     private static void deleteRecursive(Path dir) throws IOException {
         if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
         if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
@@ -369,6 +424,7 @@ public final class DaemonClientTest {
         testInspectAndStatus();
         testInstallAndUninstallFlows();
         testLocalPlistAndLegacyCleanup();
+        testMigrationGuards();
         System.out.println("DaemonClient OK");
     }
 }

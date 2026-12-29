@@ -1548,7 +1548,9 @@ public final class SettingsActivity extends Activity {
         DaemonClient.BootstrapInfo effective = haveLive && bootstrapLiveReachable ? bootstrapLiveInfo : local;
         boolean completed = effective != null && effective.installed && effective.isCompleted();
         boolean hasAnyRoot = effective != null && effective.installed && !effective.roots.isEmpty();
-        boolean legacy = !completed && !hasAnyRoot && DaemonClient.hasLegacyBootstrap(root);
+        boolean legacy = !completed && (!hasAnyRoot
+                || java.util.Collections.singletonList(DaemonClient.ROOTLESS_ROOT).equals(effective.roots))
+                && DaemonClient.hasLegacyBootstrap(root);
 
         if (!haveLive) {
             probeBootstrapAsync(current, root, local);
@@ -1594,13 +1596,13 @@ public final class SettingsActivity extends Activity {
                     : R.string.settings_bootstrap_install_detail);
             row(jbGroup, getString(R.string.settings_bootstrap_install), installDetail,
                     v -> {
-                        if (DaemonClient.hasLegacyBootstrap(root)) {
+                        if (legacy && DaemonClient.hasLegacyBootstrap(root)) {
                             confirmDeleteLegacyBootstrap(current, root);
                         } else {
                             showInstallBootstrapDialog(current, root);
                         }
                     });
-            if (hasAnyRoot) {
+            if (hasAnyRoot && !legacy) {
                 row(jbGroup, getString(R.string.settings_bootstrap_uninstall),
                         getString(R.string.settings_bootstrap_uninstall_detail),
                         v -> confirmUninstallBootstrap(current, root));
@@ -2059,13 +2061,16 @@ public final class SettingsActivity extends Activity {
                             .show();
                     activeBootstrapDialog = progress;
                     new Thread(() -> {
-                        boolean deleted = DaemonClient.deleteLegacyBootstrap(root);
+                        boolean offline = DaemonClient.legacyNeedsDaemon(root) && !DaemonClient.isReachable(root);
+                        boolean deleted = !offline && DaemonClient.deleteLegacyBootstrap(root);
                         runOnUiThread(() -> {
                             bootstrapBusy = false;
                             bootstrapLiveChecked = false;
                             if (isFinishing() || isDestroyed()) return;
                             progress.dismiss();
-                            if (deleted) {
+                            if (offline) {
+                                showGuestNotRunningDialog(current);
+                            } else if (deleted) {
                                 getSharedPreferences("panel", MODE_PRIVATE).edit()
                                         .putBoolean(DaemonClient.TWEAKS_ENABLED + current.model, false).apply();
                                 render();

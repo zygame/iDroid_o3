@@ -65,12 +65,11 @@ final class GuestFiles {
             registry(c, root);
             return CameraPrep.NONE;
         }
+        boolean tvReady = true;
         if (device == Device.TV) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            copyCached(c, "assets/daemons-tv/", new File(root, "usr/libexec"));
-            deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
-            copyCached(c, "assets/hooks-tvos/", new File(root, "usr/lib"));
+            tvReady = installDaemon(c, root, true);
             tvAudio(c, root);
         } else if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
@@ -81,21 +80,23 @@ final class GuestFiles {
             timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false, null, null);
+            boolean services = device == Device.TV && DaemonClient.packageServices(root, enablePackages);
+            boolean jobsReady = tvReady && daemonJobs(c, root, services, null, null);
+            if (device == Device.TV && jobsReady) {
+                deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
+            }
             registry(c, root);
             return CameraPrep.NONE;
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
+        boolean daemonReady = installDaemon(c, root, false);
         if (device.iphone()) {
             // SpringBoard keeps previously published status bar overrides over a restart;
             // idroid-daemon republishes fresh data when cellular is enabled, and clearing
             // here ensures turning cellular off removes stale overrides.
             new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
         }
-        copyCached(c, "assets/hooks-ios/", new File(root, "usr/lib"));
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         boolean videoEncoderReady = false;
@@ -112,10 +113,12 @@ final class GuestFiles {
         appCryptex(c, root, device);
         // Package LaunchDaemons are now managed dynamically at runtime by idroid-daemon;
         // fwprep job still cleans up any legacy synthetic entries from older boots.
-        boolean jobsReady = daemonJobs(c, root, false,
+        boolean jobsReady = daemonReady && daemonJobs(c, root, DaemonClient.packageServices(root, enablePackages),
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
                 device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
-        if (!jobsReady && CarPlay.enabled(c)) {
+        if (jobsReady) {
+            deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
+        } else if (CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
             if (device == Device.DUO) duoCarPlayEncoder(c, root, false);
@@ -624,6 +627,17 @@ final class GuestFiles {
             Thread.currentThread().interrupt();
         }
         return false;
+    }
+
+    private static boolean installDaemon(Context c, File root, boolean tv) {
+        try {
+            BundleAssets.installDaemon(new File(c.getApplicationInfo().sourceDir), root,
+                    new File(c.getFilesDir(), "bundle-stamps"), tv, GuestFiles::chmod);
+            return true;
+        } catch (IOException e) {
+            Log.w(TAG, "Incomplete daemon upgrade, keeping previous jobs and binaries", e);
+            return false;
+        }
     }
 
     /** Deletes retired per-service daemon binaries now consolidated into idroid-daemon. */

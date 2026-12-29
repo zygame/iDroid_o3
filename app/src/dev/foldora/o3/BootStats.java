@@ -63,6 +63,12 @@ final class BootStats {
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
     }
 
+    // Old ikernel.args can outlive Sileo. Consume only the kernel flag:
+    // --packages is already selected by the supported, non-safe boot path.
+    static void dropLegacySileo(java.util.List<String> args) {
+        takeFlag(args, "--sileo");
+    }
+
     enum CarPlayMode { OFF, BLUETOOTH, DISPLAY }
 
     /**
