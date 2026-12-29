@@ -85,19 +85,6 @@ static inline int cd_tight(long total, long available, int previous) {
   return (double)available / total < (previous ? 0.16 : 0.12);
 }
 
-// Detect heavy ZRAM swap pressure even when kswapd keeps MemAvailable above 12%.
-static inline int cd_tight_swap(long total, long available, long swap_total, long swap_free,
-                                int previous) {
-  if (cd_tight(total, available, previous)) return 1;
-  if (total <= 0 || available < 0 || available > total || swap_total <= 0 || swap_free < 0 ||
-      swap_free > swap_total)
-    return 0;
-  const double avail_ratio = (double)available / total;
-  const double swap_ratio = (double)(swap_total - swap_free) / total;
-  if (previous) return avail_ratio < 0.24 && swap_ratio >= 0.35;
-  return avail_ratio < 0.20 && swap_ratio >= 0.40;
-}
-
 static inline int cd_rate(int hz) {
   return hz == 120 ? 0 : hz == 90 ? 1 : hz == 60 ? 2 : 3;
 }

@@ -1893,6 +1893,7 @@ static void clear_assumed_identity();
   r.pc = dyld.entry;
   r.sp = sp;
   wait_task_hold();  // pid_suspend while this process was being made
+  if (boost_backboard) (void)gpu::frame_thread(true);
   if (readahead::should_prefetch_app(resolved, spawned_as_app())) {
     readahead::begin_launch_window();
     loader::start_cache_prefetch();
@@ -2780,7 +2781,7 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
 static void sample_duo_memory(int64_t now, long total, long avail, long swap, long free_swap) {
   if (!cd_page) return;
   const bool was = cd_read(&cd_page->tight);
-  const bool tight = cd_tight_swap(total, avail, swap, free_swap, was);
+  const bool tight = cd_tight(total, avail, was);
   cd_write(&cd_page->tight, tight);
   static int64_t last;
   if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;

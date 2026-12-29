@@ -143,15 +143,6 @@ int main(int argc, char** argv) {
   assert(!cd_tight(100,12,0) && cd_tight(100,11,0));
   assert(cd_tight(100,15,1) && !cd_tight(100,16,1));
   assert(!cd_tight(0,0,1) && !cd_tight(100,-1,1));
-  assert(cd_tight_swap(100, 19, 100, 60, 0));
-  assert(!cd_tight_swap(100, 20, 100, 60, 0));
-  assert(!cd_tight_swap(100, 19, 100, 61, 0));
-  assert(cd_tight_swap(100, 22, 100, 62, 1));
-  assert(!cd_tight_swap(100, 24, 100, 62, 1));
-  assert(!cd_tight_swap(100, 22, 100, 66, 1));
-  assert(cd_tight_swap(100, 11, 0, 0, 0));
-  assert(!cd_tight_swap(100, 19, 0, 0, 0));
-  assert(!cd_tight_swap(100, 19, 100, -1, 0));
   uint32_t kind = 0, ms = 0;
   struct DisplayPacket bp = display_make_boost_packet(kDisplayBoostTap, 450);
   assert(display_parse_boost_packet(&bp, &kind, &ms) && kind == kDisplayBoostTap && ms == 450);

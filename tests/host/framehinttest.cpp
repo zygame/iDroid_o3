@@ -47,6 +47,7 @@ struct Fake {
     std::string name;
   };
   std::vector<WorkloadIncrease> workload_increases;
+  int notify_rc = 0;
   std::vector<size_t> asked;                        // each session's threads, as asked for
   std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<int64_t> made_targets;                // target passed to each create attempt
@@ -131,7 +132,7 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
 int seam_max_threads(void*) { return g->cap; }
 int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
-  return 0;
+  return g->notify_rc;
 }
 int64_t seam_preferred_rate(void*) { return g->rate; }
 
@@ -2694,6 +2695,30 @@ void test_guest_warm_resume_boost() {
         "warm resume triggers idroid-launch workload increase and boosted report");
 }
 
+void test_notify_workload_failure_logged_once() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;
+  constexpr int64_t target = (period * 3) / 4;
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.notify_rc = -1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  fake.now = 1000 * ms;
+  hint.report(1 * ms, period);
+  fake.reports.clear();
+  fake.workload_increases.clear();
+  fake.now += 100 * ms;
+  hint.notify_interaction(1, 160);
+  fake.now += 100 * ms;
+  hint.notify_interaction(2, 450);
+  check(fake.workload_increases.size() == 2 && fake.reports.size() == 2 &&
+            fake.reports[0] == target * 2 && fake.reports[1] == target * 2 &&
+            logged("notifyWorkloadIncrease(") == 1,
+        "notifyWorkloadIncrease failure logs once without dropping interaction report");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2745,6 +2770,7 @@ int main() {
   test_interaction_boost_and_floor();
   test_notify_resume_sparse_idle();
   test_guest_warm_resume_boost();
+  test_notify_workload_failure_logged_once();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

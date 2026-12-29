@@ -3559,7 +3559,7 @@ void* show_swaps(void*) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
       not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
-                                         tap || cd_short_pace(motion, swap.display));
+                                         cd_short_pace(motion, swap.display), tap);
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }

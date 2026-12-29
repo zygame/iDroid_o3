@@ -302,8 +302,8 @@ class FrameHint {
                              last_report_at_ - sparse_since_ > kIdleGapNs;
     if (!idle_gap && !sparse_idle) return;
     if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
-    if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-resume");
-    if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
+    if (session_) notify_workload_locked(session_, "idroid-resume");
+    if (guest_session_) notify_workload_locked(guest_session_, "idroid-resume");
     resume_notified_at_ = now;
   }
 
@@ -329,8 +329,8 @@ class FrameHint {
     const int64_t boost_ns = boost_target * 2;
     const char* debug_name = (kind == 2) ? "idroid-tap" : "idroid-touch";
     if (seams_.notify_workload_increase) {
-      if (session_) seams_.notify_workload_increase(session_, true, true, debug_name);
-      if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, debug_name);
+      if (session_) notify_workload_locked(session_, debug_name);
+      if (guest_session_) notify_workload_locked(guest_session_, debug_name);
       resume_notified_at_ = now;
     }
     if (session_) seams_.report(session_, boost_ns);
@@ -506,8 +506,8 @@ class FrameHint {
                                                       : kSecondNs / 60;
     const int64_t boost_ns = boost_target * 2;
     if (seams_.notify_workload_increase) {
-      seams_.notify_workload_increase(guest_session_, true, true, "idroid-launch");
-      if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-launch");
+      notify_workload_locked(guest_session_, "idroid-launch");
+      if (session_) notify_workload_locked(session_, "idroid-launch");
     }
     if (seams_.report(guest_session_, boost_ns) && seams_.guest_runtime) ++guest_errors_;
   }
@@ -653,7 +653,18 @@ class FrameHint {
       say_("the frame hint: no performance hint manager");
       return false;
     }
+    if (!seams_.notify_workload_increase)
+      say_("the frame hint: notifyWorkloadIncrease unavailable");
     return true;
+  }
+
+  void notify_workload_locked(void* session, const char* name) {
+    if (!seams_.notify_workload_increase || !session) return;
+    const int rc = seams_.notify_workload_increase(session, true, true, name);
+    if (rc != 0 && !workload_increase_logged_) {
+      workload_increase_logged_ = true;
+      say_("the frame hint: notifyWorkloadIncrease(%s) returned %d", name ? name : "", rc);
+    }
   }
 
   // An optional fallback size for a refused session.
@@ -1225,6 +1236,7 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t resume_notified_at_ = -1;
+  bool workload_increase_logged_ = false;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
