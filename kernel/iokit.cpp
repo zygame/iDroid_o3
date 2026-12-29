@@ -3102,6 +3102,7 @@ bool shows(int display) {
       return false;
     }
     g_displays->shown.store(display, std::memory_order_release);
+    cd_clear_tap();
     if (cd_page) cd_write(&cd_page->inner, display == 1);
     hostlink::power(true);
     hinge_said = hinged >= 0;
@@ -3401,6 +3402,47 @@ bool swap_replaces_frame(const Swap& swap) {
   return swap.presentable || Composer::composes(swap);
 }
 
+// Only a powered panel that agrees with the hinge is a stable target. In
+// particular, leave the first picture after a fold on the normal path.
+bool stable_panel(int display) {
+  return g_displays->shown.load() == display && g_displays->hinged.load() == display &&
+         g_displays->on[display].load();
+}
+
+// Called with the queue locked. Both entries must be pinned, ordinary GPU
+// frames. Never cross a blank, a panel boundary or a multi-layer dependency.
+bool stale_candidate(const Swap& old, const Swap& next, uint64_t now) {
+  auto simple = [](const Swap& s) {
+    return !s.blank && !s.held && s.surface && s.presentable && s.layers.size() == 1 &&
+           s.layers.front().held && s.layers.front().surface == s.surface &&
+           !Composer::composes(s) && s.waits.size() == 1 && s.signals.size() == 1;
+  };
+  return old.queued_ns && now >= old.queued_ns && now - old.queued_ns >= 50000000 &&
+         old.display == next.display && old.surface != next.surface &&
+         next.queued_ns > old.queued_ns && simple(old) && simple(next);
+}
+
+// Poll outside the queue lock. Even an already submitted render can still
+// be writing its source. Failure of either poll leaves the usual GPU swap,
+// its full timeout and its release protocol intact.
+bool retire_stale(const Swap& swap, SwapEvent replacement) {
+  if (!replacement.name) return false;
+  const auto& producer = swap.waits.front();
+  if (!gpu::event_wait(producer.name, producer.value, 0) ||
+      !gpu::event_wait(replacement.name, replacement.value, 0) ||
+      !stable_panel(swap.display) || !g_front_on_host.load() || !cd_interactive()) return false;
+  {
+    std::lock_guard hold(g_front.lock);
+    if (!g_front.id || g_front.id == swap.surface) return false;
+  }
+  const auto& release = swap.signals.front();
+  gpu::event_signal(release.name, release.value);
+  frame_info_tell(swap.display, swap.id, 0, 0);
+  g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
+  cd_add(&cd_page->stale_copies_skipped, 1);
+  return true;
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
@@ -3410,9 +3452,11 @@ void* show_swaps(void*) {
   std::vector<SwapEvent> on_glass[kDisplays];  // the signals of the swap on each display's glass
   bool settle = false;
   uint64_t last_present_ms = 0;
+  int copied_panel = -1;
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
+    SwapEvent replacement{};
     {
       std::unique_lock<std::mutex> hold(g_swaps_lock);
       while (g_swaps.empty()) {
@@ -3430,6 +3474,10 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      if (copied_panel == swap.display && cd_interactive() && !g_swaps.empty() && g_front_on_host.load() &&
+          on_glass[swap.display].empty() && stable_panel(swap.display) &&
+          stale_candidate(swap, g_swaps.front(), frames_now_ns()))
+        replacement = g_swaps.front().waits.front();
       superseded_evented =
           !g_front_on_host.load() &&
           last_present_ms != 0 &&
@@ -3446,12 +3494,14 @@ void* show_swaps(void*) {
       // glass fire.
       if (swap.display == g_displays->shown.load(std::memory_order_acquire)) {
         last_present_ms = 0;
+        copied_panel = -1;
         if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       }
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
       continue;
     }
+    if (retire_stale(swap, replacement)) continue;  // layer holds follow swap out of scope
     if (superseded_evented) {
       // A newer valid evented swap is already queued behind this one while presentation
       // is off the host display. Release any pending signals from the previous uncopied
@@ -3478,14 +3528,22 @@ void* show_swaps(void*) {
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
     uint64_t asked_ns = 0, lead_ns = 0, not_before_ns = 0;
-    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.display, swap.requested, period_ns, &lead_ns);
+    const bool hidden = cd_interactive() && stable_panel(1 - swap.display);
+    if (g_frame_pace && !composed) {
+      // No host presentation feedback is possible for the hidden panel.
+      // Keep its surface and frame-info report in present_on as usual.
+      if (hidden) cd_add(&cd_page->hidden_pace_skips, 1);
+      else asked_ns = frame_info_asked_glass(swap.display, swap.requested, period_ns, &lead_ns);
+    }
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
     CdBucket* motion = nullptr;
+    bool tap = false;
     if (cd_page && !composed && swap.display == g_displays->shown.load(std::memory_order_acquire)) {
       const uint64_t taken = frames_now_ns();
       motion = cd_at(swap.queued_ns, taken);
+      tap = cd_tap_pace(swap.display, swap.queued_ns, taken);
       if (motion) cd_record(&motion->delay[CD_QUEUE_WAIT], taken - swap.queued_ns);
     }
     if (motion && !asked_ns) cd_add(&motion->untimed, 1);
@@ -3493,7 +3551,7 @@ void* show_swaps(void*) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
       not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
-                                         cd_short_pace(motion, swap.display));
+                                         tap || cd_short_pace(motion, swap.display));
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
@@ -3507,13 +3565,20 @@ void* show_swaps(void*) {
       shown.clear();
       // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
       // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present_on(swap.display, swap.id, composed_surface);
+      if (hidden && !g_displays->on[swap.display].load() && stable_panel(1 - swap.display)) {
+        // A powered-off panel cannot supply the fallback picture. Skip the
+        // CPU scaler only after its producer waits and previous releases.
+        frame_info_tell(swap.display, swap.id, 0, 0);
+      } else if (uint32_t composed_surface = g_composer.shown(swap)) {
+        present_on(swap.display, swap.id, composed_surface);
+      }
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
       copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
     g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
+    copied_panel = copied && !composed ? swap.display : -1;
     last_present_ms = frames_now_ms();
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
@@ -3609,6 +3674,7 @@ void display_power(int d, bool on) {
     moved = want != shown;
     if (moved) {
       g_displays->shown.store(want, std::memory_order_release);
+      cd_clear_tap();
       if (cd_page) cd_write(&cd_page->inner, want == 1);
       hostlink::power(g_displays->on[want].load(std::memory_order_acquire));
     } else if (d == shown) {
@@ -4702,6 +4768,7 @@ void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
   const uint8_t hinge = duo::hinge_device_state(degrees, screen);
   if (hinge == g_state_hinge) return;
   g_state_hinge = hinge;
+  cd_clear_tap();
   // The panel the host's screen in use is (the app keeps the angle on its side): the link
   // shows it from the compositor's next picture of either display on.
   if (g_displays) g_displays->hinged.store(hinge == 1 ? 0 : 1, std::memory_order_release);
@@ -7943,6 +8010,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (cd_page) {
             const uint64_t now = frames_now_ns();
             cd_tick(CD_BEGIN, now);
+            if (display == g_displays->shown.load()) cd_tap_begin(display, now);
             swap_pairs[display].begin(oscal[0], now);
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }

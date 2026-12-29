@@ -14,7 +14,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313b, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313c, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -27,6 +27,9 @@ struct CdBucket {
   uint64_t stalls[4], longest, overlap;
   uint64_t depth[4], untimed;
 };
+struct CdTap {
+  uint64_t lift, pending, count, samples, over100, total_ns;
+};
 struct CdPage {
   uint64_t magic, trial, kernel_hz, gpu, capped;
   // Mode requests include no-op changes. Count boundaries even if a switch never finishes.
@@ -38,6 +41,8 @@ struct CdPage {
   struct CdWindow window[CD_WINDOWS];
   struct CdBucket bucket[CD_BUCKETS];
   uint64_t last[CD_STAGES];
+  struct CdTap taps[2];
+  uint64_t hidden_pace_skips, stale_copies_skipped;
 };
 
 #ifdef __cplusplus
@@ -119,11 +124,50 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
   return NULL;
 }
 
+// Only the interactive Duo trial. A cap arriving after lift also cancels short pacing.
+static inline int cd_interactive(void) {
+  return cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && !cd_read(&cd_page->capped) &&
+         cd_read(&cd_page->kernel_hz) == 120;
+}
+
+// One primary contact. A new press, cancellation or panel change invalidates both panels.
+static inline void cd_clear_tap(void) {
+  if (!cd_page) return;
+  for (int i = 0; i < 2; ++i) {
+    cd_write(&cd_page->taps[i].pending, 0);
+    cd_write(&cd_page->taps[i].lift, 0);
+  }
+}
+
+static inline void cd_tap_lift(int display, uint64_t ns) {
+  struct CdTap* tap = &cd_page->taps[display];
+  cd_write(&tap->lift, ns);
+  cd_write(&tap->pending, ns);
+  cd_add(&tap->count, 1);
+}
+
+static inline int cd_tap_pace(int display, uint64_t queued, uint64_t now) {
+  if (!cd_interactive()) return 0;
+  uint64_t lift = cd_read(&cd_page->taps[display].lift);
+  return lift && queued >= lift && now >= queued && now - lift < 240000000;
+}
+
+// This is the next visible SwapBegin, which may still belong to a previous animation.
+static inline void cd_tap_begin(int display, uint64_t now) {
+  struct CdTap* tap = &cd_page->taps[display];
+  uint64_t lift = cd_read(&tap->pending);
+  if (!lift || now < lift || !__atomic_compare_exchange_n(&tap->pending, &lift, 0, 0,
+                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+  if (now - lift > 1000000000) return;  // no frame during the interaction
+  cd_add(&tap->samples, 1);
+  cd_add(&tap->total_ns, now - lift);
+  if (now - lift > 100000000) cd_add(&tap->over100, 1);
+}
+
 // The app drops requested presentation times under a real 60 Hz cap.
 // Restrict only E on the panel and rate that the touch was recorded on.
 static inline int cd_short_pace(const struct CdBucket* motion, int display) {
-  if (!motion || !cd_page || cd_read(&cd_page->trial) != CD_BACKBOARD ||
-      cd_read(&cd_page->capped) || cd_read(&cd_page->kernel_hz) != 120) return 0;
+  if (!motion || !cd_interactive()) return 0;
   const struct CdBucket* drag = &cd_page->bucket[(display == 1 ? 2 : 0) * CD_RATES + cd_rate(120)];
   return motion == drag || motion == drag + CD_RATES;
 }

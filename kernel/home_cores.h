@@ -26,17 +26,27 @@ constexpr uint32_t kSwipeMs = 240;
 // Coordinates are normalized. Ignore tap jitter and a lift after a pause.
 struct Swipe {
   float start_x, start_y;
-  uint64_t moved;
+  uint64_t moved, down;
+  bool tap;
+
+  bool within_slop(float x, float y) const {
+    const float dx = x - start_x, dy = y - start_y;
+    return dx * dx + dy * dy < 0.02f * 0.02f;
+  }
 
   uint32_t window(uint32_t phase, float x, float y, uint64_t ns) {
+    tap = false;
     if (phase == 0) {
+      down = ns;
       start_x = x;
       start_y = y;
       moved = 0;
     } else if (phase == 1) {
-      const float dx = x - start_x, dy = y - start_y;
-      if (dx * dx + dy * dy >= 0.02f * 0.02f) moved = ns;
+      if (!within_slop(x, y)) moved = ns;
     } else {
+      tap = phase == 2 && down && ns >= down && ns - down <= 200000000 &&
+            !moved && within_slop(x, y);
+      down = 0;
       const bool fresh = moved && ns >= moved && ns - moved <= 40000000;
       moved = 0;
       if (phase == 2 && fresh) return kSwipeMs;
@@ -82,7 +92,15 @@ inline constexpr bool touch_cancels(uint32_t phase) { return phase == 3; }
 inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
   if (!until) return;
   static Swipe primary{};
-  const auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
+  if (continuous_drag && (phase == 0 || touch_cancels(phase))) cd_clear_tap();
+  auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
+  // A short tap can launch a scene well after the ordinary 80 ms placement ends.
+  // Share the fling's hard deadline without counting the tap as a fling.
+  if (continuous_drag && primary.tap && cd_page) {
+    // Measure A as well so a control boot can be compared with E.
+    if (cd_interactive()) duration = kSwipeMs;
+    cd_tap_lift(cd_read(&cd_page->inner) != 0, ns);
+  }
   if (touch_starts(phase)) begin(duration);
   else if (touch_cancels(phase)) end();
   else if (continuous_drag && renew_drag(phase, remaining(until->load(), now_ms()))) begin(kLimitMs);

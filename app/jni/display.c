@@ -767,6 +767,16 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
               (unsigned long long)cd_read(&cd_page->tight), (unsigned long long)cd_read(&cd_page->trims),
               (unsigned long long)cd_read(&cd_page->yuv_alloc[0]), (unsigned long long)cd_read(&cd_page->yuv_alloc[1]),
               (unsigned long long)cd_read(&cd_page->yuv_alloc[2]), (unsigned long long)cd_read(&cd_page->yuv_alloc[3]));
+    for (int i = 0; i < 2; ++i) {
+      const struct CdTap* tap = &cd_page->taps[i];
+      CD_APPEND("\n  panel=%s taps=%llu next_begin_count=%llu next_begin_sum_us=%llu next_begin_over100=%llu",
+                i ? "inner" : "outer", (unsigned long long)cd_read(&tap->count),
+                (unsigned long long)cd_read(&tap->samples), (unsigned long long)(cd_read(&tap->total_ns) / 1000),
+                (unsigned long long)cd_read(&tap->over100));
+    }
+    CD_APPEND("\n  hidden_pace_skips=%llu stale_copies_skipped=%llu",
+              (unsigned long long)cd_read(&cd_page->hidden_pace_skips),
+              (unsigned long long)cd_read(&cd_page->stale_copies_skipped));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);

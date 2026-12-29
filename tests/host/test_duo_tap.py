@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the production Duo touch policy and swap retirement with a controlled GPU."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class DuoTapTest(unittest.TestCase):
+    def run_cpp(self, source):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / 'check'
+            subprocess.run(['c++', '-std=gnu++20', '-O2', '-pthread', '-I', ROOT,
+                            '-x', 'c++', '-', '-o', exe], input=source, text=True, check=True)
+            subprocess.run([exe], check=True)
+
+    def test_tap(self):
+        self.run_cpp(r"""
+#include "kernel/home_cores.h"
+#include <cassert>
+namespace idroid::shm { void futex_wake_all(std::atomic<uint32_t>*) {} }
+using namespace idroid::home_cores;
+int main() {
+  CdPage page{};
+  cd_page = &page;
+  page.trial = CD_BACKBOARD;
+  page.kernel_hz = 120;
+  std::atomic<uint32_t> deadline{};
+  until = &deadline;
+  continuous_drag = true;
+  auto touch = [](int phase, uint64_t ns, float x=.5f) { on_touch_phase(phase, x, .5f, ns); };
+  auto lift = [&] { touch(0, 100000000); touch(2, 206000000); };
+  lift();
+  assert(remaining(deadline.load(), now_ms()) > kLimitMs);
+  assert(!cd_tap_pace(0, 205999999, 206000000));
+  assert(!cd_tap_pace(1, 206000000, 206000000));
+  assert(cd_tap_pace(0, 206000000, 445999999));
+  assert(!cd_tap_pace(0, 206000000, 446000000));
+  cd_tap_begin(1, 209000000);
+  cd_tap_begin(0, 205999999);
+  cd_tap_begin(0, 444000000);
+  cd_tap_begin(0, 450000000);
+  auto& tap = page.taps[0];
+  assert(tap.count == 1 && tap.samples == 1 && tap.total_ns == 238000000 && tap.over100 == 1);
+  page.capped = 1;
+  assert(!cd_tap_pace(0, 206000000, 207000000));
+  lift();
+  assert(remaining(deadline.load(), now_ms()) <= kLimitMs);
+  page.capped = 0;
+  page.trial = CD_AUTO;
+  lift();
+  assert(!cd_tap_pace(0, 206000000, 207000000));
+  assert(remaining(deadline.load(), now_ms()) <= kLimitMs);
+  page.trial = CD_BACKBOARD;
+  page.kernel_hz = 60;
+  lift();
+  page.kernel_hz = 120;
+  touch(0, 1); touch(2, 200000002); // long press
+  touch(0, 9); touch(2, 8); // bad timestamp
+  touch(0, 1); touch(2, 100, .7f); // lift outside slop, no MOVE
+  touch(0, 1); touch(1, 20, .8f); touch(2, 100); // return to origin
+  assert(tap.count == 4 && !tap.pending);
+  page.inner = 1;
+  lift();
+  assert(page.taps[1].pending && !tap.pending);
+  touch(0, 300000000);
+  assert(!page.taps[1].pending && !cd_tap_pace(1, 300000000, 300000000));
+  touch(3, 320000000);
+  assert(!deadline.load());
+  lift();
+  cd_tap_begin(1, 2000000000);
+  assert(!page.taps[1].samples && !page.taps[1].pending);
+}
+""")
+
+    def test_retirement(self):
+        src = (ROOT / 'kernel/iokit.cpp').read_text()
+        types = src[src.index('struct SwapEvent {'):src.index('constexpr uint32_t kSwapWaitMs')]
+        methods = src[src.index('bool stable_panel('):src.index('void* show_swaps(void*) {')]
+        self.run_cpp(r"""
+#include "kernel/duo_cadence.h"
+#include <atomic>
+#include <cassert>
+#include <memory>
+#include <mutex>
+#include <vector>
+""" + types + r"""
+struct Composer {
+  static bool composes(const Swap& s) { return s.layers.front().ycbcr; }
+};
+struct Panels {
+  std::atomic<int> shown{0}, hinged{0}, returned[2]{};
+  std::atomic<bool> on[2]{true, false};
+} panels, *g_displays = &panels;
+struct Front { std::mutex lock; unsigned id = 4; } g_front;
+std::atomic<bool> g_front_on_host{true};
+int reports, signals, fail;
+namespace gpu {
+bool event_wait(uint64_t name, uint64_t value, unsigned timeout) {
+  assert(timeout == 0 && name == value && (name == 1 || name == 2));
+  return name != unsigned(fail);
+}
+void event_signal(uint64_t name, uint64_t value) {
+  assert(name == 3 && value == 9);
+  ++signals;
+}
+}
+void frame_info_tell(int display, unsigned id, int, int) {
+  assert(!display && id == 8206); ++reports;
+}
+""" + methods + r"""
+int main() {
+  CdPage page{};
+  page.trial = CD_BACKBOARD;
+  page.kernel_hz = 120;
+  cd_page = &page;
+  Swap a;
+  a.surface = 1; a.id = 8206; a.queued_ns = 100000000;
+  a.presentable = true; a.waits = {{1,1}}; a.signals = {{3,9}};
+  a.layers.push_back({1, {}, {}, std::make_shared<int>(1)});
+  Swap b = a;
+  b.surface = b.layers[0].surface = 2;
+  b.queued_ns += 12000000; b.waits = {{2,2}};
+  assert(!stale_candidate(a,b,149999999) && stale_candidate(a,b,150000000));
+  auto reject = [&](Swap s) { assert(!stale_candidate(a,s,215000000)); };
+  auto c = b; c.blank = true; reject(c);
+  c = b; c.display = 1; reject(c);
+  c = b; c.layers[0].held.reset(); reject(c);
+  c = b; c.presentable = false; reject(c);
+  c = b; c.layers[0].ycbcr = true; reject(c);
+  c = b; c.signals.clear(); reject(c);
+  c = b; c.waits.push_back({7,7}); reject(c);
+  assert(!retire_stale(a,{}));
+  auto retire = [&] { return retire_stale(a,b.waits[0]); };
+  fail = 1; assert(!retire()); fail = 2; assert(!retire()); fail = 0;
+  panels.hinged = 1; assert(!retire()); panels.hinged = 0;
+  panels.on[0] = false; assert(!retire()); panels.on[0] = true;
+  page.capped = 1; assert(!retire()); page.capped = 0;
+  g_front.id = 1; assert(!retire()); g_front.id = 4;
+  g_front_on_host = false; assert(!retire()); g_front_on_host = true;
+  assert(!signals && !reports && !panels.returned[0]);
+  assert(retire() && signals == 1 && reports == 1 && panels.returned[0] == 1);
+  assert(g_front.id == 4 && page.stale_copies_skipped == 1);
+}
+""")
