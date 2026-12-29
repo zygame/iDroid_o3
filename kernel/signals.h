@@ -267,7 +267,7 @@ void install_signal_handlers();
 // --probe ADDR[:HITS[:REG:OFF[:OFF2]]] (hex address and offsets): log the registers when guest code reaches ADDR (in the programs
 // --only names, or all). probes_arm() plants them once the image is mapped.
 // Logs the return addresses of the guest frames from the frame record at fp outwards.
-void log_guest_frames(uint64_t fp);
+void log_guest_frames(uint64_t fp, int tid = 0);
 void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp);
 // Logs the reasons the process's libraries left for the crash reporter (their __crash_info).
 void log_crash_messages();

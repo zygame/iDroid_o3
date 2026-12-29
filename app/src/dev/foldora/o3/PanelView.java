@@ -2497,13 +2497,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case 3:  slots.fingerX[finger] = v;      slots.fingerY[finger] = 1f - u; break;
             default: slots.fingerX[finger] = u;      slots.fingerY[finger] = v;      break;
         }
-        if (duo && phase == PanelLink.DOWN && finger == 0) checkDuoProgress();
+        if (duo && finger == 0 && (phase == PanelLink.DOWN || phase == PanelLink.MOVE))
+            checkDuoProgress(phase == PanelLink.DOWN);
         link.touch(nanos, finger, phase, slots.fingerX[finger], slots.fingerY[finger], touchMode != MacTouchMode.TOUCHSCREEN);
     }
 
     private final DuoRecovery duoRecovery = new DuoRecovery();
 
-    private void checkDuoProgress() {
+    private long nextMotionProbe;
+    private void checkDuoProgress(boolean down) {
+        final long now = SystemClock.uptimeMillis();
+        if (!down && now < nextMotionProbe) return;
+        nextMotionProbe = now + 200;
         final long frames;
         synchronized (lock) {
             if (!connected || !surfaceReady || !panelOn || externalHolder != null || !hasWindowFocus()) {
@@ -2512,9 +2517,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             frames = DisplayLink.frames() + linkFrames;
         }
-        if (!duoRecovery.stalled(SystemClock.uptimeMillis(), frames)) return;
+        if (DisplayLink.LOADED && duoRecovery.diagnose(now, frames)) DisplayLink.stallDump(frames);
+        if (!down || !duoRecovery.stalled(now, frames)) return;
         android.util.Log.w("iDroidDisplay", "Duo stalled frames=" + frames + " ms=" + System.nanoTime()/1000000
                 + (DisplayLink.LOADED ? DisplayLink.frameSummary() : ""));
+        if (DisplayLink.LOADED) DisplayLink.stallDump(frames);
         link.resyncDuoInput();
     }
 

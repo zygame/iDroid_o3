@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include "duo_dump.h"
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1368,6 +1369,30 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   return request.error;
 }
 
+// Each guest signals itself, never a PID read from a potentially stale log.
+// A process-shared futex keeps this independent of the compositor and PID 1.
+static void* duo_dump_main(void*) {
+  pthread_setname_np(pthread_self(), "duo-dump");
+  cd_watch_dumps([](unsigned gen, unsigned sample) {
+    const auto tid = cd_read(&cd_page->swap_tid);
+    char path[96], wchan[80] = "unavailable";
+    snprintf(path, sizeof path, "/proc/self/task/%llu/wchan", (unsigned long long)tid);
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      const ssize_t n = ::read(fd, wchan, sizeof wchan - 1);
+      if (n > 0) wchan[n] = 0;
+      ::close(fd);
+    }
+    const int rc = ::kill(getpid(), kDumpSignal);
+    const int error = rc ? errno : 0;
+    cd_trace("dump", gen, error, sample, tid);
+    logf("ikernel: Duo dump gen=%u sample=%u host=%d requested_ms=%llu error=%d display-swap=%llu wchan=%s",
+         gen, sample, getpid(), (unsigned long long)(cd_read(&cd_page->dump_ns) / 1000000),
+         error, (unsigned long long)tid, wchan);
+  });
+  return nullptr;
+}
+
 static void* resume_warm_main(void*) {
   pthread_setname_np(pthread_self(), "resume-warm");
   (void)setpriority(PRIO_PROCESS, 0, 2);
@@ -1402,7 +1427,9 @@ static void* resume_warm_main(void*) {
 
 static void on_warm_resume() {
   launch_boost::begin_with(cpu_topo::info(), launch_boost::kWarmLimitNs);
-  (void)gpu::notify_warm_resume();
+  cd_trace("warmSend", 0, 0, 0, 0);
+  const bool sent = gpu::notify_warm_resume();
+  cd_trace("warmSent", sent, 0, 0, 0);
 }
 
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
@@ -1838,9 +1865,22 @@ static void clear_assumed_identity();
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
-                               (!strcmp(resolved, "/usr/libexec/backboardd") ||
-                                !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"));
+  const bool backboard = !strcmp(resolved, "/usr/libexec/backboardd") ||
+                         !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
+  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && backboard;
+  if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    static std::atomic<pid_t> watcher{0};
+    const pid_t me = getpid();
+    if (watcher.exchange(me) != me) {
+      pthread_t thread;
+      if (int err = create_host_thread(&thread, nullptr, duo_dump_main, nullptr)) {
+        logf("ikernel: Duo dump watcher failed error=%d", err);
+        watcher.store(0);
+      } else {
+        pthread_detach(thread);
+      }
+    }
+  }
   if (home_cores::until && home_cores::needs_watcher(boost_backboard ||
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     auto* placement = new home_cores::Placement;
@@ -2784,7 +2824,11 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
   const bool tight = cd_tight(total, avail, was);
   cd_write(&cd_page->tight, tight);
   static int64_t last;
-  if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  static uint64_t last_dump;
+  const uint64_t dump = cd_read(&cd_page->dump_ns);
+  const bool recent = dump && (uint64_t)now >= dump && (uint64_t)now - dump < 12000000000ULL;
+  if (dump == last_dump && !recent && tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  last_dump = dump;
   last = now;
   long in = -1, out = -1, some = -1, full = -1;
   char line[320];
@@ -2837,6 +2881,9 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
       fclose(f);
     }
   }
+  cd_trace("mem", avail, swap > 0 && free_swap >= 0 ? swap - free_swap : 0, tight, now);
+  for (const auto& task : tasks)
+    if (task.pid > 0) cd_trace("task", task.pid, task.rss, task.swapped, task.major);
   logf("ikernel: Duo mem ms=%lld avail_kb=%ld swap_kb=%ld io_pages=%ld/%ld psi_us=%ld/%ld tight=%d "
        "pid/rss_kb/swap_kb/majflt gpu=%d/%ld/%ld/%ld sb=%d/%ld/%ld/%ld bb=%d/%ld/%ld/%ld",
        (long long)(now / 1000000), avail, swap > 0 && free_swap >= 0 ? swap - free_swap : -1L,

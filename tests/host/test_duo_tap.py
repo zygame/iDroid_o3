@@ -126,6 +126,33 @@ int main() {
 }
 """)
 
+    def test_dump_followup(self):
+        self.run_cpp(r"""
+#include "kernel/duo_dump.h"
+#include <cassert>
+#include <thread>
+int main() {
+  static CdPage page{};
+  cd_page = &page;
+  alarm(5);
+  assert(cd_request_dump(cd_clock_ns(), 10));
+  int hits = 0;
+  // A request already pending when the worker starts must not be lost.
+  cd_watch_dumps([&](unsigned gen, unsigned sample) {
+    ++hits;
+    if (hits == 1) {
+      assert(gen == 1 && sample == 1);
+      cd_write(&page.last[CD_GLASS], cd_read(&page.dump_ns) + 1);
+      assert(cd_request_dump(cd_read(&page.dump_ns) + 61000000000ULL, 11));
+    } else {
+      assert(gen == 2 && sample == unsigned(hits - 1));
+      if (hits == 3) _exit(0);
+    }
+  });
+  return 1;
+}
+""")
+
     def test_retirement(self):
         src = (ROOT / 'kernel/iokit.cpp').read_text()
         types = src[src.index('struct SwapEvent {'):src.index('constexpr uint32_t kSwapWaitMs')]

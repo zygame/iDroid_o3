@@ -41,6 +41,19 @@ class Check {
                     (flags&128)==0 ? 33 : 32) == (flags==0);
         }
         DuoRecovery r = new DuoRecovery();
+        for (int i=0; i<10; ++i) assert !r.diagnose(i*200, i);
+        assert !r.diagnose(4000, 9);
+        assert !r.diagnose(5000, 9);
+        assert !r.diagnose(5999, 9);
+        assert r.diagnose(6000, 9);
+        assert !r.diagnose(6100, 9);
+        assert !r.diagnose(6900, 9);
+        assert !r.diagnose(7300, 10);
+        assert !r.diagnose(8100, 10);
+        r.reset();
+        assert !r.diagnose(9400, 10);
+        assert !r.diagnose(10300, 10);
+        assert !r.diagnose(12500, 10);
         for (int i=0; i<10; ++i) assert !r.stalled(i*1000, i);
         assert !r.stalled(20000, 9);
         assert !r.stalled(21000, 9);

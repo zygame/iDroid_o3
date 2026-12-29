@@ -75,6 +75,13 @@ final class LogShare {
                               + "\n- Duo overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
+            if (guest == Device.DUO && DisplayLink.LOADED) {
+                String path = new File(home, DuoCadence.HISTORY).getAbsolutePath();
+                for (int i = 0; i < 2; ++i) {
+                    String data = DisplayLink.duoTrace(path, i);
+                    if (data != null) text(out, i == 0 ? "duo-frames.csv" : "duo-after-stall.csv", data);
+                }
+            }
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);

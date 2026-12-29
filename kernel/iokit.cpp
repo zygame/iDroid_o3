@@ -3447,6 +3447,7 @@ void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
+  if (cd_page) cd_write(&cd_page->swap_tid, syscall(SYS_gettid));
   setpriority(PRIO_PROCESS, 0, -8);
   {
     const auto& topo = cpu_topo::info();
@@ -3482,6 +3483,7 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      cd_trace("take", swap.display, swap.id, swap.surface, g_swaps.size());
       if (copied_panel == swap.display && cd_interactive() && !g_swaps.empty() && g_front_on_host.load() &&
           on_glass[swap.display].empty() && stable_panel(swap.display) &&
           stale_candidate(swap, g_swaps.front(), frames_now_ns()))
@@ -3585,6 +3587,7 @@ void* show_swaps(void*) {
       // A previous surface still on the glass must be released first.
       copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
+    cd_trace("return", swap.display, swap.id, swap.surface, copied);
     g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
     copied_panel = copied && !composed ? swap.display : -1;
     last_present_ms = frames_now_ms();
@@ -3757,6 +3760,9 @@ void swap_end(Swap swap) {
   swap.queued_ns = frames_now_ns();
   if (cd_page) {
     cd_tick(CD_QUEUE, swap.queued_ns);
+    cd_trace("queue", swap.display, swap.id, swap.surface, swap.queued_ns);
+    for (const auto& e : swap.waits) cd_trace("waitFor", swap.display, swap.id, e.name, e.value);
+    for (const auto& e : swap.signals) cd_trace("release", swap.display, swap.id, e.name, e.value);
     // Count only plausible presentation targets. Missing timestamps must
     // not push the previous target arbitrarily far into the future.
     if (swap.requested) {
@@ -5948,6 +5954,7 @@ void input_from_host(const hostlink::Input& in) {
         }
         if (retry || now - d->last_trace_ms >= 3000) {
           d->last_trace_ms = now;
+          cd_trace("down", panel, head, tail, g_displays->queued[panel].load());
           logf("ikernel: Duo down ms=%llu panel=%d hinge=%d on=%d ready=%d head=%u tail=%u queued=%u returned=%u",
                (unsigned long long)now, panel, g_displays->hinged.load(), int(g_displays->on[panel].load()),
                int(d->queue && d->notify_port), head, tail, g_displays->queued[panel].load(),
@@ -8024,11 +8031,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             const uint64_t now = frames_now_ns();
             cd_tick(CD_BEGIN, now);
             if (display == g_displays->shown.load()) cd_tap_begin(display, now);
+            cd_trace("begin", display, oscal[0], now, 0);
             swap_pairs[display].begin(oscal[0], now);
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
+          cd_trace("endEnter", display, inband.size(), 0, 0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
           static thread_local bool frame_thread = false;
@@ -8098,7 +8107,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           if (cd_page) {
             const uint64_t now = frames_now_ns();
-            swap_pairs[display].finish(swap.id, now);
+            const auto elapsed = swap_pairs[display].finish(swap.id, now);
+            cd_trace("end", display, swap.id, elapsed, now);
             swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
           }
           swap.requested = delta ? 0 : stamps[0];

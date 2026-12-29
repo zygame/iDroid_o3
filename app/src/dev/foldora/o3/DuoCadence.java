@@ -54,6 +54,8 @@ enum DuoCadence {
         c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
     }
 
+    static final String HISTORY = ".duo-cadence-1524";
+
     static String prepare(File home, DuoCadence trial) {
         synchronized (DuoCadence.class) {
             java.util.Arrays.fill(samples, 0);
@@ -62,7 +64,7 @@ enum DuoCadence {
             shortest = longest = 0;
         }
         if (!DisplayLink.LOADED) return null;
-        File f = new File(home, ".duo-cadence-1524");
+        File f = new File(home, HISTORY);
         // A stale mapping in a finishing process must never see a truncated file.
         String path = trial != null && (!f.exists() || f.delete()) ? f.getAbsolutePath() : null;
         if (!DisplayLink.beginCadence(path, trial == null ? 0 : trial.id)) return null;
