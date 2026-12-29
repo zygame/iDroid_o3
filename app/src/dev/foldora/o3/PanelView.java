@@ -2223,11 +2223,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
-            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
+            int mode = best.getModeId();
+            if (duo && renewChild) {
+                MainActivity owner = getContext() instanceof MainActivity ? (MainActivity) getContext() : null;
+                if (owner == null || !owner.canCheckRate() || !DuoDisplay.onUnfoldedScreen(owner)) return;
+                mode = DuoRecovery.windowMode(mode, true, DuoCadence.interactive(), true, Math.round(rate));
+            }
+            if (attrs.preferredDisplayModeId == mode && attrs.preferredRefreshRate == rate) return;
             if (duo) android.util.Log.i("iDroidDisplay", "Duo mode " + attrs.preferredDisplayModeId
-                    + " -> " + best.getModeId() + " size=" + best.getPhysicalWidth() + "x"
+                    + " -> " + mode + " size=" + best.getPhysicalWidth() + "x"
                     + best.getPhysicalHeight() + " rate=" + rate);
-            attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredDisplayModeId = mode;
             attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });

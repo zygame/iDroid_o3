@@ -24,6 +24,7 @@
 #include <new>
 #include <string_view>
 
+#include "duo_cadence.h"
 #include "fileport.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
@@ -1073,6 +1074,19 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   bool submitted = false;
   bool answered = false;
 
+  // Only report long calls. Separate channel acquisition from the
+  // exchange and cleanup. The completion waiter can legitimately sleep.
+  struct CallTimer {
+    uint32_t selector;
+    uint64_t start, ready = 0;
+    ~CallTimer() {
+      if (!start) return;
+      const uint64_t end = cd_clock_ns();
+      if (end - start >= 50000000ULL)
+        cd_panel("gpuCall", selector, start, ready, end);
+    }
+  } timer{selector, cd_page && selector != kRgfxSelWaitCompletions && cd_read(&cd_page->inner)
+                        ? cd_clock_ns() : 0};
   if (!pooled) {
     std::lock_guard<std::mutex> order(g_ordered_lock);
     bool one_way = false;
@@ -1105,6 +1119,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (fd == -3) return 0;  // owning client ended; CONTEXT_CLOSE already reclaimed its pool blocks
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
     if (one_way) {
       rq.op = gpulink::kMethodNoReply;
       const bool sent =
@@ -1129,6 +1144,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     const int fd = take_connection(&generation, &owner, require_open);
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
                         receives_fd ? &recv_fd : nullptr, &submitted, receives_fd);
     // Closing the accelerator shuts down the socket even if the host has

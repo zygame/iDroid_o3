@@ -30,6 +30,11 @@ class Check {
         assert DuoRecovery.interactionDelay(120, 120, false) == 8000;
         assert DuoRecovery.interactionDelay(120, 60, false) == 3000;
         assert DuoRecovery.interactionDelay(120, 60, true) == 1500;
+        assert DuoRecovery.windowMode(7, true, true, true, 120) == 0;
+        assert DuoRecovery.windowMode(7, true, true, false, 120) == 7;
+        assert DuoRecovery.windowMode(7, false, true, true, 120) == 7;
+        assert DuoRecovery.windowMode(7, true, false, true, 120) == 7;
+        assert DuoRecovery.windowMode(7, true, true, true, 60) == 7;
         assert DuoRecovery.stableFallback(120, 60, 120, 16631617, 16643691);
         assert !DuoRecovery.stableFallback(120, 60, 120, 8333333, 16643691);
         assert !DuoRecovery.stableFallback(120, 60, 90, 16631617, 16643691);

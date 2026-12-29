@@ -61,6 +61,12 @@ final class DuoRecovery {
         return actual >= request - 1 ? 4000 : 1500;
     }
 
+    // A fixed mode id overrides the numeric rate on Android. On a verified
+    // fallback let the system choose a compatible mode for the inner panel.
+    static int windowMode(int best, boolean retry, boolean interactive, boolean inner, int hz) {
+        return retry && interactive && inner && hz >= 115 ? 0 : best;
+    }
+
     static boolean stableFallback(int request, float live, float ceiling, long min, long max) {
         return request >= 115 && ceiling >= request - 1 && live >= 55 && live < 65
                 && min >= 15_500_000 && max >= min && max <= 17_800_000;

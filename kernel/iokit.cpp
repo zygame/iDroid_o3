@@ -4835,9 +4835,19 @@ void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns
   q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
   q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
   q.e.velocity = duo::hinge_velocity(degrees, time_ns, last_degrees, last_ns);
-  if (g_state_hinge == 1 && screen == 1 && q.e.velocity > 0 &&
-      last_degrees < duo::kHingeClosedBelow && degrees >= duo::kHingeClosedBelow)
-    home_cores::unfold_boost(1);
+  // Rearm only after closing past the threshold, so resting the hinge
+  // near 80 degrees cannot keep renewing placement on sensor jitter.
+  static bool mid_open = false;
+  if (degrees < duo::kHingeClosedBelow) mid_open = false;
+  if (g_state_hinge == 1 && screen == 1 && q.e.velocity > 0) {
+    if (last_degrees < duo::kHingeClosedBelow && degrees >= duo::kHingeClosedBelow) {
+      home_cores::unfold_boost(1);
+      mid_open = degrees >= 80;
+    } else if (!mid_open && last_degrees < 80 && degrees >= 80) {
+      mid_open = true;
+      home_cores::unfold_boost(4);
+    }
+  }
   static double logged = -1000;
   const bool flat_changed =
       logged >= 0 && ((degrees >= duo::kHingeOpenFlatAt) != (logged >= duo::kHingeOpenFlatAt));
@@ -8038,6 +8048,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
             const uint64_t now = frames_now_ns();
+            if (home_cores::early_inner_worker(display, now)) {
+              home_cores::register_compositor_thread();
+              cd_panel("early", display, oscal[0], now, 0);
+            }
             cd_tick(CD_BEGIN, now);
             if (display == g_displays->shown.load()) cd_tap_begin(display, now);
             cd_trace("begin", display, oscal[0], now, 0);
@@ -8120,6 +8134,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             const uint64_t now = frames_now_ns();
             const auto elapsed = swap_pairs[display].finish(swap.id, now);
             cd_trace("end", display, swap.id, elapsed, now);
+            if (elapsed >= 100000000ULL)
+              cd_panel("slowSwap", display, swap.id, elapsed, now);
             swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
           }
           swap.requested = delta ? 0 : stamps[0];

@@ -41,10 +41,17 @@ int main() {
   assert(!deadline && !page.unfold_ns && !page.unfolds);
   unfold_boost(1);
   assert(remaining(deadline, now_ms()) > kSwipeMs && !page.unfold_ns);
+  const auto early = page.opening_ns;
+  assert(!early_inner_worker(0, early));
+  assert(!early_inner_worker(1, early + 600000000ULL));
+  assert(early_inner_worker(1, early + 1));
+  assert(!early_inner_worker(1, early + 2));
+  unfold_boost(4);
+  assert(page.opening_ns);
   target = 1;
   on_panel_change(1, 2, start);
   on_panel_change(2, 3, start + 1000);
-  assert(page.unfold_boosts == 2 && page.unfolds == 1 && page.unfold_ns == start);
+  assert(!page.opening_ns && page.unfold_boosts == 3 && page.unfolds == 1 && page.unfold_ns == start);
   assert(!page.taps[1].count && remaining(deadline, now_ms()) <= kTapMs);
   assert(!register_panel_worker(seen, 0, target));  // old worker may serve the new display
   assert(register_panel_worker(seen, 1, target));

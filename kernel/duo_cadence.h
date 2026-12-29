@@ -20,7 +20,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443140, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443141, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -64,6 +64,7 @@ struct CdPage {
   uint64_t inner_no_ids, inner_filtered;
   uint64_t dump_ns, dump_frames, swap_tid;
   uint32_t dump_gen, reserved;
+  uint64_t opening_ns;
   uint64_t inner_size;  // width in high word, height in low word
   struct CdHistory history[3];
 };
@@ -134,6 +135,8 @@ static inline int cd_request_dump(uint64_t now, uint64_t frames) {
   const uint64_t last = cd_read(&cd_page->dump_ns);
   if (last && (now < last + 60000000000ULL || frames == cd_read(&cd_page->dump_frames))) return 0;
   cd_trace("stall", frames, cd_read(&cd_page->last[CD_BEGIN]), cd_read(&cd_page->last[CD_QUEUE]),
+           cd_read(&cd_page->last[CD_GLASS]));
+  cd_panel("stall", frames, cd_read(&cd_page->last[CD_BEGIN]), cd_read(&cd_page->last[CD_QUEUE]),
            cd_read(&cd_page->last[CD_GLASS]));
   cd_write(&cd_page->dump_frames, frames);
   cd_write(&cd_page->dump_ns, now);

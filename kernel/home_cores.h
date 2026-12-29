@@ -102,12 +102,14 @@ inline void extend(uint32_t duration) {
 inline void unfold_boost(unsigned stage) {
   if (!until || !continuous_drag || !cd_interactive()) return;
   extend(kTapMs);
+  if (stage == 1 || stage == 4) cd_write(&cd_page->opening_ns, cd_clock_ns());
   cd_add(&cd_page->unfold_boosts, 1);
   cd_panel("foldCpu", stage, kTapMs, cd_read(&cd_page->panel_epoch), 0);
 }
 
 inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
   if (!cd_page || !previous || (previous == 1) == (next == 1)) return;
+  cd_write(&cd_page->opening_ns, 0);
   const bool opening = previous == 1;
   cd_write(&cd_page->unfold_ns, opening && cd_interactive() ? now : 0);
   if (opening) cd_add(&cd_page->unfolds, 1);
@@ -207,6 +209,16 @@ inline bool needs_watcher(bool selected) {
     p->compositor.store(0, std::memory_order_release);
   }
   return false;
+}
+
+// The first inner SwapBegin may precede the host switch. Do not change
+// the visible panel or route input until the host actually switches.
+inline bool early_inner_worker(int display, uint64_t now) {
+  if (display != 1 || !cd_interactive()) return false;
+  uint64_t start = cd_read(&cd_page->opening_ns);
+  if (!start || now < start || now - start >= kTapMs * 1000000ULL) return false;
+  return __atomic_compare_exchange_n(&cd_page->opening_ns, &start, 0, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 // A worker can serve both panels. After a switch let the target panel's
