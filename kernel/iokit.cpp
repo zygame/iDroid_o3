@@ -3218,7 +3218,11 @@ bool present_on(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap =
   if (swap && panel_width(1) && gpu::present() && !gpu::kept_from_here()) {
     const uint32_t w = panel_width(display), h = panel_height(display);
     if (w != g_gpu_display_w || h != g_gpu_display_h) {
-      if (cd_page) cd_add(&cd_page->mode_sent, 1);
+      if (cd_page) {
+        cd_write(&cd_page->inner_size, (uint64_t(panel_width(1)) << 32) | panel_height(1));
+        cd_add(&cd_page->mode_sent, 1);
+        cd_panel("modeReq", display, swap_id, w, h);
+      }
       const bool changed = gpu::set_display_mode(w, h);
       if (cd_page) cd_add(&cd_page->mode_returned, 1);
       if (changed) {
@@ -3676,6 +3680,7 @@ void display_power(int d, bool on) {
     shm::Hold hold(g_displays->lock);
     g_displays->fresh[d].store(on && d != g_displays->shown.load(std::memory_order_acquire));
     g_displays->on[d].store(on, std::memory_order_release);
+    cd_panel("power", d, on, g_displays->shown.load(), g_displays->hinged.load());
     const int shown = g_displays->shown.load(std::memory_order_acquire);
     hinged = g_displays->hinged.load(std::memory_order_acquire);
     want = shown;
@@ -8154,6 +8159,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (ids[l]) named |= 1u << (l - 1);
             cd_add(named ? &cd_page->inner_filtered : &cd_page->inner_no_ids, 1);
             cd_trace("noSurf", swap.id, named, missing, small);
+            cd_panel("noSurf", swap.id, named, missing, small);
+            cd_panel("layers", swap.id, active_mask, g_displays->on[display].load(),
+                     g_displays->shown.load());
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).

@@ -770,7 +770,7 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_stallDump(JNIEnv* env, jc
 // lock and logs can still be collected after the Android process has exited.
 JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_duoTrace(JNIEnv* env, jclass cls, jstring path, jint bank) {
   (void)cls;
-  if (!path || bank < 0 || bank > 1) return NULL;
+  if (!path || bank < 0 || bank > 2) return NULL;
   const char* name = (*env)->GetStringUTFChars(env, path, NULL);
   if (!name) return NULL;
   struct CdPage* page = cd_map(name);

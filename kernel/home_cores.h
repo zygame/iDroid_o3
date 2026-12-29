@@ -103,7 +103,7 @@ inline void unfold_boost(unsigned stage) {
   if (!until || !continuous_drag || !cd_interactive()) return;
   extend(kTapMs);
   cd_add(&cd_page->unfold_boosts, 1);
-  cd_trace("foldCpu", stage, kTapMs, cd_read(&cd_page->panel_epoch), 0);
+  cd_panel("foldCpu", stage, kTapMs, cd_read(&cd_page->panel_epoch), 0);
 }
 
 inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
@@ -112,7 +112,7 @@ inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
   cd_write(&cd_page->unfold_ns, opening && cd_interactive() ? now : 0);
   if (opening) cd_add(&cd_page->unfolds, 1);
   if (cd_read(&cd_page->trial) == CD_BACKBOARD) cd_add(&cd_page->panel_epoch, 1);
-  cd_trace("panel", previous, next, cd_read(&cd_page->panel_epoch), now);
+  cd_panel("panel", previous, next, cd_read(&cd_page->panel_epoch), now);
   if (opening) unfold_boost(2);
 }
 

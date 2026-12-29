@@ -77,9 +77,10 @@ final class LogShare {
                     + "\n\n" + listing(home));
             if (guest == Device.DUO && DisplayLink.LOADED) {
                 String path = new File(home, DuoCadence.HISTORY).getAbsolutePath();
-                for (int i = 0; i < 2; ++i) {
+                String[] traces = {"duo-frames.csv", "duo-after-stall.csv", "duo-panels.csv"};
+                for (int i = 0; i < traces.length; ++i) {
                     String data = DisplayLink.duoTrace(path, i);
-                    if (data != null) text(out, i == 0 ? "duo-frames.csv" : "duo-after-stall.csv", data);
+                    if (data != null) text(out, traces[i], data);
                 }
             }
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);

@@ -460,7 +460,10 @@ class Host {
   int placement_fd() const { return placement_fd_; }
   void refresh_placement() {
     uint64_t requests;
-    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) apply_placement();
+    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) {
+      apply_placement();
+      if (display_out_ && prepare_panel_.exchange(false)) display_out_->prepare_inner();
+    }
   }
   void apply_placement() {
     perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
@@ -893,9 +896,18 @@ class Host {
           }
           const uint32_t w = static_cast<uint32_t>(rq.in[0]), h = static_cast<uint32_t>(rq.in[1]);
           if (cd_page) cd_add(&cd_page->mode_received, 1);
+          auto prepare_inner = [&] {
+            if (cd_interactive() && placement_fd_ >= 0 &&
+                cd_read(&cd_page->inner_size) != ((uint64_t(w) << 32) | h)) {
+              prepare_panel_.store(true);
+              const uint64_t request = 1;
+              (void)write(placement_fd_, &request, sizeof request);
+            }
+          };
           std::lock_guard<std::mutex> hold(present_lock_);
           if (cd_page) cd_add(&cd_page->mode_locked, 1);
           if (w == display_out_->width() && h == display_out_->height()) {
+            prepare_inner();
             rp.result = kIOReturnSuccess;
             break;
           }
@@ -903,6 +915,8 @@ class Host {
           rp.result = display_out_->resize(w, h) ? kIOReturnSuccess : kIOReturnInternalError;
           first_after_resize_ = cd_page && rp.result == kIOReturnSuccess;
           if (first_after_resize_) cd_add(&cd_page->resized, 1);
+          cd_panel("resized", w, h, rp.result, 0);
+          if (first_after_resize_) prepare_inner();
           break;
         }
         case gpulink::kShown: {
@@ -4871,6 +4885,8 @@ class Host {
                            [&] { return pending->second.state != CopyState::kPending; });
     const uint64_t notified = entering ? record_now_ns() : 0;
     const CopyState state = pending->second.state;
+    if (rebuilding || state == CopyState::kPending)
+      cd_panel("drawWait", swap, drawn_ms, state == CopyState::kDrawn, notified - posted);
     cd_trace("copyDone", swap, seqno, state == CopyState::kDrawn ? 1 : state == CopyState::kRefused ? 2 : 0,
              notified - posted);
     const uint64_t received = pending->second.received;
@@ -5346,6 +5362,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 100;  // paces backgrounded-app presents to ~10 Hz while bounding evented iOS surface bursts well below 1024 MiB surface RAM
+  std::atomic<bool> prepare_panel_{false};
   bool first_after_resize_ = false;  // present_lock_
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};

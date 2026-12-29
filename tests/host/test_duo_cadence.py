@@ -168,6 +168,13 @@ int main(int argc, char** argv) {
   assert(strstr(csv, ",copyDone,3,4,1,12345"));
   assert(cd_request_dump(70000000000ULL, 285));
   assert(cd_page->dump_gen == 2);
+  cd_panel("panel", 1, 2, 3, 4);
+  cd_page->unfold_ns = cd_clock_ns();
+  cd_trace("glass", 5, 6, 7, 8);
+  cd_page->unfold_ns = 0;
+  for (int n=0; n<CD_ROWS; ++n) cd_trace("begin", 1, n, 0, 0);
+  cd_format(&cd_page->history[2], csv, sizeof csv);
+  assert(strstr(csv, ",panel,1,2,3,4") && strstr(csv, ",glass,5,6,7,8") && !strstr(csv, ",begin,"));
   CdPairs pairs;
   pairs.begin(1,71000000);
   pairs.begin(33,72000000);

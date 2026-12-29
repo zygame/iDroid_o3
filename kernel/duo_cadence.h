@@ -20,7 +20,7 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x4344313f, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443140, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -64,7 +64,8 @@ struct CdPage {
   uint64_t inner_no_ids, inner_filtered;
   uint64_t dump_ns, dump_frames, swap_tid;
   uint32_t dump_gen, reserved;
-  struct CdHistory history[2];
+  uint64_t inner_size;  // width in high word, height in low word
+  struct CdHistory history[3];
 };
 
 #ifdef __cplusplus
@@ -87,9 +88,8 @@ static inline uint64_t cd_clock_ns(void) {
 
 // Multiple processes write here. Never wait for another writer, including a
 // process killed halfway through a row. Readers skip torn or overwritten rows.
-static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-  if (!cd_page) return;
-  struct CdHistory* h = &cd_page->history[__atomic_load_n(&cd_page->dump_gen, __ATOMIC_ACQUIRE) != 0];
+static inline void cd_record_row(struct CdHistory* h, uint64_t now, const char* tag,
+                             uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
   uint64_t n = __atomic_add_fetch(&h->next, 1, __ATOMIC_RELAXED);
   struct CdRow* r = &h->rows[n % CD_ROWS];
   uint64_t prev = cd_read(&r->seq);
@@ -97,7 +97,7 @@ static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c,
                                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
   uint64_t word = 0;
   memcpy(&word, tag, strlen(tag) < 8 ? strlen(tag) : 8);
-  cd_write(&r->ns, cd_clock_ns());
+  cd_write(&r->ns, now);
   uint64_t thread = (uint64_t)getpid() << 32;
 #ifdef SYS_gettid
   thread |= (uint32_t)syscall(SYS_gettid);
@@ -109,6 +109,23 @@ static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c,
   cd_write(&r->c, c);
   cd_write(&r->d, d);
   cd_write(&r->seq, n);
+}
+
+// Keep panel transitions independently of the busy texture and stall rings.
+static inline void cd_panel(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  if (cd_page) cd_record_row(&cd_page->history[2], cd_clock_ns(), tag, a, b, c, d);
+}
+
+static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  if (!cd_page) return;
+  const uint64_t now = cd_clock_ns();
+  cd_record_row(&cd_page->history[__atomic_load_n(&cd_page->dump_gen, __ATOMIC_ACQUIRE) != 0],
+            now, tag, a, b, c, d);
+  const uint64_t start = cd_read(&cd_page->unfold_ns);
+  if (start && now >= start && now - start < 3000000000ULL &&
+      (!strcmp(tag, "begin") || !strcmp(tag, "queue") || !strcmp(tag, "copyDone") ||
+       !strcmp(tag, "glass")))
+    cd_record_row(&cd_page->history[2], now, tag, a, b, c, d);
 }
 
 // Only called from the foreground touch stall detector under interval_lock.
