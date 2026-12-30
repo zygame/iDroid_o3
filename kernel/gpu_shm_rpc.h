@@ -244,6 +244,13 @@ bool shm_rpc_exchange(ShmRpc* rpc, const Request& rq, const void* struct_in, Rep
     if (rpc->reply_seq.load(std::memory_order_seq_cst) != seq &&
         !rpc->closed.load(std::memory_order_acquire) && !stopping()) {
       shm_rpc_futex_wait(&rpc->reply_seq, seen, 50);
+      // A monitored host can sleep indefinitely. If it still reports
+      // sleeping with unconsumed work, repeat the wake only. Never replay
+      // a request or infer success from elapsed time.
+      if (rpc->host_sleeping.load(std::memory_order_acquire) &&
+          rpc->req_cons.load(std::memory_order_acquire) != rpc->req_prod.load(std::memory_order_acquire) &&
+          !rpc->closed.load(std::memory_order_acquire))
+        shm_rpc_wake_host(rpc);
     }
     rpc->client_sleeping.store(0, std::memory_order_relaxed);
   }

@@ -31,5 +31,8 @@
     <string name="duo_cadence">Duo swipe timing</string>
     <string name="duo_cadence_a">A · Original timing (automatic)</string>
     <string name="duo_cadence_e">E · Fast cores and lower swipe latency</string>
-    <string name="duo_cadence_help">Use automatic refresh and normal GPU mode. Restart Duo to apply. E requests fast cores during touch and limits extra frame delay at 120 Hz. It may use more power. Choose A for standard scheduling.</string>
+    <string name="duo_cadence_g">G · Test without host presentation targets</string>
+    <string name="duo_cadence_h">H · Lower inner display latency</string>
+    <string name="duo_cadence_i">I · Combined timing and inner display optimizations</string>
+    <string name="duo_cadence_help">Use automatic refresh and normal GPU mode. Restart Duo to apply. E requests fast cores on touch. G and H each build on E. G removes host presentation targets. H reduces inner display queuing and unfold waits. I combines G with earlier checks for queued inner frames and the next frame after unfolding. Experiments may use more power or drop frames. Choose A for standard scheduling.</string>
 </resources>

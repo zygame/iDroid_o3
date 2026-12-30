@@ -940,6 +940,7 @@ void drop_global(uint32_t id, bool counted = false) {
     if (s && s->refs > 1) --s->refs;
     else if (s) {
       gone = true;
+      if (s->p.alloc_size >= (4u << 20)) cd_trace("surfDrop", id, s->p.alloc_size, s->p.width, s->p.height);
       in_ram = s->in_ram;
       if (in_ram) {
         // Publish before trying to open the backing fd. The last port can
@@ -1514,6 +1515,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
       word(l, kStSeed)->store(1);
       reply(p, id, l, struct_out);
+      if (p.alloc_size >= (4u << 20)) cd_trace("surfNew", id, p.alloc_size, p.width, p.height);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
            (unsigned long long)p.alloc_size, (unsigned long long)l.addr);

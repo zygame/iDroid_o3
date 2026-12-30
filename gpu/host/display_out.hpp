@@ -64,6 +64,20 @@ class DisplayOut {
     return true;
   }
 
+  // Called by the placement worker, never on the present path. The spare
+  // has no producer and owns its window until consumed or process exit.
+  void prepare_inner() {
+    if (!cd_interactive() || cd_read(&cd_page->tight)) return;
+    const uint64_t size = cd_read(&cd_page->inner_size);
+    const uint32_t w = size >> 32, h = static_cast<uint32_t>(size);
+    if (!w || !h || w > 8192 || h > 8192 || (w == width() && h == height())) return;
+    std::unique_lock<std::mutex> guard(spare_lock_, std::try_to_lock);
+    if (!guard || spare_) return;
+    spare_ = make_reader(w, h, &spare_window_);
+    spare_size_ = size;
+    cd_panel("prepare", w, h, spare_ != nullptr, 0);
+  }
+
   // Resizes the display's backing AImageReader and replaces the active ANativeWindow so a
   // multi-panel guest (e.g. iPhone Duo) keeps zero-copy AHardwareBuffer presentation across
   // panel switches. Serialized against disconnect replacement.
@@ -256,7 +270,16 @@ class DisplayOut {
 
   bool replace_reader_locked(uint32_t width, uint32_t height) {
     ANativeWindow* next_window = nullptr;
-    AImageReader* next = make_reader(width, height, &next_window);
+    AImageReader* next = nullptr;
+    if (cd_interactive() && !cd_read(&cd_page->tight)) {
+      std::unique_lock<std::mutex> guard(spare_lock_, std::try_to_lock);
+      if (guard && spare_ && spare_size_ == ((uint64_t(width) << 32) | height)) {
+        next = std::exchange(spare_, nullptr);
+        next_window = std::exchange(spare_window_, nullptr);
+      }
+    }
+    cd_panel("reader", width, height, next != nullptr, 0);
+    if (!next) next = make_reader(width, height, &next_window);
     if (!next) return false;
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -889,6 +912,10 @@ class DisplayOut {
   std::mutex replace_lock_;  // serializes replace_reader / resize
   std::mutex lock_;  // all below
   DisplayRefreshFilter refresh_filter_;
+  std::mutex spare_lock_;
+  AImageReader* spare_ = nullptr;
+  ANativeWindow* spare_window_ = nullptr;
+  uint64_t spare_size_ = 0;
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;

@@ -226,12 +226,9 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
-      // Animation takes its display's beat from its default (60 a second) or from this
-      // variable of its render server's environment; its clients learn the rate from the
-      // server. Where the screen tells when each swap was on the glass, the beat keeps this
-      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
-      // frame info).
+      // Keep the guest heartbeat and virtual panel at the requested physical
+      // rate. exec_image_impl handles Duo's fixed-rate APT override once the
+      // model and all per-program environment options have been resolved.
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {

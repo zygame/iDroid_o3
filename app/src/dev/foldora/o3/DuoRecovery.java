@@ -20,7 +20,26 @@ final class DuoRecovery {
         return true;
     }
 
+    // Sample continuous motion as well as repeated presses. Keep this
+    // diagnostic independent from the input resync threshold and cooldown.
+    private long probeFirst, probeLast, probeFrames;
+    private int samples;
+
+    boolean diagnose(long now, long count) {
+        if (count <= 0 || count != probeFrames || now < probeLast || now - probeLast > 1500) {
+            probeFrames = count;
+            samples = 0;
+        }
+        probeLast = now;
+        if (count <= 0) return false;
+        if (samples++ == 0) probeFirst = now;
+        if (samples < 3 || now - probeFirst < 2000) return false;
+        samples = 0;
+        return true;
+    }
+
     void reset() {
+        samples = 0;
         downs = 0;
         cooldown = 0;
     }
@@ -40,6 +59,12 @@ final class DuoRecovery {
     static long interactionDelay(int request, float actual, boolean interactive) {
         if (!interactive) return checkDelay(request, actual);
         return actual >= request - 1 ? 4000 : 1500;
+    }
+
+    // A fixed mode id overrides the numeric rate on Android. On a verified
+    // fallback let the system choose a compatible mode for the inner panel.
+    static int windowMode(int best, boolean retry, boolean interactive, boolean inner, int hz) {
+        return retry && interactive && inner && hz >= 115 ? 0 : best;
     }
 
     static boolean stableFallback(int request, float live, float ceiling, long min, long max) {

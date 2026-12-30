@@ -23,6 +23,7 @@
 #include <sched.h>
 #include <jni.h>
 #include <linux/sync_file.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -641,6 +642,7 @@ struct Intervals {
   unsigned intervals, over33, over50, over100, idle, missing;
 };
 static struct Intervals applied, presented;
+static uint64_t cadence_session;  // protected by interval_lock
 static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void note_motion(int64_t now, int kind) {
@@ -662,7 +664,11 @@ static void note_motion(int64_t now, int kind) {
 static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_lock(&interval_lock);
   if (generation != s->generation) *s = (struct Intervals){.generation = generation};
-  if (ns > 0) cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
+  if (ns > 0) {
+    if (cd_page && s == &presented && ns > s->last) cd_add(&cd_page->visible_glass, 1);
+    cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
+    cd_trace(s == &applied ? "submit" : "glass", generation, ns, s->last, 0);
+  }
   if (ns <= 0) ++s->missing;
   else if (ns > s->last) {
     int64_t delta = ns - s->last;
@@ -733,8 +739,9 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
     if (name) {
       int fd = open(name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
       if (fd >= 0) {
-        struct CdPage initial = {.magic = CD_MAGIC, .trial = (uint64_t)trial};
-        if (write(fd, &initial, sizeof initial) == (ssize_t)sizeof initial) next = cd_map(name);
+        const uint64_t initial[] = {CD_MAGIC, (uint64_t)trial};
+        if (!ftruncate(fd, sizeof(struct CdPage)) &&
+            write(fd, initial, sizeof initial) == (ssize_t)sizeof initial) next = cd_map(name);
         close(fd);
       }
       (*env)->ReleaseStringUTFChars(env, path, name);
@@ -743,6 +750,7 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
   pthread_mutex_lock(&interval_lock);
   struct CdPage* old = cd_page;
   cd_page = next;
+  ++cadence_session;
   atomic_store(&cadence_active, next != NULL);
   if (next) cd_write(&next->capped, atomic_load(&cadence_capped));
   memset(motion, 0, sizeof motion);
@@ -750,6 +758,36 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
   pthread_mutex_unlock(&interval_lock);
   if (old) munmap(old, sizeof *old);
   return next != NULL;
+}
+
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_stallDump(JNIEnv* env, jclass cls, jlong frames) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&interval_lock);
+  if (cd_request_dump(mono_ns(), frames))
+    syscall(SYS_futex, &cd_page->dump_gen, FUTEX_WAKE, 3, NULL, NULL, 0);
+  pthread_mutex_unlock(&interval_lock);
+}
+
+// Map separately on the export worker so formatting never holds the frame
+// lock and logs can still be collected after the Android process has exited.
+JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_duoTrace(JNIEnv* env, jclass cls, jstring path, jint bank) {
+  (void)cls;
+  if (!path || bank < 0 || bank > 2) return NULL;
+  const char* name = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!name) return NULL;
+  struct CdPage* page = cd_map(name);
+  (*env)->ReleaseStringUTFChars(env, path, name);
+  if (!page) return NULL;
+  char* buf = malloc(CD_ROWS * 192 + 128);
+  jstring result = NULL;
+  if (buf && cd_read(&page->history[bank].next)) {
+    cd_format(&page->history[bank], buf, CD_ROWS * 192 + 128);
+    result = (*env)->NewStringUTF(env, buf);
+  }
+  free(buf);
+  munmap(page, sizeof *page);
+  return result;
 }
 
 JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv* env, jclass cls) {
@@ -774,7 +812,32 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND("\n- Duo cadence trial=%c kernel_hz=%llu gpu_attached=%llu (count/sum_us/over22_5/over33)",
               (int)('A' + cd_read(&cd_page->trial)), (unsigned long long)cd_read(&cd_page->kernel_hz),
               (unsigned long long)cd_read(&cd_page->gpu));
-    CD_APPEND(" backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
+    CD_APPEND(" targets_removed=%llu inner_immediate=%llu inner_early_timeout=%llu",
+              (unsigned long long)cd_read(&cd_page->targets_removed),
+              (unsigned long long)cd_read(&cd_page->inner_immediate),
+              (unsigned long long)cd_read(&cd_page->inner_early_timeout));
+    CD_APPEND(" heartbeat_springboard_backboard=%llu/%llu entries=%llu/%llu",
+              (unsigned long long)cd_read(&cd_page->heartbeat[0]),
+              (unsigned long long)cd_read(&cd_page->heartbeat[1]),
+              (unsigned long long)cd_read(&cd_page->heartbeat_entries[0]),
+              (unsigned long long)cd_read(&cd_page->heartbeat_entries[1]));
+    CD_APPEND(" disable_apt_env_one=%llu/%llu apt_entries=%llu/%llu",
+              (unsigned long long)cd_read(&cd_page->apt_env_one[0]),
+              (unsigned long long)cd_read(&cd_page->apt_env_one[1]),
+              (unsigned long long)cd_read(&cd_page->apt_entries[0]),
+              (unsigned long long)cd_read(&cd_page->apt_entries[1]));
+    CD_APPEND(" refresh_named_reads=%llu min_ticks=%llu max_ticks=%llu",
+              (unsigned long long)cd_read(&cd_page->refresh_reads),
+              (unsigned long long)cd_read(&cd_page->refresh_min),
+              (unsigned long long)cd_read(&cd_page->refresh_max));
+    for (unsigned i = 0; i < 2; ++i) {
+      const uint64_t* gaps = cd_page->target_gaps[i];
+      CD_APPEND("\n  %s target_gap_ms_lt12.5_20.83_29.17_100=%llu/%llu/%llu/%llu",
+                i ? "inner" : "outer", (unsigned long long)cd_read(gaps),
+                (unsigned long long)cd_read(gaps + 1), (unsigned long long)cd_read(gaps + 2),
+                (unsigned long long)cd_read(gaps + 3));
+    }
+    CD_APPEND("\n  backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
               (unsigned long long)cd_read(&cd_page->placements));
     CD_APPEND(" mode_sent=%llu mode_received=%llu mode_locked=%llu mode_returned=%llu",
               (unsigned long long)cd_read(&cd_page->mode_sent), (unsigned long long)cd_read(&cd_page->mode_received),
@@ -802,6 +865,12 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
               (unsigned long long)cd_read(&cd_page->compositor_placements),
               (unsigned long long)cd_read(&cd_page->tap_boosts),
               (unsigned long long)cd_read(&cd_page->warm_resumes));
+    CD_APPEND("\n  unfolds=%llu unfold_boosts=%llu unfold_limited=%llu inner_no_ids=%llu inner_filtered=%llu",
+              (unsigned long long)cd_read(&cd_page->unfolds),
+              (unsigned long long)cd_read(&cd_page->unfold_boosts),
+              (unsigned long long)cd_read(&cd_page->unfold_limited),
+              (unsigned long long)cd_read(&cd_page->inner_no_ids),
+              (unsigned long long)cd_read(&cd_page->inner_filtered));
     // No following fence yet: report active time since the last fence
     // separately, without changing the completed-gap counters on export.
     const uint64_t last = cd_read(&cd_page->last[CD_GLASS]);
@@ -882,6 +951,13 @@ static void* glass_main(void* arg) {
       close(frame.timing.acquire);
       if (!signal) ready = 0;
       else if (signal > ready) ready = signal;
+    }
+    if (atomic_load(&cadence_active) && glass_ns > 0 &&
+        !cd_glass_time(glass_ns, last, frame.generation, generation)) {
+      pthread_mutex_lock(&interval_lock);
+      cd_panel("oldGlass", frame.seq, glass_ns, last, frame.generation);
+      pthread_mutex_unlock(&interval_lock);
+      glass_ns = 0;
     }
     // With no time of the panel's, the frame was shown all the same: the host says so with none.
     int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
@@ -1939,6 +2015,23 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setAlpha(JNIEnv* env, jcl
   pthread_mutex_unlock(&g_lock);
 }
 
+// UI sampling is optional. Skip a busy sample rather than waiting on a dump.
+JNIEXPORT jlongArray JNICALL Java_dev_foldora_o3_DisplayLink_cadenceCountsNative(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (pthread_mutex_trylock(&interval_lock)) return NULL;
+  if (!cd_page || !cd_read(&cd_page->kernel_hz)) {
+    pthread_mutex_unlock(&interval_lock);
+    return NULL;
+  }
+  jlong values[] = {cadence_session, presented.generation, cd_read(&cd_page->panel_epoch),
+                    cd_read(&cd_page->inner), cd_read(&cd_page->visible_begins),
+                    cd_read(&cd_page->visible_glass), presented.missing};
+  pthread_mutex_unlock(&interval_lock);
+  jlongArray result = (*env)->NewLongArray(env, 7);
+  if (result) (*env)->SetLongArrayRegion(env, result, 0, 7, values);
+  return result;
+}
+
 // How many frames the host has sent: the panel tells from them when iOS's screen moves.
 JNIEXPORT jlong JNICALL Java_dev_foldora_o3_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
@@ -2098,6 +2191,9 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setDisplayRefreshRate(
     // Don't attribute the rest of an old fling to a different display or rate.
     if (switched || cd_rate((int)(atomic_load(&g_display_rate) + 0.5f)) != cd_rate((int)(hz + 0.5f)))
       cd_motion(mono_ns(), 0, 0);
+    if (cd_page && (switched || atomic_load(&g_display_rate) != hz))
+      cd_trace("rate", (uint64_t)(hz * 1000 + 0.5f), switched, cd_read(&cd_page->inner),
+               cd_read(&cd_page->capped));
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
     pthread_mutex_unlock(&interval_lock);
     send_display_refresh_locked();

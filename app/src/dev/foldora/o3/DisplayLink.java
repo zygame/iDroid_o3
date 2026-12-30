@@ -176,6 +176,13 @@ final class DisplayLink {
     private static native void setFrameRate(float hz, float guestHz, boolean renew);
     static native boolean beginCadence(String path, int trial);
     static native String cadenceSummary();
+    private static native long[] cadenceCountsNative();
+
+    static long[] cadenceCounts() {
+        return LOADED ? cadenceCountsNative() : null;
+    }
+    static native void stallDump(long frames);
+    static native String duoTrace(String path, int bank);
 
     private static native void setAlpha(float alpha);
 

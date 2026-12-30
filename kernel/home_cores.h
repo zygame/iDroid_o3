@@ -20,11 +20,12 @@ namespace idroid::home_cores {
 
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
-constexpr uint32_t kPressMs = 160;
+constexpr uint32_t kPressMs = CD_PRESS_MS;
 constexpr uint32_t kSwipeMs = 240;
-constexpr uint32_t kTapMs = 600;
-constexpr uint32_t kMaxWindowMs = kTapMs;
-constexpr uint64_t kTapDwellNs = 280000000ULL;
+constexpr uint32_t kTapMs = CD_TAP_MS;
+constexpr uint32_t kUnfoldMs = 900;
+constexpr uint32_t kMaxWindowMs = kUnfoldMs;
+constexpr uint64_t kTapDwellNs = kPressMs * 1000000ULL;
 
 // Only the primary Duo contact uses this, on the same path as g_fingers.
 // Coordinates are normalized. Ignore tap jitter and a lift after a pause.
@@ -97,6 +98,30 @@ inline void extend(uint32_t duration) {
   }
 }
 
+// No synthetic touch. A rising angle can start the inner scene while Android
+// still reports the cover display. Renew on handoff and once it starts showing.
+inline void unfold_boost(unsigned stage) {
+  if (!until || !continuous_drag || !cd_interactive()) return;
+  // A confirmed open can take over 600 ms just to request the inner mode.
+  const auto duration = stage == 2 ? kUnfoldMs : kTapMs;
+  extend(duration);
+  if (stage == 1 || stage == 4) cd_write(&cd_page->opening_ns, cd_clock_ns());
+  cd_add(&cd_page->unfold_boosts, 1);
+  cd_panel("foldCpu", stage, duration, cd_read(&cd_page->panel_epoch), 0);
+}
+
+inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
+  if (!cd_page || !previous || (previous == 1) == (next == 1)) return;
+  cd_write(&cd_page->opening_ns, 0);
+  cd_write(&cd_page->closed_ns, next == 1 && cd_interactive() ? now : 0);
+  const bool opening = previous == 1;
+  cd_write(&cd_page->unfold_ns, opening && cd_interactive() ? now : 0);
+  if (opening) cd_add(&cd_page->unfolds, 1);
+  if (cd_backboard_trial(cd_read(&cd_page->trial))) cd_add(&cd_page->panel_epoch, 1);
+  cd_panel("panel", previous, next, cd_read(&cd_page->panel_epoch), now);
+  if (opening) unfold_boost(2);
+}
+
 inline void end() {
   if (until && until->load() && until->exchange(0)) shm::futex_wake_all(until);
 }
@@ -113,15 +138,18 @@ inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
   static Swipe primary{};
   if (continuous_drag && (phase == 0 || touch_cancels(phase))) cd_clear_tap();
   auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
-  if (continuous_drag && phase == 0 && cd_interactive()) duration = kPressMs;
+  const bool interactive = continuous_drag && cd_interactive();
+  if (interactive && phase == 0) duration = kPressMs;
   // A short tap can launch a scene well after the ordinary 80 ms placement ends.
   // Share the bounded window without counting the tap as a fling.
   if (continuous_drag && primary.tap && cd_page) {
     // Measure A as well so a control boot can be compared with E.
-    if (cd_interactive()) duration = kTapMs;
+    if (interactive) duration = kTapMs;
     cd_tap_lift(cd_read(&cd_page->inner) != 0, ns);
   }
-  if (touch_starts(phase)) begin(duration);
+  // Cover the whole tap dwell and keep an existing launch/unfold boost.
+  if (interactive && touch_starts(phase)) extend(duration);
+  else if (touch_starts(phase)) begin(duration);
   else if (touch_cancels(phase)) end();
   else if (continuous_drag && renew_drag(phase, remaining(until->load(), now_ms()))) begin(kLimitMs);
 }
@@ -132,14 +160,22 @@ inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set
   return CPU_COUNT(fast) >= 2 && !CPU_EQUAL(fast, &allowed);
 }
 
+// The compositor can begin a frame on one worker and finish it on another.
+// Keep their affinity masks independent, including across a panel change.
+enum class SwapStage { Begin, End };
 struct Placement {
   std::mutex lock;
   const pid_t main = getpid();
   cpu_set_t saved{}, fast{};
   bool enabled = true, placed = false, backboard = false;
-  std::atomic<pid_t> compositor{0};
-  cpu_set_t comp_saved{}, comp_fast{};
-  bool comp_placed = false;
+  struct Worker {
+    std::atomic<pid_t> tid{0};
+    cpu_set_t saved{}, fast{};
+    bool placed = false;
+
+    void restore() { restore_tid(tid.load(), saved, fast, placed); }
+  };
+  Worker begin, end;
 
   static bool place_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
     if (p || tid <= 0) return false;
@@ -148,30 +184,47 @@ struct Placement {
     return p;
   }
 
-  static void restore_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
-    if (!p || tid <= 0) return;
+  static bool restore_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
+    if (!p || tid <= 0) return false;
     cpu_set_t current{};
     // Leave an intervening change of cpuset or affinity alone.
     const int rc = sched_getaffinity(tid, sizeof current, &current);
     if (rc != 0 && errno == ESRCH) {
       p = false;
-      return;
+      return false;
     }
-    if ((rc != 0 || CPU_EQUAL(&current, &f)) && sched_setaffinity(tid, sizeof s, &s) != 0) {
+    const bool ours = rc == 0 && CPU_EQUAL(&current, &f);
+    if ((rc != 0 || ours) && sched_setaffinity(tid, sizeof s, &s) != 0) {
       if (errno == ESRCH) {
         p = false;
-        return;
+        return false;
       }
       // Do not overwrite the original mask on the next touch.
       logf("home-cores: cannot restore affinity (errno %d)", errno);
-      return;
+      return false;
     }
     p = false;
+    return ours;
+  }
+
+  void place_workers() {  // lock held
+    auto place = [](Worker& w) {
+      if (place_tid(w.tid.load(), w.saved, w.fast, w.placed) && cd_page)
+        cd_add(&cd_page->compositor_placements, 1);
+    };
+    // A single-thread compositor must only save its original mask once.
+    if (begin.tid.load() == end.tid.load()) {
+      if (!begin.placed) place(end);
+      return;
+    }
+    place(end);
+    if (cd_interactive() || !end.tid.load()) place(begin);
   }
 
   void restore() {
     restore_tid(main, saved, fast, placed);
-    restore_tid(compositor.load(std::memory_order_acquire), comp_saved, comp_fast, comp_placed);
+    begin.restore();
+    end.restore();
   }
 };
 
@@ -185,48 +238,89 @@ inline bool needs_watcher(bool selected) {
   p->enabled = selected;
   if (!selected) {
     p->restore();
-    p->compositor.store(0, std::memory_order_release);
+    p->begin.tid.store(0);
+    p->end.tid.store(0);
   }
   return false;
 }
 
-inline void register_compositor_thread() {
+// The first inner SwapBegin may precede the host switch. Do not change
+// the visible panel or route input until the host actually switches.
+inline bool early_inner_worker(int display, uint64_t now) {
+  if (display != 1 || !cd_interactive()) return false;
+  uint64_t start = cd_read(&cd_page->opening_ns);
+  if (!start || now < start || now - start >= kTapMs * 1000000ULL) return false;
+  return __atomic_compare_exchange_n(&cd_page->opening_ns, &start, 0, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+// A worker can serve both panels. After a switch let the target panel's
+// workers register again, without taking the placement lock on every swap.
+inline bool register_panel_worker(uint64_t& seen, int display, const std::atomic<int>& hinged) {
+  const uint64_t epoch = cd_page ? cd_read(&cd_page->panel_epoch) : 0;
+  if (seen == epoch) return false;
+  const int target = hinged.load(std::memory_order_acquire);
+  if (target >= 0 && display != target && cd_interactive()) return false;
+  seen = epoch;
+  return true;
+}
+
+inline void register_compositor_thread(SwapStage stage) {
   auto* p = owner.load(std::memory_order_acquire);
   if (!p || !p->backboard || p->main != getpid()) return;
+  auto& worker = stage == SwapStage::Begin ? p->begin : p->end;
   const pid_t me = gettid();
-  if (me == p->main || p->compositor.load(std::memory_order_acquire) == me) return;
+  if (me == p->main || worker.tid.load() == me) return;
   std::lock_guard guard(p->lock);
-  if (!p->enabled || !p->backboard || p->main != getpid()) return;
-  const pid_t prev = p->compositor.load(std::memory_order_relaxed);
-  if (prev == me) return;
-  if (prev > 0) p->restore_tid(prev, p->comp_saved, p->comp_fast, p->comp_placed);
-  p->compositor.store(me, std::memory_order_release);
-  if (until && remaining(until->load(std::memory_order_acquire), now_ms()) &&
-      (!cd_page || !cd_read(&cd_page->capped))) {
-    if (p->place_tid(me, p->comp_saved, p->comp_fast, p->comp_placed) && cd_page) {
-      cd_add(&cd_page->compositor_placements, 1);
-    }
-  }
+  if (!p->enabled || worker.tid.load() == me) return;
+  worker.restore();
+  if (worker.placed) return;  // retry a failed restore before reusing its saved mask
+  worker.tid.store(me);
+  if (until && remaining(until->load(), now_ms()) && (!cd_page || !cd_read(&cd_page->capped)))
+    p->place_workers();
 }
 
 // A child inherits its creator's affinity. End the placement before cloning
 // a thread or process and keep the watcher out until creation has finished.
-inline std::unique_lock<std::mutex> before_clone() {
-  auto* p = owner.load(std::memory_order_acquire);
-  if (!p) return {};
-  const pid_t me = gettid();
-  if (me == p->main) {
-    std::unique_lock guard(p->lock);
-    p->restore_tid(p->main, p->saved, p->fast, p->placed);
-    return guard;
+struct ClonePlacement {
+  Placement* owner;
+  std::unique_lock<std::mutex> lock;
+  bool* resume = nullptr;
+  cpu_set_t *saved = nullptr, *fast = nullptr;
+
+  bool owns_lock() const { return lock.owns_lock(); }
+
+  void suspend(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& placed) {
+    if (Placement::restore_tid(tid, s, f, placed) && continuous_drag && cd_interactive()) {
+      resume = &placed;
+      saved = &s;
+      fast = &f;
+    }
   }
-  if (me == p->compositor.load(std::memory_order_acquire)) {
-    std::unique_lock guard(p->lock);
-    if (me == p->compositor.load(std::memory_order_relaxed))
-      p->restore_tid(me, p->comp_saved, p->comp_fast, p->comp_placed);
-    return guard;
+
+  explicit ClonePlacement(Placement* p) : owner(p) {
+    if (!p) return;
+    const pid_t me = gettid();
+    if (me != p->main && me != p->begin.tid.load() && me != p->end.tid.load()) return;
+    lock = std::unique_lock(p->lock);
+    if (me == p->main) suspend(me, p->saved, p->fast, p->placed);
+    for (auto* w : {&p->begin, &p->end})
+      if (me == w->tid.load()) suspend(me, w->saved, w->fast, w->placed);
   }
-  return {};
+
+  ~ClonePlacement() {
+    // The watcher may sleep until expiry. Resume only the creator in the
+    // parent, without changing the child's mask or renewing the deadline.
+    if (!resume || getpid() != owner->main || !owner->enabled || !until ||
+        !cd_interactive() || !remaining(until->load(), now_ms())) return;
+    cpu_set_t current{};
+    if (sched_getaffinity(0, sizeof current, &current) == 0 && CPU_EQUAL(&current, saved))
+      *resume = sched_setaffinity(0, sizeof current, fast) == 0;
+  }
+};
+
+inline ClonePlacement before_clone() {
+  return ClonePlacement(owner.load(std::memory_order_acquire));
 }
 
 // A drag extension can keep the placement across iterations. Cancel may
@@ -257,11 +351,7 @@ inline void* watch(void* arg) {
           remaining(end, now_ms()) && until->load() == end) {
         if (!p.placed && p.place_tid(p.main, p.saved, p.fast, p.placed) && p.backboard && cd_page)
           cd_add(&cd_page->placements, 1);
-        if (p.backboard && !p.comp_placed) {
-          const pid_t comp = p.compositor.load(std::memory_order_acquire);
-          if (comp > 0 && p.place_tid(comp, p.comp_saved, p.comp_fast, p.comp_placed) && cd_page)
-            cd_add(&cd_page->compositor_placements, 1);
-        }
+        if (p.backboard) p.place_workers();
       }
     }
     while (until->load() == end) {

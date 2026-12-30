@@ -53,6 +53,45 @@ int main() {
     check(!home_cores::needs_watcher(false) && !state.enabled, "exec of a different image disables placement");
     check(!home_cores::needs_watcher(true) && state.enabled, "reuse the watcher on exec");
     check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
+    static CdPage page{};
+    page.trial = CD_BACKBOARD;
+    page.kernel_hz = 120;
+    cd_page = &page;
+    std::atomic<uint32_t> deadline{};
+    home_cores::until = &deadline;
+    home_cores::continuous_drag = true;
+    if (sched_getaffinity(0, sizeof state.saved, &state.saved) == 0) {
+      CPU_ZERO(&state.fast);
+      for (int i = 0; i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &state.saved)) {
+          CPU_SET(i, &state.fast);
+          break;
+        }
+      if (sched_setaffinity(0, sizeof state.fast, &state.fast) == 0) {
+        state.placed = true;
+        home_cores::extend(home_cores::kTapMs);
+        const auto end = deadline.load();
+        cpu_set_t child{}, current{};
+        {
+          auto guard = home_cores::before_clone();
+          std::thread worker([&] { sched_getaffinity(0, sizeof child, &child); });
+          worker.join();
+        }
+        sched_getaffinity(0, sizeof current, &current);
+        check(CPU_EQUAL(&child, &state.saved) && state.placed && CPU_EQUAL(&current, &state.fast) &&
+                  deadline.load() == end, "resume only the creator within the original tap window");
+        {
+          auto guard = home_cores::before_clone();
+          deadline = 0;
+        }
+        sched_getaffinity(0, sizeof current, &current);
+        check(!state.placed && CPU_EQUAL(&current, &state.saved), "cancel during clone prevents re-placement");
+        state.restore();
+      }
+    }
+    cd_page = nullptr;
+    home_cores::until = nullptr;
+    home_cores::continuous_drag = false;
     home_cores::owner = nullptr;
   }
   {
@@ -75,21 +114,32 @@ int main() {
     const pid_t self_tid = gettid();
     // Simulate a registered compositor thread distinct from main (fake main is bypassed by calling
     // before_clone only when main != self_tid, or test direct restore/disable semantics).
-    state.compositor.store(self_tid + 1, std::memory_order_release);
-    home_cores::register_compositor_thread();
-    check(state.compositor.load() == self_tid + 1,
+    state.end.tid.store(self_tid + 1, std::memory_order_release);
+    home_cores::register_compositor_thread(home_cores::SwapStage::End);
+    check(state.end.tid.load() == self_tid + 1,
           "register_compositor_thread ignores main thread");
-    check(!home_cores::needs_watcher(false) && !state.enabled && state.compositor.load() == 0,
+    check(!home_cores::needs_watcher(false) && !state.enabled && state.end.tid.load() == 0,
           "needs_watcher(false) clears compositor registration");
-    // When compositor matches calling thread in a forked/worker thread, before_clone locks it.
-    std::atomic<bool> comp_locked{false};
-    std::thread worker([&] {
-      state.enabled = true;
-      home_cores::register_compositor_thread();
-      comp_locked.store(state.compositor.load() == gettid() && home_cores::before_clone().owns_lock());
+    state.enabled = true;
+    std::atomic<bool> ready{false}, done{false}, comp_locked{false};
+    std::thread first([&] {
+      home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
+      ready = true;
+      while (!done) std::this_thread::yield();
+      comp_locked = state.begin.tid.load() == gettid() && home_cores::before_clone().owns_lock();
     });
-    worker.join();
-    check(comp_locked.load(), "compositor thread registers and serializes clone under placement lock");
+    while (!ready) std::this_thread::yield();
+    std::thread second([&] {
+      home_cores::register_compositor_thread(home_cores::SwapStage::End);
+      check(state.end.tid.load() == gettid() && home_cores::before_clone().owns_lock(),
+            "compositor end worker serializes clone under placement lock");
+      done = true;
+    });
+    second.join();
+    first.join();
+    check(comp_locked, "compositor begin worker retained alongside end worker");
+    check(!home_cores::needs_watcher(false) && !state.begin.tid && !state.end.tid,
+          "disable clears both compositor workers");
     state.restore();
     home_cores::owner = nullptr;
   }
@@ -266,7 +316,8 @@ int main() {
     };
     check(lift(.7f, 40000000) == 240 && lift(.51f, 1) == 80 && lift(.7f, 40000001) == 80 &&
               lift(.7f, 1, 3) == 80 && swipe.window(2, .7f, .5f, 103) == 80 &&
-              home_cores::remaining(599, UINT32_MAX) == 600 && !home_cores::remaining(602, 1),
+              home_cores::remaining(599, UINT32_MAX) == 600 && home_cores::remaining(899, UINT32_MAX) == 900 &&
+              !home_cores::remaining(902, 1),
           "only a recent substantial swipe gets the bounded post-lift window");
     check(home_cores::renew_drag(1, 0) && home_cores::renew_drag(1, 40) &&
               !home_cores::renew_drag(1, 41) && !home_cores::renew_drag(3, 0),
