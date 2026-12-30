@@ -33,6 +33,7 @@ struct CdBucket {
   uint64_t stalls[4], longest, overlap;
   uint64_t depth[4], untimed;
 };
+enum { CD_PRESS_MS = 280, CD_TAP_MS = 600 };
 struct CdTap {
   uint64_t lift, pending, count, samples, over100, total_ns;
 };
@@ -67,6 +68,7 @@ struct CdPage {
   uint64_t opening_ns, closed_ns;
   uint64_t inner_size;  // width in high word, height in low word
   struct CdHistory history[3];
+  uint64_t inner_queued_ns;
 };
 
 #ifdef __cplusplus
@@ -256,6 +258,14 @@ static inline int cd_since_unfold(uint64_t now, uint64_t window) {
   return start && now >= start && now - start < window;
 }
 
+// Only skip the resize grace when another inner picture has already
+// entered the queue. This says nothing about either producer's readiness.
+static inline int cd_inner_successor(uint64_t queued, uint64_t now) {
+  if (!queued || !cd_since_unfold(now, 3000000000ULL) || !cd_read(&cd_page->inner)) return 0;
+  const uint64_t latest = cd_read(&cd_page->inner_queued_ns);
+  return latest > queued && latest <= now;
+}
+
 // During the panel transition avoid a burst of widget exits and relaunches.
 // Keep the normal RAM-pressure budget and suspended-app policy independent.
 static inline int cd_unfold_limit(uint64_t now, int hidden, long pct, long floor_pct) {
@@ -283,7 +293,7 @@ static inline void cd_tap_lift(int display, uint64_t ns) {
 static inline int cd_tap_pace(int display, uint64_t queued, uint64_t now) {
   if (!cd_interactive()) return 0;
   uint64_t lift = cd_read(&cd_page->taps[display].lift);
-  return lift && queued >= lift && now >= queued && now - lift < 450000000;
+  return lift && queued >= lift && now >= queued && now - lift < CD_TAP_MS * 1000000ULL;
 }
 
 // This is the next visible SwapBegin, which may still belong to a previous animation.

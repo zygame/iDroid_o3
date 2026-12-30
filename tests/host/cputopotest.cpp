@@ -75,21 +75,32 @@ int main() {
     const pid_t self_tid = gettid();
     // Simulate a registered compositor thread distinct from main (fake main is bypassed by calling
     // before_clone only when main != self_tid, or test direct restore/disable semantics).
-    state.compositor.store(self_tid + 1, std::memory_order_release);
-    home_cores::register_compositor_thread();
-    check(state.compositor.load() == self_tid + 1,
+    state.end.tid.store(self_tid + 1, std::memory_order_release);
+    home_cores::register_compositor_thread(home_cores::SwapStage::End);
+    check(state.end.tid.load() == self_tid + 1,
           "register_compositor_thread ignores main thread");
-    check(!home_cores::needs_watcher(false) && !state.enabled && state.compositor.load() == 0,
+    check(!home_cores::needs_watcher(false) && !state.enabled && state.end.tid.load() == 0,
           "needs_watcher(false) clears compositor registration");
-    // When compositor matches calling thread in a forked/worker thread, before_clone locks it.
-    std::atomic<bool> comp_locked{false};
-    std::thread worker([&] {
-      state.enabled = true;
-      home_cores::register_compositor_thread();
-      comp_locked.store(state.compositor.load() == gettid() && home_cores::before_clone().owns_lock());
+    state.enabled = true;
+    std::atomic<bool> ready{false}, done{false}, comp_locked{false};
+    std::thread first([&] {
+      home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
+      ready = true;
+      while (!done) std::this_thread::yield();
+      comp_locked = state.begin.tid.load() == gettid() && home_cores::before_clone().owns_lock();
     });
-    worker.join();
-    check(comp_locked.load(), "compositor thread registers and serializes clone under placement lock");
+    while (!ready) std::this_thread::yield();
+    std::thread second([&] {
+      home_cores::register_compositor_thread(home_cores::SwapStage::End);
+      check(state.end.tid.load() == gettid() && home_cores::before_clone().owns_lock(),
+            "compositor end worker serializes clone under placement lock");
+      done = true;
+    });
+    second.join();
+    first.join();
+    check(comp_locked, "compositor begin worker retained alongside end worker");
+    check(!home_cores::needs_watcher(false) && !state.begin.tid && !state.end.tid,
+          "disable clears both compositor workers");
     state.restore();
     home_cores::owner = nullptr;
   }

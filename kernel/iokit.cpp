@@ -3801,6 +3801,9 @@ void swap_end(Swap swap) {
   }
   g_displays->queued[swap.display].fetch_add(1, std::memory_order_relaxed);
   g_swaps.push_back(std::move(swap));
+  const auto& queued = g_swaps.back();
+  if (cd_page && queued.display == 1 && queued.presentable && queued.surface)
+    cd_write(&cd_page->inner_queued_ns, queued.queued_ns);
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
@@ -8050,13 +8053,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static thread_local uint64_t begin_epoch = UINT64_MAX;
           if (home_cores::register_panel_worker(begin_epoch, display, g_displays->hinged))
-            home_cores::register_compositor_thread();
+            home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
           static std::atomic<uint32_t> swap_id{0};
           oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
             const uint64_t now = frames_now_ns();
             if (home_cores::early_inner_worker(display, now)) {
-              home_cores::register_compositor_thread();
+              home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
               cd_panel("early", display, oscal[0], now, 0);
             }
             cd_tick(CD_BEGIN, now);
@@ -8073,7 +8076,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // puts it under the frame's performance hint (gpu.h), once.
           static thread_local uint64_t end_epoch = UINT64_MAX;
           if (home_cores::register_panel_worker(end_epoch, display, g_displays->hinged))
-            home_cores::register_compositor_thread();
+            home_cores::register_compositor_thread(home_cores::SwapStage::End);
           static thread_local bool frame_thread = false;
           if (!frame_thread) {
             frame_thread = true;

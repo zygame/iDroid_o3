@@ -53,6 +53,18 @@ int main() {
   on_panel_change(2, 3, start + 1000);
   assert(!page.opening_ns && page.unfold_boosts == 3 && page.unfolds == 1 && page.unfold_ns == start);
   assert(!page.taps[1].count && remaining(deadline, now_ms()) <= kTapMs);
+  page.inner = 1;
+  page.inner_queued_ns = start + 20;
+  assert(cd_inner_successor(start + 1, start + 50));
+  assert(!cd_inner_successor(0, start + 50));
+  assert(!cd_inner_successor(start + 20, start + 50));
+  assert(!cd_inner_successor(start + 1, start + 19));
+  assert(!cd_inner_successor(start + 1, start + 3000000000ULL));
+  page.capped = 1;
+  assert(!cd_inner_successor(start + 1, start + 50));
+  page.capped = 0;
+  page.inner = 0;
+  assert(!cd_inner_successor(start + 1, start + 50));
   assert(!register_panel_worker(seen, 0, target));  // old worker may serve the new display
   assert(register_panel_worker(seen, 1, target));
   assert(!register_panel_worker(seen, 1, target));
@@ -96,6 +108,66 @@ int main() {
 }
 """)
 
+    def test_first_copy_budget(self):
+        # Run the host's wait code with a deterministic clock and a scripted copy reply.
+        src = (ROOT / 'gpu/host/gpu-host.cpp').read_text()
+        a = src.index('    const bool rebuilding = first_after_resize_')
+        b = src.index('    const uint64_t notified', a)
+        self.run_cpp(r"""
+#include "kernel/duo_cadence.h"
+#include <cassert>
+#include <chrono>
+#include <utility>
+enum class CopyState { kPending, kDrawn, kRefused };
+struct Copy { CopyState state; };
+struct Wait {
+  int calls = 0;
+  int answer;
+  Copy& copy;
+  std::chrono::steady_clock::time_point first;
+  template<class F> bool wait_until(int&, std::chrono::steady_clock::time_point deadline, F ready) {
+    if (++calls == 1) first = deadline;
+    else assert(calls == 2 && deadline - first == std::chrono::milliseconds(50));
+    if (answer == calls) copy.state = CopyState::kDrawn;
+    return ready();
+  }
+};
+static uint64_t record_now_ns() { return 6910487262400ULL; }
+int main() {
+  static CdPage page{};
+  cd_page = &page;
+  page.trial = CD_BACKBOARD;
+  page.kernel_hz = 120;
+  page.inner = 1;
+  page.unfold_ns = 6910372485504ULL;
+  auto run = [](int answer, bool resize, int budget, int render, int expected, bool drawn) {
+    constexpr int kPresentDrawnMs = 50;
+    int present_drawn_ms_ = budget, render_ms = render, hold = 0;
+    bool first_after_resize_ = resize;
+    uint32_t swap = 4782;
+    uint64_t since_ns = 6910415686784ULL;
+    std::pair<int, Copy> entry{};
+    auto pending = &entry;
+    Wait copy_changed_{0, answer, entry.second, {}};
+""" + src[a:b] + r"""
+    assert(!first_after_resize_ && drawn_ms == expected);
+    assert((entry.second.state == CopyState::kDrawn) == drawn);
+  };
+  page.inner_queued_ns = 6910460791872ULL; // next inner swap queued within the first 50 ms
+  run(0, true, 50, 0, 50, false);
+  run(0, true, 50, 30, 80, false);
+  run(1, true, 50, 0, 50, true);
+  run(0, true, 120, 0, 120, false);
+  page.capped = 1;
+  run(2, true, 50, 0, 100, true);
+  page.capped = 0;
+  page.inner_queued_ns = 0;
+  run(2, true, 50, 0, 100, true);
+  run(0, true, 50, 0, 100, false);
+  run(0, false, 50, 0, 50, false);
+}
+""")
+
     def test_tap(self):
         self.run_cpp(r"""
 #include "kernel/home_cores.h"
@@ -112,16 +184,22 @@ int main() {
   continuous_drag = true;
   auto touch = [](int phase, uint64_t ns, float x=.5f) { on_touch_phase(phase, x, .5f, ns); };
   auto lift = [&] { touch(0, 100000000); touch(2, 206000000); };
+  extend(kTapMs);
+  const auto existing = deadline.load();
+  touch(0, 1);
+  assert(deadline.load() == existing);  // cover press during launch
+  touch(3, 2);
+  assert(!deadline);
   touch(0, 100000000);
-  assert(remaining(deadline.load(), now_ms()) > kLimitMs &&
+  assert(remaining(deadline.load(), now_ms()) > kSwipeMs &&
          remaining(deadline.load(), now_ms()) <= kPressMs);
   touch(2, 206000000);
   assert(remaining(deadline.load(), now_ms()) > kSwipeMs &&
          remaining(deadline.load(), now_ms()) <= kTapMs);
   assert(!cd_tap_pace(0, 205999999, 206000000));
   assert(!cd_tap_pace(1, 206000000, 206000000));
-  assert(cd_tap_pace(0, 206000000, 655999999));
-  assert(!cd_tap_pace(0, 206000000, 656000000));
+  assert(cd_tap_pace(0, 206000000, 805999999));
+  assert(!cd_tap_pace(0, 206000000, 806000000));
   cd_tap_begin(1, 209000000);
   cd_tap_begin(0, 205999999);
   cd_tap_begin(0, 444000000);
@@ -151,10 +229,10 @@ int main() {
   page.inner = 1;
   end();
   touch(0, 100000000);
-  assert(remaining(deadline, now_ms()) > kPressMs && remaining(deadline, now_ms()) <= kInnerPressMs);
+  assert(remaining(deadline, now_ms()) > kSwipeMs && remaining(deadline, now_ms()) <= kPressMs);
   extend(kTapMs);
   touch(0, 100000001);
-  assert(remaining(deadline, now_ms()) > kInnerPressMs);
+  assert(remaining(deadline, now_ms()) > kPressMs);
   lift();
   assert(page.taps[1].pending && !tap.pending);
   touch(0, 300000000);

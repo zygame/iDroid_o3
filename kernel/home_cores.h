@@ -20,12 +20,11 @@ namespace idroid::home_cores {
 
 inline std::atomic<uint32_t>* until;  // in the shared arena, null unless requested
 constexpr uint32_t kLimitMs = 80;
-constexpr uint32_t kPressMs = 160;
-constexpr uint32_t kInnerPressMs = 280;
+constexpr uint32_t kPressMs = CD_PRESS_MS;
 constexpr uint32_t kSwipeMs = 240;
-constexpr uint32_t kTapMs = 600;
+constexpr uint32_t kTapMs = CD_TAP_MS;
 constexpr uint32_t kMaxWindowMs = kTapMs;
-constexpr uint64_t kTapDwellNs = 280000000ULL;
+constexpr uint64_t kTapDwellNs = kPressMs * 1000000ULL;
 
 // Only the primary Duo contact uses this, on the same path as g_fingers.
 // Coordinates are normalized. Ignore tap jitter and a lift after a pause.
@@ -136,17 +135,17 @@ inline void on_touch_phase(uint32_t phase, float x, float y, uint64_t ns) {
   static Swipe primary{};
   if (continuous_drag && (phase == 0 || touch_cancels(phase))) cd_clear_tap();
   auto duration = continuous_drag ? primary.window(phase, x, y, ns) : kLimitMs;
-  const bool inner_press = continuous_drag && phase == 0 && cd_interactive() && cd_read(&cd_page->inner);
-  if (continuous_drag && phase == 0 && cd_interactive()) duration = kPressMs;
+  const bool interactive = continuous_drag && cd_interactive();
+  if (interactive && phase == 0) duration = kPressMs;
   // A short tap can launch a scene well after the ordinary 80 ms placement ends.
   // Share the bounded window without counting the tap as a fling.
   if (continuous_drag && primary.tap && cd_page) {
     // Measure A as well so a control boot can be compared with E.
-    if (cd_interactive()) duration = kTapMs;
+    if (interactive) duration = kTapMs;
     cd_tap_lift(cd_read(&cd_page->inner) != 0, ns);
   }
   // Cover the whole tap dwell and keep an existing launch/unfold boost.
-  if (inner_press) extend(kInnerPressMs);
+  if (interactive && touch_starts(phase)) extend(duration);
   else if (touch_starts(phase)) begin(duration);
   else if (touch_cancels(phase)) end();
   else if (continuous_drag && renew_drag(phase, remaining(until->load(), now_ms()))) begin(kLimitMs);
@@ -158,14 +157,22 @@ inline bool choose(const cpu_topo::Info& info, const cpu_set_t& allowed, cpu_set
   return CPU_COUNT(fast) >= 2 && !CPU_EQUAL(fast, &allowed);
 }
 
+// The compositor can begin a frame on one worker and finish it on another.
+// Keep their affinity masks independent, including across a panel change.
+enum class SwapStage { Begin, End };
 struct Placement {
   std::mutex lock;
   const pid_t main = getpid();
   cpu_set_t saved{}, fast{};
   bool enabled = true, placed = false, backboard = false;
-  std::atomic<pid_t> compositor{0};
-  cpu_set_t comp_saved{}, comp_fast{};
-  bool comp_placed = false;
+  struct Worker {
+    std::atomic<pid_t> tid{0};
+    cpu_set_t saved{}, fast{};
+    bool placed = false;
+
+    void restore() { restore_tid(tid.load(), saved, fast, placed); }
+  };
+  Worker begin, end;
 
   static bool place_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
     if (p || tid <= 0) return false;
@@ -195,9 +202,24 @@ struct Placement {
     p = false;
   }
 
+  void place_workers() {  // lock held
+    auto place = [](Worker& w) {
+      if (place_tid(w.tid.load(), w.saved, w.fast, w.placed) && cd_page)
+        cd_add(&cd_page->compositor_placements, 1);
+    };
+    // A single-thread compositor must only save its original mask once.
+    if (begin.tid.load() == end.tid.load()) {
+      if (!begin.placed) place(end);
+      return;
+    }
+    place(end);
+    if (cd_interactive() || !end.tid.load()) place(begin);
+  }
+
   void restore() {
     restore_tid(main, saved, fast, placed);
-    restore_tid(compositor.load(std::memory_order_acquire), comp_saved, comp_fast, comp_placed);
+    begin.restore();
+    end.restore();
   }
 };
 
@@ -211,7 +233,8 @@ inline bool needs_watcher(bool selected) {
   p->enabled = selected;
   if (!selected) {
     p->restore();
-    p->compositor.store(0, std::memory_order_release);
+    p->begin.tid.store(0);
+    p->end.tid.store(0);
   }
   return false;
 }
@@ -231,28 +254,25 @@ inline bool early_inner_worker(int display, uint64_t now) {
 inline bool register_panel_worker(uint64_t& seen, int display, const std::atomic<int>& hinged) {
   const uint64_t epoch = cd_page ? cd_read(&cd_page->panel_epoch) : 0;
   if (seen == epoch) return false;
-  if (epoch && cd_interactive() && display != hinged.load(std::memory_order_acquire)) return false;
+  const int target = hinged.load(std::memory_order_acquire);
+  if (target >= 0 && display != target && cd_interactive()) return false;
   seen = epoch;
   return true;
 }
 
-inline void register_compositor_thread() {
+inline void register_compositor_thread(SwapStage stage) {
   auto* p = owner.load(std::memory_order_acquire);
   if (!p || !p->backboard || p->main != getpid()) return;
+  auto& worker = stage == SwapStage::Begin ? p->begin : p->end;
   const pid_t me = gettid();
-  if (me == p->main || p->compositor.load(std::memory_order_acquire) == me) return;
+  if (me == p->main || worker.tid.load() == me) return;
   std::lock_guard guard(p->lock);
-  if (!p->enabled || !p->backboard || p->main != getpid()) return;
-  const pid_t prev = p->compositor.load(std::memory_order_relaxed);
-  if (prev == me) return;
-  if (prev > 0) p->restore_tid(prev, p->comp_saved, p->comp_fast, p->comp_placed);
-  p->compositor.store(me, std::memory_order_release);
-  if (until && remaining(until->load(std::memory_order_acquire), now_ms()) &&
-      (!cd_page || !cd_read(&cd_page->capped))) {
-    if (p->place_tid(me, p->comp_saved, p->comp_fast, p->comp_placed) && cd_page) {
-      cd_add(&cd_page->compositor_placements, 1);
-    }
-  }
+  if (!p->enabled || worker.tid.load() == me) return;
+  worker.restore();
+  if (worker.placed) return;  // retry a failed restore before reusing its saved mask
+  worker.tid.store(me);
+  if (until && remaining(until->load(), now_ms()) && (!cd_page || !cd_read(&cd_page->capped)))
+    p->place_workers();
 }
 
 // A child inherits its creator's affinity. End the placement before cloning
@@ -266,10 +286,10 @@ inline std::unique_lock<std::mutex> before_clone() {
     p->restore_tid(p->main, p->saved, p->fast, p->placed);
     return guard;
   }
-  if (me == p->compositor.load(std::memory_order_acquire)) {
+  if (me == p->begin.tid.load() || me == p->end.tid.load()) {
     std::unique_lock guard(p->lock);
-    if (me == p->compositor.load(std::memory_order_relaxed))
-      p->restore_tid(me, p->comp_saved, p->comp_fast, p->comp_placed);
+    if (me == p->begin.tid.load()) p->begin.restore();
+    if (me == p->end.tid.load()) p->end.restore();
     return guard;
   }
   return {};
@@ -303,11 +323,7 @@ inline void* watch(void* arg) {
           remaining(end, now_ms()) && until->load() == end) {
         if (!p.placed && p.place_tid(p.main, p.saved, p.fast, p.placed) && p.backboard && cd_page)
           cd_add(&cd_page->placements, 1);
-        if (p.backboard && !p.comp_placed) {
-          const pid_t comp = p.compositor.load(std::memory_order_acquire);
-          if (comp > 0 && p.place_tid(comp, p.comp_saved, p.comp_fast, p.comp_placed) && cd_page)
-            cd_add(&cd_page->compositor_placements, 1);
-        }
+        if (p.backboard) p.place_workers();
       }
     }
     while (until->load() == end) {

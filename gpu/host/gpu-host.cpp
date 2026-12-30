@@ -490,6 +490,9 @@ class Host {
       display_out_->set_boost_callback(
           [](void* ctx, uint32_t kind, uint32_t duration_ms) {
             auto* h = static_cast<Host*>(ctx);
+            // Match the kernel placement window, including time before the first swap.
+            if (cd_interactive())
+              duration_ms = kind == kDisplayBoostPress ? CD_PRESS_MS : CD_TAP_MS;
             if (g_frame_hint) h->frame_hint_.notify_interaction(kind, duration_ms);
             if (cd_page) cd_add(&cd_page->tap_boosts, 1);
           },
@@ -4880,9 +4883,23 @@ class Host {
     const bool rebuilding = first_after_resize_ && present_drawn_ms_ == kPresentDrawnMs;
     first_after_resize_ = false;
     const int normal_ms = present_drawn_ms_ + render_ms;
-    const int drawn_ms = normal_ms + (rebuilding ? kPresentDrawnMs : 0);
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
-                           [&] { return pending->second.state != CopyState::kPending; });
+    int drawn_ms = normal_ms;
+    const auto start = std::chrono::steady_clock::now();
+    auto wait_for_reply = [&] {
+      return copy_changed_.wait_until(hold, start + std::chrono::milliseconds(drawn_ms),
+                                      [&] { return pending->second.state != CopyState::kPending; });
+    };
+    if (!wait_for_reply() && rebuilding) {
+      // The swap worker is serial. Leave a pending copy unconfirmed and
+      // retain its release signals as usual, but don't make a queued inner
+      // frame wait out a second grace period behind it.
+      if (swap && cd_inner_successor(since_ns, record_now_ns())) {
+        cd_panel("nextDraw", swap, since_ns, cd_read(&cd_page->inner_queued_ns), drawn_ms);
+      } else {
+        drawn_ms += kPresentDrawnMs;
+        wait_for_reply();
+      }
+    }
     const uint64_t notified = entering ? record_now_ns() : 0;
     const CopyState state = pending->second.state;
     if (rebuilding || state == CopyState::kPending)
