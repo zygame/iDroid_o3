@@ -224,6 +224,15 @@ inline bool task_held() {
 }
 // Waits out the hold; returns early in a thread that thread_terminate is ending.
 void wait_task_hold();
+// Optional main-thread callback invoked when the process resumes from a TaskHold.
+inline void (*g_task_hold_resumed)() = nullptr;
+inline std::atomic<uint32_t> g_task_hold_seen_seq{0};
+inline void arm_task_hold_resumed(void (*fn)()) {
+  g_task_hold_seen_seq.store(
+      g_task_hold ? g_task_hold->seq.load(std::memory_order_acquire) : 0,
+      std::memory_order_relaxed);
+  g_task_hold_resumed = fn;
+}
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
@@ -258,7 +267,7 @@ void install_signal_handlers();
 // --probe ADDR[:HITS[:REG:OFF[:OFF2]]] (hex address and offsets): log the registers when guest code reaches ADDR (in the programs
 // --only names, or all). probes_arm() plants them once the image is mapped.
 // Logs the return addresses of the guest frames from the frame record at fp outwards.
-void log_guest_frames(uint64_t fp);
+void log_guest_frames(uint64_t fp, int tid = 0);
 void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp);
 // Logs the reasons the process's libraries left for the crash reporter (their __crash_info).
 void log_crash_messages();

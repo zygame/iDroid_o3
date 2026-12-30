@@ -128,6 +128,36 @@ int main() {
     s.pace.not_before(++s.swap, s.beat + k60 + kLead, s.beat, kLead, k60);
     check(!s.pace.later(), "display period transition clears interactive history");
   }
+  {
+    Stream s(k120);
+    for (int i = 0; i < 12; ++i) s.frame(k120, kMs, 1);
+    check(s.pace.later() == 3, "pre-tap 120 Hz builds depth 3");
+    const uint32_t old = ++s.swap;
+    s.beat += k120;
+    s.pace.not_before(old, s.beat + k120 + kLead, s.beat, kLead, k120);
+    bool zeroed = true;
+    for (int i = 0; i < 12; ++i) {
+      s.beat += k120;
+      const auto asked = s.beat + k120 + kLead;
+      const auto target = s.pace.not_before(++s.swap, asked, s.beat, kLead, k120, false, true);
+      if (!i) s.pace.shown(old, asked + 3 * k120, 0, 0);
+      zeroed &= target == asked - k120 / 4;
+      s.pace.shown(s.swap, asked + 2 * k120, 0, 0);
+      zeroed &= s.pace.later() == 0;
+    }
+    check(zeroed, "immediate tap clamps depth to 0 and ignores stale/late feedback");
+    const uint32_t tap_swap = ++s.swap;
+    s.beat += k120;
+    const auto tap_asked = s.beat + k120 + kLead;
+    s.pace.not_before(tap_swap, tap_asked, s.beat, kLead, k120, true, true);
+    s.beat += k120;
+    const auto after_asked = s.beat + k120 + kLead;
+    const auto after_target =
+        s.pace.not_before(++s.swap, after_asked, s.beat, kLead, k120, true, false);
+    s.pace.shown(tap_swap, tap_asked + 2 * k120, 0, 0);
+    check(after_target == after_asked - k120 / 4 && s.pace.later() == 0,
+          "immediate overrides interactive and blocks stale tap feedback from raising depth");
+  }
   for (const auto p : {k60, k120}) {
     Stream s(p);
     const auto first = s.issue();

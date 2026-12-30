@@ -81,6 +81,14 @@ enum {
   kDisplaySlack = 0x4c534449,       // 'IDSL'
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
+  kDisplayBoost = 0x53425849,      // 'IXBS'
+};
+
+enum {
+  kDisplayBoostPress = 1,
+  kDisplayBoostTap = 2,
+  kDisplayBoostMinMs = 80,
+  kDisplayBoostMaxMs = 600,
 };
 
 enum {
@@ -217,4 +225,21 @@ static inline int display_next_packet_kind(uint32_t magic) {
   if (magic == kDisplayFrame) return 1;
   if (magic == kDisplayFrameTime) return 2;
   return 0;
+}
+
+static inline struct DisplayPacket display_make_boost_packet(uint32_t kind, uint32_t duration_ms) {
+  struct DisplayPacket p = {kDisplayBoost, kind, duration_ms, 0, 0};
+  return p;
+}
+
+static inline int display_parse_boost_packet(const struct DisplayPacket* p, uint32_t* kind,
+                                             uint32_t* duration_ms) {
+  if (!p || p->magic != kDisplayBoost) return 0;
+  if (p->a != kDisplayBoostPress && p->a != kDisplayBoostTap) return 0;
+  uint32_t ms = p->b;
+  if (ms == 0 || ms < kDisplayBoostMinMs) ms = kDisplayBoostMinMs;
+  else if (ms > kDisplayBoostMaxMs) ms = kDisplayBoostMaxMs;
+  if (kind) *kind = p->a;
+  if (duration_ms) *duration_ms = ms;
+  return 1;
 }

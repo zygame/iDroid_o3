@@ -99,7 +99,10 @@ These are what a host on another system replaces.
   (`kernel/display_link.h`).
 - The display link is a socket in Linux's abstract namespace.
 - Frame pacing uses Android's performance hints (`gpu/host/frame_hint.hpp`,
-  `kFrameThread`).
+  `kFrameThread`). A warm app resume sends this operation with kind 3 on
+  its own nonblocking connection and closes without waiting for a reply.
+  The host validates the peer thread as for cold launch (kind 2). It sends
+  no reply for kind 3. A busy or absent host may miss this optional hint.
 - The translator's driver floor and workarounds are for Android's Vulkan drivers
   (`gpu/host/vulkan_adapt.c`, `vulkan_shim.c`, [docs/gpu/](../gpu/README.md)).
 - The GPU host is a process of the same kernel as `ikernel`, so G4 is met by passing

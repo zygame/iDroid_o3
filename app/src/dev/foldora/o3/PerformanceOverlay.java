@@ -3,6 +3,8 @@
 package dev.foldora.o3;
 
 import android.content.Context;
+import android.graphics.Rect;
+import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -78,9 +80,11 @@ final class PerformanceOverlay extends TextView {
     }
 
     private final PanelView panel;
+    private final Rect visibleBounds = new Rect();
     private boolean running;
     private boolean wasConnected;
     private long sampledAt, displayFrames, linkFrames;
+    private long[] counts;
     private String path, driver;
 
     private final Runnable sample = new Runnable() {
@@ -115,6 +119,16 @@ final class PerformanceOverlay extends TextView {
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         return false;  // touches pass straight through to the panel underneath
+    }
+
+    @Override
+    public boolean gatherTransparentRegion(Region region) {
+        if (region == null || layerAngle() == 0) return super.gatherTransparentRegion(region);
+        // SurfaceView punches a hole in the window. View normally subtracts the
+        // transformed origin plus the *unrotated* size, which can miss the entire
+        // counter when Duo's landscape window is held upright. Map all four corners.
+        if (getGlobalVisibleRect(visibleBounds)) region.op(visibleBounds, Region.Op.DIFFERENCE);
+        return true;
     }
 
     static boolean enabled(Context context) {
@@ -160,6 +174,7 @@ final class PerformanceOverlay extends TextView {
     }
 
     private void resetWindow(long displays, PanelView.PerformanceSnapshot state) {
+        counts = DisplayLink.cadenceCounts();
         sampledAt = SystemClock.elapsedRealtimeNanos();
         displayFrames = displays;
         linkFrames = state.linkFrames;
@@ -181,6 +196,9 @@ final class PerformanceOverlay extends TextView {
         if (driver == null && displays > displayFrames) driver = readDriver();
         Sample s = Sample.compute(displayFrames, displays, linkFrames, state.linkFrames,
                 now - sampledAt, state.connected, path, driver);
+        long[] next = DisplayLink.cadenceCounts();
+        String rates = CadenceRates.line(counts, next, now - sampledAt, displays > displayFrames);
+        counts = next;
         sampledAt = now;
         displayFrames = displays;
         linkFrames = state.linkFrames;
@@ -190,7 +208,9 @@ final class PerformanceOverlay extends TextView {
             renderWaiting(state);
             return;
         }
-        renderSample(s, state);
+        boolean hardware = state.connected && state.panelOn && !s.mixed
+                && s.path != null && s.path.startsWith("GPU");
+        renderSample(s, state, hardware ? rates : null);
     }
 
     private int modeHz() {
@@ -224,8 +244,9 @@ final class PerformanceOverlay extends TextView {
         setText(first + "\n" + secondLine(state));
     }
 
-    private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
+    private void renderSample(Sample s, PanelView.PerformanceSnapshot state, String rates) {
+        String extra = rates == null ? "" : rates + "\n";
+        setText(extra + formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
     }
 
     private static String secondLine(PanelView.PerformanceSnapshot state) {
@@ -258,13 +279,15 @@ final class PerformanceOverlay extends TextView {
         return super.onApplyWindowInsets(insets);
     }
 
+    private int layerAngle() {
+        return getParent() instanceof View ? Math.round(((View) getParent()).getRotation()) : 0;
+    }
+
     @android.annotation.TargetApi(30)
     private int safeTopApi30(WindowInsets insets) {
         android.graphics.Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()
                 | WindowInsets.Type.displayCutout());
-        int angle = getParent() instanceof android.view.View
-                ? Math.round(((android.view.View) getParent()).getRotation()) : 0;
-        switch (angle) {
+        switch (layerAngle()) {
             case -90: return safe.left;
             case -180: return safe.bottom;
             case -270: return safe.right;

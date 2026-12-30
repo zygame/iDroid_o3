@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include "duo_dump.h"
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -158,6 +159,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     readahead::reset_launch_window();
     g_reaper.store(kIdle, std::memory_order_relaxed);
     g_frame_thread_sent = false;
+    arm_task_hold_resumed(nullptr);
   }
   gpu::after_fork(child == 0);
   if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
@@ -228,6 +230,7 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
+  bool app_boostable;             // foreground .app eligible for launch/warm-resume boost
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
@@ -1224,6 +1227,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
       ++me.argc;
     }
     // Here, for pid_suspend may already hold this process, and sets this under the same lock.
+    me.app_boostable = false;
     set_oom_score_adj(getpid(), stored, me.hold.held);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
@@ -1365,6 +1369,30 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   return request.error;
 }
 
+// Each guest signals itself, never a PID read from a potentially stale log.
+// A process-shared futex keeps this independent of the compositor and PID 1.
+static void* duo_dump_main(void*) {
+  pthread_setname_np(pthread_self(), "duo-dump");
+  cd_watch_dumps([](unsigned gen, unsigned sample) {
+    const auto tid = cd_read(&cd_page->swap_tid);
+    char path[96], wchan[80] = "unavailable";
+    snprintf(path, sizeof path, "/proc/self/task/%llu/wchan", (unsigned long long)tid);
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      const ssize_t n = ::read(fd, wchan, sizeof wchan - 1);
+      if (n > 0) wchan[n] = 0;
+      ::close(fd);
+    }
+    const int rc = ::kill(getpid(), kDumpSignal);
+    const int error = rc ? errno : 0;
+    cd_trace("dump", gen, error, sample, tid);
+    logf("ikernel: Duo dump gen=%u sample=%u host=%d requested_ms=%llu error=%d display-swap=%llu wchan=%s",
+         gen, sample, getpid(), (unsigned long long)(cd_read(&cd_page->dump_ns) / 1000000),
+         error, (unsigned long long)tid, wchan);
+  });
+  return nullptr;
+}
+
 static void* resume_warm_main(void*) {
   pthread_setname_np(pthread_self(), "resume-warm");
   (void)setpriority(PRIO_PROCESS, 0, 2);
@@ -1397,6 +1425,13 @@ static void* resume_warm_main(void*) {
   return nullptr;
 }
 
+static void on_warm_resume() {
+  launch_boost::begin_with(cpu_topo::info(), launch_boost::kWarmLimitNs);
+  cd_trace("warmSend", 0, 0, 0, 0);
+  const bool sent = gpu::notify_warm_resume();
+  cd_trace("warmSent", sent, 0, 0, 0);
+}
+
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
   // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
@@ -1422,6 +1457,23 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 static void set_assumed_identity(const Cred& cr);
 static void clear_assumed_identity();
 
+// Duo's fixed panel heartbeat is already in Hz. Ask Core Animation not to
+// treat it as an adaptive subframe clock. Inspect the final inherited and
+// injected entries together, without consuming a --system-env slot.
+static bool duo_disable_apt(const char* machine, const char* panel, const char* const* env, int count) {
+  if (!panel || strcmp(machine, "iPhone19,4") != 0) return false;
+  bool fixed = false;
+  for (int i = 0; i < count; ++i) {
+    const std::string_view item(env[i]);
+    if (item.starts_with("CA_DISABLE_APT=")) return false;
+    if (item.starts_with("CA_HEARTBEAT_RATE=")) {
+      if (item != panel) return false;  // explicit custom heartbeat
+      fixed = true;
+    }
+  }
+  return fixed;
+}
+
 // Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state.
@@ -1436,9 +1488,13 @@ static void clear_assumed_identity();
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  const bool disable_apt = duo_disable_apt(identity::get().machine, g_panel_env, envp_in, nenv);
+  char** envp = static_cast<char**>(calloc(nenv + 1 + disable_apt, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  if (disable_apt) {
+    if (char* entry = strdup("CA_DISABLE_APT=1")) envp[nenv++] = entry;
+  }
   diskimage::ExecRequest request;
   const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
   if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
@@ -1501,6 +1557,7 @@ static void clear_assumed_identity();
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
   launch_boost::end();
   g_frame_thread_sent = false;
+  arm_task_hold_resumed(nullptr);
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
   // cameracaptured's starts are counted in the shared log (LogShare): its
@@ -1829,9 +1886,38 @@ static void clear_assumed_identity();
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
-                               (!strcmp(resolved, "/usr/libexec/backboardd") ||
-                                !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"));
+  const bool backboard = !strcmp(resolved, "/usr/libexec/backboardd") ||
+                         !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
+  const bool boost_backboard = cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) && backboard;
+  if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    // Record the first heartbeat passed to each process, not just --refresh.
+    constexpr char key[] = "CA_HEARTBEAT_RATE=";
+    unsigned matches = 0, apt_entries = 0;
+    bool apt_override = false;
+    uint64_t rate = 0;
+    for (int i = 0; i < nenv; ++i) {
+      if (std::string_view(envp[i]).starts_with("CA_DISABLE_APT=")) {
+        if (!apt_entries++) apt_override = !strcmp(envp[i], "CA_DISABLE_APT=1");
+      }
+      if (strncmp(envp[i], key, sizeof(key) - 1) != 0) continue;
+      if (!matches++) rate = strtoull(envp[i] + sizeof(key) - 1, nullptr, 10);
+    }
+    cd_write(&cd_page->apt_env_one[backboard], apt_override);
+    cd_write(&cd_page->apt_entries[backboard], apt_entries);
+    cd_write(&cd_page->heartbeat[backboard], rate);
+    cd_write(&cd_page->heartbeat_entries[backboard], matches);
+    static std::atomic<pid_t> watcher{0};
+    const pid_t me = getpid();
+    if (watcher.exchange(me) != me) {
+      pthread_t thread;
+      if (int err = create_host_thread(&thread, nullptr, duo_dump_main, nullptr)) {
+        logf("ikernel: Duo dump watcher failed error=%d", err);
+        watcher.store(0);
+      } else {
+        pthread_detach(thread);
+      }
+    }
+  }
   if (home_cores::until && home_cores::needs_watcher(boost_backboard ||
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     auto* placement = new home_cores::Placement;
@@ -1884,13 +1970,21 @@ static void clear_assumed_identity();
   r.pc = dyld.entry;
   r.sp = sp;
   wait_task_hold();  // pid_suspend while this process was being made
+  if (boost_backboard) (void)gpu::frame_thread(true);
   if (readahead::should_prefetch_app(resolved, spawned_as_app())) {
     readahead::begin_launch_window();
     loader::start_cache_prefetch();
   }
-  if (launch_boost::should_boost(resolved, spawned_as_app())) {
+  const bool boostable = launch_boost::should_boost(resolved, spawned_as_app());
+  if (g) {
+    shm::Hold h(g->lock);
+    self().app_boostable = boostable;
+  }
+  if (boostable) {
     launch_boost::begin_with(cpu_topo::info());
+    if (home_cores::continuous_drag && cd_interactive()) home_cores::extend(home_cores::kTapMs);
     if (gpu::frame_thread(false, true)) g_frame_thread_sent = true;
+    arm_task_hold_resumed(&on_warm_resume);
   }
   idroid_enter_guest_regs(&r.x[0]);
 }
@@ -2767,7 +2861,11 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
   const bool tight = cd_tight(total, avail, was);
   cd_write(&cd_page->tight, tight);
   static int64_t last;
-  if (tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  static uint64_t last_dump;
+  const uint64_t dump = cd_read(&cd_page->dump_ns);
+  const bool recent = dump && (uint64_t)now >= dump && (uint64_t)now - dump < 12000000000ULL;
+  if (dump == last_dump && !recent && tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  last_dump = dump;
   last = now;
   long in = -1, out = -1, some = -1, full = -1;
   char line[320];
@@ -2820,6 +2918,9 @@ static void sample_duo_memory(int64_t now, long total, long avail, long swap, lo
       fclose(f);
     }
   }
+  cd_trace("mem", avail, swap > 0 && free_swap >= 0 ? swap - free_swap : 0, tight, now);
+  for (const auto& task : tasks)
+    if (task.pid > 0) cd_trace("task", task.pid, task.rss, task.swapped, task.major);
   logf("ikernel: Duo mem ms=%lld avail_kb=%ld swap_kb=%ld io_pages=%ld/%ld psi_us=%ld/%ld tight=%d "
        "pid/rss_kb/swap_kb/majflt gpu=%d/%ld/%ld/%ld sb=%d/%ld/%ld/%ld bb=%d/%ld/%ld/%ld",
        (long long)(now / 1000000), avail, swap > 0 && free_swap >= 0 ? swap - free_swap : -1L,
@@ -2897,8 +2998,10 @@ void shed_under_pressure() {
                               : SwapPressurePolicy{};
   const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const bool unfolding = sp.shed_idle_daemons &&
+                         cd_unfold_limit(now, hidden_since != 0, pct, levels.ondemand_pct);
   const int swap_tier0_cap =
-      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+      (!unfolding && sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
           ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
           : 0;
   const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
@@ -3042,6 +3145,14 @@ void shed_under_pressure() {
   // 1b. Shed excess stale suspended user apps (LRU: oldest suspended first), always sparing the
   // `keep_suspended_apps` most recently suspended user apps for instant warm resume with snapshots.
   shed_suspended_lru(susp_apps, nsusp, sp.keep_suspended_apps, /*helper=*/false);
+
+  // Spend at most one additional swap slot on an idle daemon per tick
+  // while unfolding. Never borrow from or reduce the normal pressure budget.
+  if (unfolding) {
+    sp.swap_budget = std::min(sp.swap_budget, swap_killed + 1);
+    cd_add(&cd_page->unfold_limited, 1);
+    cd_trace("foldMem", pct, early_appex, orig_budget, sp.swap_budget - swap_killed);
+  }
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;
@@ -6152,6 +6263,8 @@ trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); 
 // one resume ends the hold (task_pidsuspend, task_pidresume).
 trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
   if (pid <= 0) return trap::Sys::fail(d::EPERM_);
+  bool warm_app = false;
+  bool was_held = false;
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(pid);
@@ -6168,12 +6281,20 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
       return trap::Sys::ok();
     }
     if (p->hold.held) {
+      warm_app = p->app_boostable;
+      was_held = true;
       set_oom_score_adj(p->host_pid, p->path, false);
       p->held_since_ns = 0;
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
-      return trap::Sys::ok();
     }
+  }
+  if (was_held) {
+    if (warm_app && home_cores::continuous_drag && cd_interactive()) {
+      home_cores::extend(home_cores::kTapMs);
+      if (cd_page) cd_add(&cd_page->warm_resumes, 1);
+    }
+    return trap::Sys::ok();
   }
   return suspend_resume(pid, false);  // a child still held by POSIX_SPAWN_START_SUSPENDED
 }

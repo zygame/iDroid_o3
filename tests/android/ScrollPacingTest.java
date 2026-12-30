@@ -29,5 +29,17 @@ public final class ScrollPacingTest {
         if (!s.move(10, 10, 150) || !s.fling(10, 10, 190, 100, 100)) throw new AssertionError("fling");
         if (s.fling(10, 10, 191, 200, 100) || s.fling(10, 10, 160, 99, 100))
             throw new AssertionError("paused or slow lift");
+
+        // Short tap detection
+        s.down(100, 100, 10, 1000);
+        if (!s.tap(105, 105, 1000 + ScrollPacing.TAP_MS)) throw new AssertionError("short tap inside slop");
+        if (s.tap(105, 105, 1000 + ScrollPacing.TAP_MS + 1)) throw new AssertionError("tap too long");
+        if (s.tap(120, 100, 1050)) throw new AssertionError("lift outside slop");
+        s.move(120, 100, 1020);
+        if (s.tap(100, 100, 1050)) throw new AssertionError("dragged then returned");
+        s.down(100, 100, 10);
+        if (s.tap(100, 100, 1000)) throw new AssertionError("missing down timestamp");
+        s.down(100, 100, 10, 1000);
+        if (s.tap(100, 100, 999)) throw new AssertionError("reversed timestamp");
     }
 }

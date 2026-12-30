@@ -7,16 +7,23 @@ final class ScrollPacing {
     // Android 12 and 13 keep the last MOVE's velocity on UP. Apply the velocity
     // tracker's stopped-pointer timeout at lift and when renewing a drag.
     static final long STOPPED_MS = 40;
+    static final long TAP_MS = 280;
 
     private float startX, startY;
     private int slop;
+    private long downAt = -1;
     private long lastMoveAt;
     private boolean dragging;
 
     void down(float x, float y, int touchSlop) {
+        down(x, y, touchSlop, -1);
+    }
+
+    void down(float x, float y, int touchSlop, long at) {
         startX = x;
         startY = y;
         slop = touchSlop;
+        downAt = at;
         lastMoveAt = -1;
         dragging = false;
     }
@@ -31,6 +38,11 @@ final class ScrollPacing {
     boolean fling(float x, float y, long at, double speed, int minimumSpeed) {
         return lastMoveAt >= 0 && at - lastMoveAt <= STOPPED_MS && speed >= minimumSpeed
                 && Math.hypot(x - startX, y - startY) > slop;
+    }
+
+    boolean tap(float x, float y, long at) {
+        return !dragging && downAt >= 0 && at >= downAt && at - downAt <= TAP_MS
+                && Math.hypot(x - startX, y - startY) <= slop;
     }
 
     // A faster guest on a slower screen must be able to replace queued frames.

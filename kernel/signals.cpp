@@ -293,6 +293,18 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
   pthread_exit(nullptr);
 }
 
+void check_task_hold_resumed() {
+  auto fn = g_task_hold_resumed;
+  if (__builtin_expect(!fn || !g_task_hold, 1)) return;
+  const uint32_t seq = g_task_hold->seq.load(std::memory_order_acquire);
+  if (__builtin_expect(seq == g_task_hold_seen_seq.load(std::memory_order_relaxed), 1)) return;
+  if (gettid() != getpid() || task_held() || thread_ending()) return;
+  g_task_hold_seen_seq.store(seq, std::memory_order_relaxed);
+  const int saved = errno;
+  fn();
+  errno = saved;
+}
+
 // Stands still with the guest registers `uc` while the thread is suspended. Where it would
 // stand, a thread thread_terminate asked to end ends (the request is taken here, so the caller
 // can no longer take it back).
@@ -313,6 +325,7 @@ void park(ThreadHost* th, ucontext_t* uc) {
     // it stays so.
     if (load(&th->suspend_count) == 0 && !task_held() && !load(&th->terminating)) break;
   }
+  check_task_hold_resumed();
   errno = saved;
 }
 
@@ -679,6 +692,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
   if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0 || task_held(), 0)) park(th, uc);
   th->in_call = nullptr;
+  check_task_hold_resumed();
   // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
   const uint32_t work =
@@ -1480,12 +1494,14 @@ void thread_startup_leave(ThreadHost* th) {
   __atomic_store_n(&th->in_call, nullptr, __ATOMIC_RELEASE);
 }
 
-void log_guest_frames(uint64_t fp) {
+void log_guest_frames(uint64_t fp, int tid) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && (fp & 7) == 0 && vm::range_in_guest(fp, 16); ++i) {
     uint64_t pair[2];
     if (!read_guest(fp, pair, sizeof pair)) break;
-    logf("  frame %2d %#llx", i, (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull));
+    const auto pc = (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull);
+    if (tid) logf("  thread %d frame %2d %#llx", tid, i, pc);
+    else logf("  frame %2d %#llx", i, pc);
     if (pair[0] <= fp) break;
     fp = pair[0];
   }
@@ -1988,7 +2004,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
          (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
-    log_guest_frames(m.regs[29]);
+    log_guest_frames(m.regs[29], self);
   }
   errno = saved;
 }
