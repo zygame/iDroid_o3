@@ -5,7 +5,7 @@
 ## O3 1536 · Duo 高刷新率、图标动画与折叠切屏
 
 Foldora O3 · `dev.idroid.o3` · `0.13.0-1536-o3`（1536）。
-
+下载链接：https://pan.quark.cn/s/cd4c97b7032d
 - **高刷新率与滑动**　Duo 使用固定刷新节拍时关闭 APT，修复桌面和网页帧率减半的问题。「Duo 滑动节奏」保留 A 默认调度和 E 触摸大核调度，新增 G、H、I。G 取消宿主指定的显示时间，H 缩短内屏排队和展开等待，I 在 G 的基础上提前检查内屏积压帧和展开后的下一帧。切换后重启 Duo 生效。[#16](https://github.com/zygame/iDroid_o3/pull/16)
 - **图标动画与热启动**　轻触图标前后提前调配 CPU 资源，优先处理启动动画和桌面合成，减少重复显示和过期帧积压。应用回到前台时不再同步等待 GPU 回复。[#14](https://github.com/zygame/iDroid_o3/pull/14) · [#15](https://github.com/zygame/iDroid_o3/pull/15)
 - **GPU 资源复用**　分配大纹理时优先复用已释放的匹配内存块。内存压力较低时短暂保留可复用块，减少反复分配。回收映射内存期间允许合成服务继续提交画面。[#14](https://github.com/zygame/iDroid_o3/pull/14) · [#15](https://github.com/zygame/iDroid_o3/pull/15) · [#16](https://github.com/zygame/iDroid_o3/pull/16)
