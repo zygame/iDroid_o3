@@ -23,7 +23,8 @@ constexpr uint32_t kLimitMs = 80;
 constexpr uint32_t kPressMs = CD_PRESS_MS;
 constexpr uint32_t kSwipeMs = 240;
 constexpr uint32_t kTapMs = CD_TAP_MS;
-constexpr uint32_t kMaxWindowMs = kTapMs;
+constexpr uint32_t kUnfoldMs = 900;
+constexpr uint32_t kMaxWindowMs = kUnfoldMs;
 constexpr uint64_t kTapDwellNs = kPressMs * 1000000ULL;
 
 // Only the primary Duo contact uses this, on the same path as g_fingers.
@@ -101,10 +102,12 @@ inline void extend(uint32_t duration) {
 // still reports the cover display. Renew on handoff and once it starts showing.
 inline void unfold_boost(unsigned stage) {
   if (!until || !continuous_drag || !cd_interactive()) return;
-  extend(kTapMs);
+  // A confirmed open can take over 600 ms just to request the inner mode.
+  const auto duration = stage == 2 ? kUnfoldMs : kTapMs;
+  extend(duration);
   if (stage == 1 || stage == 4) cd_write(&cd_page->opening_ns, cd_clock_ns());
   cd_add(&cd_page->unfold_boosts, 1);
-  cd_panel("foldCpu", stage, kTapMs, cd_read(&cd_page->panel_epoch), 0);
+  cd_panel("foldCpu", stage, duration, cd_read(&cd_page->panel_epoch), 0);
 }
 
 inline void on_panel_change(uint8_t previous, uint8_t next, uint64_t now) {
@@ -181,25 +184,27 @@ struct Placement {
     return p;
   }
 
-  static void restore_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
-    if (!p || tid <= 0) return;
+  static bool restore_tid(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& p) {
+    if (!p || tid <= 0) return false;
     cpu_set_t current{};
     // Leave an intervening change of cpuset or affinity alone.
     const int rc = sched_getaffinity(tid, sizeof current, &current);
     if (rc != 0 && errno == ESRCH) {
       p = false;
-      return;
+      return false;
     }
-    if ((rc != 0 || CPU_EQUAL(&current, &f)) && sched_setaffinity(tid, sizeof s, &s) != 0) {
+    const bool ours = rc == 0 && CPU_EQUAL(&current, &f);
+    if ((rc != 0 || ours) && sched_setaffinity(tid, sizeof s, &s) != 0) {
       if (errno == ESRCH) {
         p = false;
-        return;
+        return false;
       }
       // Do not overwrite the original mask on the next touch.
       logf("home-cores: cannot restore affinity (errno %d)", errno);
-      return;
+      return false;
     }
     p = false;
+    return ours;
   }
 
   void place_workers() {  // lock held
@@ -277,22 +282,45 @@ inline void register_compositor_thread(SwapStage stage) {
 
 // A child inherits its creator's affinity. End the placement before cloning
 // a thread or process and keep the watcher out until creation has finished.
-inline std::unique_lock<std::mutex> before_clone() {
-  auto* p = owner.load(std::memory_order_acquire);
-  if (!p) return {};
-  const pid_t me = gettid();
-  if (me == p->main) {
-    std::unique_lock guard(p->lock);
-    p->restore_tid(p->main, p->saved, p->fast, p->placed);
-    return guard;
+struct ClonePlacement {
+  Placement* owner;
+  std::unique_lock<std::mutex> lock;
+  bool* resume = nullptr;
+  cpu_set_t *saved = nullptr, *fast = nullptr;
+
+  bool owns_lock() const { return lock.owns_lock(); }
+
+  void suspend(pid_t tid, cpu_set_t& s, cpu_set_t& f, bool& placed) {
+    if (Placement::restore_tid(tid, s, f, placed) && continuous_drag && cd_interactive()) {
+      resume = &placed;
+      saved = &s;
+      fast = &f;
+    }
   }
-  if (me == p->begin.tid.load() || me == p->end.tid.load()) {
-    std::unique_lock guard(p->lock);
-    if (me == p->begin.tid.load()) p->begin.restore();
-    if (me == p->end.tid.load()) p->end.restore();
-    return guard;
+
+  explicit ClonePlacement(Placement* p) : owner(p) {
+    if (!p) return;
+    const pid_t me = gettid();
+    if (me != p->main && me != p->begin.tid.load() && me != p->end.tid.load()) return;
+    lock = std::unique_lock(p->lock);
+    if (me == p->main) suspend(me, p->saved, p->fast, p->placed);
+    for (auto* w : {&p->begin, &p->end})
+      if (me == w->tid.load()) suspend(me, w->saved, w->fast, w->placed);
   }
-  return {};
+
+  ~ClonePlacement() {
+    // The watcher may sleep until expiry. Resume only the creator in the
+    // parent, without changing the child's mask or renewing the deadline.
+    if (!resume || getpid() != owner->main || !owner->enabled || !until ||
+        !cd_interactive() || !remaining(until->load(), now_ms())) return;
+    cpu_set_t current{};
+    if (sched_getaffinity(0, sizeof current, &current) == 0 && CPU_EQUAL(&current, saved))
+      *resume = sched_setaffinity(0, sizeof current, fast) == 0;
+  }
+};
+
+inline ClonePlacement before_clone() {
+  return ClonePlacement(owner.load(std::memory_order_acquire));
 }
 
 // A drag extension can keep the placement across iterations. Cancel may

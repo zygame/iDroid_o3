@@ -3686,6 +3686,9 @@ void display_power(int d, bool on) {
   {
     shm::Hold hold(g_displays->lock);
     g_displays->fresh[d].store(on && d != g_displays->shown.load(std::memory_order_acquire));
+    if (d == 0 && cd_interactive() && g_displays->on[d].load() != on)
+      cd_write(&cd_page->cover_off_ns, !on && g_displays->shown.load() == 0 &&
+               g_displays->hinged.load() == 0 ? frames_now_ns() : 0);
     g_displays->on[d].store(on, std::memory_order_release);
     cd_panel("power", d, on, g_displays->shown.load(), g_displays->hinged.load());
     const int shown = g_displays->shown.load(std::memory_order_acquire);

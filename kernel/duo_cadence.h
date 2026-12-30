@@ -68,7 +68,7 @@ struct CdPage {
   uint64_t opening_ns, closed_ns;
   uint64_t inner_size;  // width in high word, height in low word
   struct CdHistory history[3];
-  uint64_t inner_queued_ns;
+  uint64_t inner_queued_ns, cover_off_ns;
 };
 
 #ifdef __cplusplus
@@ -243,7 +243,11 @@ static inline int cd_interactive(void) {
 static inline int cd_cover_grace(uint64_t now) {
   if (!cd_interactive()) return 0;
   const uint64_t closed = cd_read(&cd_page->closed_ns);
-  return closed && now >= closed && now - closed < 1000000000ULL;
+  if (!closed || now < closed) return 0;
+  if (now - closed < 1000000000ULL) return 1;
+  // Only an off edge during the original grace can add time (at most 500 ms).
+  const uint64_t off = cd_read(&cd_page->cover_off_ns);
+  return off >= closed && off - closed < 1000000000ULL && now - off < 500000000ULL;
 }
 
 // A previous panel's present fence may arrive after newer frames.

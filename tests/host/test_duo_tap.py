@@ -52,7 +52,8 @@ int main() {
   on_panel_change(1, 2, start);
   on_panel_change(2, 3, start + 1000);
   assert(!page.opening_ns && page.unfold_boosts == 3 && page.unfolds == 1 && page.unfold_ns == start);
-  assert(!page.taps[1].count && remaining(deadline, now_ms()) <= kTapMs);
+  assert(!page.taps[1].count && remaining(deadline, now_ms()) > kTapMs);
+  assert(remaining(deadline, now_ms()) <= kUnfoldMs);
   page.inner = 1;
   page.inner_queued_ns = start + 20;
   assert(cd_inner_successor(start + 1, start + 50));
@@ -86,7 +87,15 @@ int main() {
   assert(!page.unfold_ns && !cd_unfold_limit(start + 3, 0, 20, 12));
   assert(!cd_cover_grace(start + 1));
   assert(cd_cover_grace(start + 2 + 711000000));
-  assert(!cd_cover_grace(start + 2 + 1000000000));
+  const auto closed = start + 2;
+  assert(!cd_cover_grace(closed + 1000000000));
+  page.cover_off_ns = closed + 777000000;
+  assert(cd_cover_grace(closed + 1084000000));
+  assert(!cd_cover_grace(closed + 1277000000));
+  page.cover_off_ns = closed + 1000000000;
+  assert(!cd_cover_grace(closed + 1084000000));
+  page.cover_off_ns = closed - 1;
+  assert(!cd_cover_grace(closed + 1084000000));
   page.capped = 1;
   assert(!cd_cover_grace(start + 3));
   page.capped = 0;
