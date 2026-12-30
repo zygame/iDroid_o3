@@ -1869,6 +1869,16 @@ static void clear_assumed_identity();
                          !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
   const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && backboard;
   if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    // Record the first heartbeat passed to each process, not just --refresh.
+    constexpr char key[] = "CA_HEARTBEAT_RATE=";
+    unsigned matches = 0;
+    uint64_t rate = 0;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], key, sizeof(key) - 1) != 0) continue;
+      if (!matches++) rate = strtoull(envp[i] + sizeof(key) - 1, nullptr, 10);
+    }
+    cd_write(&cd_page->heartbeat[backboard], rate);
+    cd_write(&cd_page->heartbeat_entries[backboard], matches);
     static std::atomic<pid_t> watcher{0};
     const pid_t me = getpid();
     if (watcher.exchange(me) != me) {

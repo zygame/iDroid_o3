@@ -69,6 +69,9 @@ struct CdPage {
   uint64_t inner_size;  // width in high word, height in low word
   struct CdHistory history[3];
   uint64_t inner_queued_ns, cover_off_ns;
+  uint64_t visible_begins, visible_glass, refresh_reads, refresh_min, refresh_max;
+  uint64_t last_target[2], target_gaps[2][4];
+  uint64_t heartbeat[2], heartbeat_entries[2];
 };
 
 #ifdef __cplusplus
@@ -117,6 +120,17 @@ static inline void cd_record_row(struct CdHistory* h, uint64_t now, const char* 
 // Keep panel transitions independently of the busy texture and stall rings.
 static inline void cd_panel(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
   if (cd_page) cd_record_row(&cd_page->history[2], cd_clock_ns(), tag, a, b, c, d);
+}
+
+// Count only consecutive, plausible targets on the visible panel. Split at
+// the midpoints between 120 Hz beats. Never turn an idle gap into a slow frame.
+static inline void cd_target(unsigned display, uint64_t target, int shown) {
+  if (!cd_page || display > 1) return;
+  uint64_t prev = __atomic_exchange_n(&cd_page->last_target[display], shown ? target : 0, __ATOMIC_RELAXED);
+  if (!shown || !prev || target <= prev || target - prev >= 100000000ULL) return;
+  const uint64_t gap = target - prev;
+  unsigned bin = gap < 12500000 ? 0 : gap < 20833333 ? 1 : gap < 29166667 ? 2 : 3;
+  cd_add(&cd_page->target_gaps[display][bin], 1);
 }
 
 static inline void cd_trace(const char* tag, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {

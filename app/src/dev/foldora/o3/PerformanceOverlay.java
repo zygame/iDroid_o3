@@ -84,6 +84,7 @@ final class PerformanceOverlay extends TextView {
     private boolean running;
     private boolean wasConnected;
     private long sampledAt, displayFrames, linkFrames;
+    private long[] counts;
     private String path, driver;
 
     private final Runnable sample = new Runnable() {
@@ -173,6 +174,7 @@ final class PerformanceOverlay extends TextView {
     }
 
     private void resetWindow(long displays, PanelView.PerformanceSnapshot state) {
+        counts = DisplayLink.cadenceCounts();
         sampledAt = SystemClock.elapsedRealtimeNanos();
         displayFrames = displays;
         linkFrames = state.linkFrames;
@@ -194,6 +196,9 @@ final class PerformanceOverlay extends TextView {
         if (driver == null && displays > displayFrames) driver = readDriver();
         Sample s = Sample.compute(displayFrames, displays, linkFrames, state.linkFrames,
                 now - sampledAt, state.connected, path, driver);
+        long[] next = DisplayLink.cadenceCounts();
+        String rates = CadenceRates.line(counts, next, now - sampledAt, displays > displayFrames);
+        counts = next;
         sampledAt = now;
         displayFrames = displays;
         linkFrames = state.linkFrames;
@@ -203,7 +208,9 @@ final class PerformanceOverlay extends TextView {
             renderWaiting(state);
             return;
         }
-        renderSample(s, state);
+        boolean hardware = state.connected && state.panelOn && !s.mixed
+                && s.path != null && s.path.startsWith("GPU");
+        renderSample(s, state, hardware ? rates : null);
     }
 
     private int modeHz() {
@@ -237,8 +244,9 @@ final class PerformanceOverlay extends TextView {
         setText(first + "\n" + secondLine(state));
     }
 
-    private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
+    private void renderSample(Sample s, PanelView.PerformanceSnapshot state, String rates) {
+        String extra = rates == null ? "" : rates + "\n";
+        setText(extra + formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
     }
 
     private static String secondLine(PanelView.PerformanceSnapshot state) {

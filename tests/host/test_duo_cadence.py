@@ -9,6 +9,34 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DuoCadenceTest(unittest.TestCase):
+    def test_overlay_rates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            check = Path(tmp) / "Check.java"
+            check.write_text("""
+package dev.foldora.o3;
+public class Check {
+    public static void main(String[] args) {
+        long[] a = {1, 2, 3, 1, 8, 7, 0}, b = {1, 2, 3, 1, 188, 97, 0};
+        long t = 1500000000L;
+        assert CadenceRates.line(a, b, t, true).equals("Begin 120 | Glass 60 fps");
+        assert CadenceRates.line(a, a, t, false).equals("Begin 0 | Glass 0 fps");
+        assert CadenceRates.line(a, a, t, true).contains("Glass --");
+        for (int i = 0; i < 4; i++) {
+            b[i]++;
+            assert CadenceRates.line(a, b, t, true) == null;
+            b[i]--;
+        }
+        b[6]++;
+        assert CadenceRates.line(a, b, t, true).contains("Glass --");
+        assert CadenceRates.line(b, a, t, true) == null;
+        assert CadenceRates.line(null, b, t, true) == null;
+    }
+}
+""")
+            subprocess.run(["javac", "-d", tmp, str(check),
+                            str(ROOT / "app/src/dev/foldora/o3/CadenceRates.java")], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp, "dev.foldora.o3.Check"], check=True)
+
     def test_boot_and_sampling(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = Path(tmp) / 'Context.java'
@@ -204,6 +232,15 @@ int main(int argc, char** argv) {
   assert(inner->delay[CD_SWAP_WALL].count == 1 && inner->delay[CD_SWAP_WALL].ns == 2000000);
   assert(inner->delay[CD_SWAP_CPU].ns == 10000);
   assert(inner->delay[CD_INTER_SWAP].count == 1 && inner->delay[CD_INTER_SWAP].ns == 5000000);
+  cd_target(0, 1000000, true);
+  cd_target(0, 9333333, true);
+  cd_target(1, 1000000, true);
+  cd_target(1, 17666667, true);
+  cd_target(1, 26000000, false);
+  cd_target(1, 34333333, true);
+  cd_target(1, 134333333, true);
+  assert(cd_page->target_gaps[0][0] == 1 && !cd_page->target_gaps[0][1]);
+  assert(cd_page->target_gaps[1][1] == 1 && !cd_page->target_gaps[1][0] && !cd_page->target_gaps[1][3]);
   cd_tick(CD_BEGIN, 71000000);
   cd_tick(CD_BEGIN, 79000000);
   assert(inner->gap[CD_BEGIN].count == 1 && !drag->gap[CD_BEGIN].count);

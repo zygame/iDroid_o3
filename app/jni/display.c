@@ -642,6 +642,7 @@ struct Intervals {
   unsigned intervals, over33, over50, over100, idle, missing;
 };
 static struct Intervals applied, presented;
+static uint64_t cadence_session;  // protected by interval_lock
 static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void note_motion(int64_t now, int kind) {
@@ -664,6 +665,7 @@ static void interval(struct Intervals* s, uint32_t generation, int64_t ns) {
   pthread_mutex_lock(&interval_lock);
   if (generation != s->generation) *s = (struct Intervals){.generation = generation};
   if (ns > 0) {
+    if (cd_page && s == &presented && ns > s->last) cd_add(&cd_page->visible_glass, 1);
     cd_tick(s == &applied ? CD_SUBMIT : CD_GLASS, ns);
     cd_trace(s == &applied ? "submit" : "glass", generation, ns, s->last, 0);
   }
@@ -748,6 +750,7 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
   pthread_mutex_lock(&interval_lock);
   struct CdPage* old = cd_page;
   cd_page = next;
+  ++cadence_session;
   atomic_store(&cadence_active, next != NULL);
   if (next) cd_write(&next->capped, atomic_load(&cadence_capped));
   memset(motion, 0, sizeof motion);
@@ -809,7 +812,23 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND("\n- Duo cadence trial=%c kernel_hz=%llu gpu_attached=%llu (count/sum_us/over22_5/over33)",
               (int)('A' + cd_read(&cd_page->trial)), (unsigned long long)cd_read(&cd_page->kernel_hz),
               (unsigned long long)cd_read(&cd_page->gpu));
-    CD_APPEND(" backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
+    CD_APPEND(" heartbeat_springboard_backboard=%llu/%llu entries=%llu/%llu",
+              (unsigned long long)cd_read(&cd_page->heartbeat[0]),
+              (unsigned long long)cd_read(&cd_page->heartbeat[1]),
+              (unsigned long long)cd_read(&cd_page->heartbeat_entries[0]),
+              (unsigned long long)cd_read(&cd_page->heartbeat_entries[1]));
+    CD_APPEND(" refresh_named_reads=%llu min_ticks=%llu max_ticks=%llu",
+              (unsigned long long)cd_read(&cd_page->refresh_reads),
+              (unsigned long long)cd_read(&cd_page->refresh_min),
+              (unsigned long long)cd_read(&cd_page->refresh_max));
+    for (unsigned i = 0; i < 2; ++i) {
+      const uint64_t* gaps = cd_page->target_gaps[i];
+      CD_APPEND("\n  %s target_gap_ms_lt12.5_20.83_29.17_100=%llu/%llu/%llu/%llu",
+                i ? "inner" : "outer", (unsigned long long)cd_read(gaps),
+                (unsigned long long)cd_read(gaps + 1), (unsigned long long)cd_read(gaps + 2),
+                (unsigned long long)cd_read(gaps + 3));
+    }
+    CD_APPEND("\n  backboard=%llu placements=%llu", (unsigned long long)cd_read(&cd_page->backboard),
               (unsigned long long)cd_read(&cd_page->placements));
     CD_APPEND(" mode_sent=%llu mode_received=%llu mode_locked=%llu mode_returned=%llu",
               (unsigned long long)cd_read(&cd_page->mode_sent), (unsigned long long)cd_read(&cd_page->mode_received),
@@ -1987,6 +2006,23 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setAlpha(JNIEnv* env, jcl
   pthread_mutex_unlock(&g_lock);
 }
 
+// UI sampling is optional. Skip a busy sample rather than waiting on a dump.
+JNIEXPORT jlongArray JNICALL Java_dev_foldora_o3_DisplayLink_cadenceCountsNative(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (pthread_mutex_trylock(&interval_lock)) return NULL;
+  if (!cd_page || !cd_read(&cd_page->kernel_hz)) {
+    pthread_mutex_unlock(&interval_lock);
+    return NULL;
+  }
+  jlong values[] = {cadence_session, presented.generation, cd_read(&cd_page->panel_epoch),
+                    cd_read(&cd_page->inner), cd_read(&cd_page->visible_begins),
+                    cd_read(&cd_page->visible_glass), presented.missing};
+  pthread_mutex_unlock(&interval_lock);
+  jlongArray result = (*env)->NewLongArray(env, 7);
+  if (result) (*env)->SetLongArrayRegion(env, result, 0, 7, values);
+  return result;
+}
+
 // How many frames the host has sent: the panel tells from them when iOS's screen moves.
 JNIEXPORT jlong JNICALL Java_dev_foldora_o3_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
@@ -2146,6 +2182,9 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_setDisplayRefreshRate(
     // Don't attribute the rest of an old fling to a different display or rate.
     if (switched || cd_rate((int)(atomic_load(&g_display_rate) + 0.5f)) != cd_rate((int)(hz + 0.5f)))
       cd_motion(mono_ns(), 0, 0);
+    if (cd_page && (switched || atomic_load(&g_display_rate) != hz))
+      cd_trace("rate", (uint64_t)(hz * 1000 + 0.5f), switched, cd_read(&cd_page->inner),
+               cd_read(&cd_page->capped));
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
     pthread_mutex_unlock(&interval_lock);
     send_display_refresh_locked();

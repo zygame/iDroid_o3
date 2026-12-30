@@ -2916,6 +2916,8 @@ void frame_info_tell(int display, uint32_t swap, uint64_t glass_ns, uint64_t lea
          (unsigned long long)(!glass_ns ? 0 : g_glass_lead_us >= 0 ? g_glass_lead_us : f.phase.lead(f.lead_ns) / 1000),
          (unsigned long long)lead_ns / 1000,
          requested ? ((long long)requested - (long long)when) * 1000000 / (long long)commpage::kFrequency : 0);
+  if (cd_page) cd_trace("feedback", display, swap, glass_ns,
+                        (f.mask & kFramePresentation) ? ns_of_mach_time(when) : 0);
   data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
 }
 
@@ -3577,6 +3579,7 @@ void* show_swaps(void*) {
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
+    if (cd_page) cd_trace("pace", swap.display, swap.id, asked_ns, not_before_ns);
     if (composed) {
       for (const SwapEvent& e : swap.waits)
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
@@ -3785,6 +3788,12 @@ void swap_end(Swap swap) {
       const uint64_t ask = ns_of_mach_time(swap.requested);
       const uint64_t apart = ask > swap.queued_ns ? ask - swap.queued_ns : swap.queued_ns - ask;
       if (apart < 100000000) cd_tick(CD_ASK, ask);
+      const bool visible = swap.display == g_displays->shown.load();
+      cd_target(swap.display, apart < 100000000 ? ask : 0, visible);
+      cd_trace("target", swap.display, swap.id, ask, visible);
+    } else {
+      cd_target(swap.display, 0, false);
+      cd_trace("target", swap.display, swap.id, 0, swap.display == g_displays->shown.load());
     }
   }
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
@@ -7213,6 +7222,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       }
+      if (cd_page && v && nm == "IOMFBDisplayRefresh") {
+        cd_write(&cd_page->refresh_min, num_of(*v, "displayMinRefreshIntervalMachTime"));
+        cd_write(&cd_page->refresh_max, num_of(*v, "displayMaxRefreshIntervalMachTime"));
+        cd_add(&cd_page->refresh_reads, 1);
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -8066,8 +8080,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               cd_panel("early", display, oscal[0], now, 0);
             }
             cd_tick(CD_BEGIN, now);
-            if (display == g_displays->shown.load()) cd_tap_begin(display, now);
-            cd_trace("begin", display, oscal[0], now, 0);
+            const bool visible = display == g_displays->shown.load();
+            if (visible) {
+              cd_add(&cd_page->visible_begins, 1);
+              cd_tap_begin(display, now);
+            }
+            cd_trace("begin", display, oscal[0], now, visible);
             swap_pairs[display].begin(oscal[0], now, gettid());
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
