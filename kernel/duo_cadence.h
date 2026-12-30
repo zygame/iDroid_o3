@@ -74,6 +74,7 @@ struct CdPage {
   uint64_t last_target[2], target_gaps[2][4];
   uint64_t heartbeat[2], heartbeat_entries[2];
   uint64_t targets_removed, inner_immediate, inner_early_timeout;
+  uint64_t apt_env_one[2], apt_entries[2];
 };
 
 #ifdef __cplusplus

@@ -1457,6 +1457,23 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 static void set_assumed_identity(const Cred& cr);
 static void clear_assumed_identity();
 
+// Duo's fixed panel heartbeat is already in Hz. Ask Core Animation not to
+// treat it as an adaptive subframe clock. Inspect the final inherited and
+// injected entries together, without consuming a --system-env slot.
+static bool duo_disable_apt(const char* machine, const char* panel, const char* const* env, int count) {
+  if (!panel || strcmp(machine, "iPhone19,4") != 0) return false;
+  bool fixed = false;
+  for (int i = 0; i < count; ++i) {
+    const std::string_view item(env[i]);
+    if (item.starts_with("CA_DISABLE_APT=")) return false;
+    if (item.starts_with("CA_HEARTBEAT_RATE=")) {
+      if (item != panel) return false;  // explicit custom heartbeat
+      fixed = true;
+    }
+  }
+  return fixed;
+}
+
 // Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state.
@@ -1471,9 +1488,13 @@ static void clear_assumed_identity();
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  const bool disable_apt = duo_disable_apt(identity::get().machine, g_panel_env, envp_in, nenv);
+  char** envp = static_cast<char**>(calloc(nenv + 1 + disable_apt, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  if (disable_apt) {
+    if (char* entry = strdup("CA_DISABLE_APT=1")) envp[nenv++] = entry;
+  }
   diskimage::ExecRequest request;
   const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
   if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
@@ -1871,12 +1892,18 @@ static void clear_assumed_identity();
   if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     // Record the first heartbeat passed to each process, not just --refresh.
     constexpr char key[] = "CA_HEARTBEAT_RATE=";
-    unsigned matches = 0;
+    unsigned matches = 0, apt_entries = 0;
+    bool apt_override = false;
     uint64_t rate = 0;
     for (int i = 0; i < nenv; ++i) {
+      if (std::string_view(envp[i]).starts_with("CA_DISABLE_APT=")) {
+        if (!apt_entries++) apt_override = !strcmp(envp[i], "CA_DISABLE_APT=1");
+      }
       if (strncmp(envp[i], key, sizeof(key) - 1) != 0) continue;
       if (!matches++) rate = strtoull(envp[i] + sizeof(key) - 1, nullptr, 10);
     }
+    cd_write(&cd_page->apt_env_one[backboard], apt_override);
+    cd_write(&cd_page->apt_entries[backboard], apt_entries);
     cd_write(&cd_page->heartbeat[backboard], rate);
     cd_write(&cd_page->heartbeat_entries[backboard], matches);
     static std::atomic<pid_t> watcher{0};

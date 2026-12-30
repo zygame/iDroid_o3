@@ -9,6 +9,72 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DuoCadenceTest(unittest.TestCase):
+    def test_duo_fixed_heartbeat(self):
+        src = (ROOT / 'kernel/proc.cpp').read_text()
+        policy = src[src.index('static bool duo_disable_apt('):src.index('// Replaces this process\'s guest image')]
+        a = src.index('  const bool disable_apt = duo_disable_apt(')
+        copy = src[a:src.index('  diskimage::ExecRequest request;', a)]
+        a = src.index('    // Record the first heartbeat')
+        stats = src[a:src.index('    static std::atomic<pid_t> watcher', a)]
+        with tempfile.TemporaryDirectory() as tmp:
+            check = Path(tmp) / 'apt.cpp'
+            check.write_text(r"""
+#include "kernel/duo_cadence.h"
+#include <cassert>
+#include <string_view>
+#include <vector>
+namespace identity {
+struct Model { const char* machine; } model;
+const Model& get() { return model; }
+}
+""" + policy + r"""
+static CdPage page{};
+void run(const char* machine, const char* g_panel_env, std::vector<const char*> input,
+         unsigned expected, bool enabled, int beat) {
+  cd_page = &page;
+  identity::model.machine = machine;
+  const auto envp_in = input.data();
+  int nenv = input.size();
+  int argc = 0;
+  const char** argv_in = nullptr;
+  char** argv = nullptr;
+""" + copy + r"""
+  assert(envp[nenv] == nullptr);
+  assert(nenv == int(input.size()) + disable_apt);
+  for (size_t i = 0; i < input.size(); ++i) assert(!strcmp(envp[i], input[i]));
+  for (bool backboard : {false, true}) {
+""" + stats + r"""
+    assert(page.apt_entries[backboard] == expected);
+    assert(page.apt_env_one[backboard] == enabled);
+    assert(page.heartbeat[backboard] == beat);
+  }
+  for (int i = 0; i < nenv; ++i) free(envp[i]);
+  free(envp);
+}
+int main() {
+  const char *duo = "iPhone19,4", *hz = "CA_HEARTBEAT_RATE=120";
+  run(duo, hz, {"PATH=/bin", hz}, 1, true, 120);
+  run(duo, hz, {hz, "CA_DISABLE_APT_EXTRA=0"}, 1, true, 120);
+  run(duo, hz, {"CA_DISABLE_APT=0", hz}, 1, false, 120);
+  run(duo, hz, {hz, "CA_DISABLE_APT=1"}, 1, true, 120);
+  run(duo, hz, {"CA_HEARTBEAT_RATE=240", hz}, 0, false, 240);
+  run(duo, hz, {}, 0, false, 0);
+  run(duo, nullptr, {hz}, 0, false, 120);
+  run("iPhone14,7", hz, {hz}, 0, false, 120);
+  run("iPad16,3", hz, {hz}, 0, false, 120);
+  for (int rate : {30, 60, 90, 120}) {
+    char key[48];
+    snprintf(key, sizeof key, "CA_HEARTBEAT_RATE=%d", rate);
+    std::vector<const char*> full(20, "OTHER=1");
+    full.push_back(key);
+    run(duo, key, full, 1, true, rate);
+  }
+}
+""")
+            exe = Path(tmp) / 'apt'
+            subprocess.run(['c++', '-std=gnu++20', '-I', ROOT, str(check), '-o', exe], check=True)
+            subprocess.run([exe], check=True)
+
     def test_overlay_rates(self):
         with tempfile.TemporaryDirectory() as tmp:
             check = Path(tmp) / "Check.java"

@@ -821,6 +821,11 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
               (unsigned long long)cd_read(&cd_page->heartbeat[1]),
               (unsigned long long)cd_read(&cd_page->heartbeat_entries[0]),
               (unsigned long long)cd_read(&cd_page->heartbeat_entries[1]));
+    CD_APPEND(" disable_apt_env_one=%llu/%llu apt_entries=%llu/%llu",
+              (unsigned long long)cd_read(&cd_page->apt_env_one[0]),
+              (unsigned long long)cd_read(&cd_page->apt_env_one[1]),
+              (unsigned long long)cd_read(&cd_page->apt_entries[0]),
+              (unsigned long long)cd_read(&cd_page->apt_entries[1]));
     CD_APPEND(" refresh_named_reads=%llu min_ticks=%llu max_ticks=%llu",
               (unsigned long long)cd_read(&cd_page->refresh_reads),
               (unsigned long long)cd_read(&cd_page->refresh_min),
