@@ -24,6 +24,7 @@
 #include <new>
 #include <string_view>
 
+#include "duo_cadence.h"
 #include "fileport.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
@@ -830,8 +831,10 @@ bool can_send_one_way_locked(gpulink::Op op, uint32_t selector, std::span<const 
 
 // Ensures all pending one-way packets on g_ordered_fd have been processed by gpu-host before
 // a long-blocking call runs on a separate pooled connection.
-bool drain_ordered(bool require_open) {
-  if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
+bool drain_ordered(bool require_open, bool join_inflight = false) {
+  // Free used to serialize with synchronous calls as well as one-way
+  // submissions. Join the current producer even before it publishes dirty.
+  if (!join_inflight && !g_ordered_dirty.load(std::memory_order_acquire)) return true;
   std::lock_guard<std::mutex> order(g_ordered_lock);
   if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
   uint32_t generation = 0;
@@ -1037,6 +1040,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     iosurface::registration_done(static_cast<uint32_t>(in[4]), client);
     return result;
   }
+  uint32_t free_generation = 0;
+  uint64_t free_owner = 0;
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
@@ -1047,6 +1052,14 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
         mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         memobj::bump_maps_gen();
+      }
+      // A blocked Free in backboardd must not monopolize the one ordered
+      // reply slot needed by its compositor. Only split known allocations.
+      // Pin the old client identity before dropping the mapping lock.
+      if (cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) &&
+          op == gpulink::kMethod && std::string_view(g_exe_path).ends_with("/backboardd")) {
+        free_generation = g_generation;
+        free_owner = g_client;
       }
       g_blocks.erase(it);
     }
@@ -1065,7 +1078,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   // region allocation can return its own dma-buf, just like a pool take.
   const bool receives_fd = selector == kRgfxSelPoolTake || selector == kRgfxSelAlloc;
   const bool pooled =
-      receives_fd || selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
+      free_owner || receives_fd || selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
   uint32_t generation = 0;
   uint64_t owner = 0;
   gpulink::Reply rp{};
@@ -1073,6 +1086,19 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   bool submitted = false;
   bool answered = false;
 
+  // Only report long calls. Separate channel acquisition from the
+  // exchange and cleanup. The completion waiter can legitimately sleep.
+  struct CallTimer {
+    uint32_t selector;
+    uint64_t start, ready = 0;
+    ~CallTimer() {
+      if (!start) return;
+      const uint64_t end = cd_clock_ns();
+      if (end - start >= 50000000ULL)
+        cd_panel("gpuCall", selector, start, ready, end);
+    }
+  } timer{selector, cd_page && selector != kRgfxSelWaitCompletions && cd_read(&cd_page->inner)
+                        ? cd_clock_ns() : 0};
   if (!pooled) {
     std::lock_guard<std::mutex> order(g_ordered_lock);
     bool one_way = false;
@@ -1105,6 +1131,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (fd == -3) return 0;  // owning client ended; CONTEXT_CLOSE already reclaimed its pool blocks
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
     if (one_way) {
       rq.op = gpulink::kMethodNoReply;
       const bool sent =
@@ -1122,15 +1149,28 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       *unconfirmed = owner;
     give_ordered(fd, rpc, generation, answered);
   } else {
-    if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open)) {
+    if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open, free_owner != 0)) {
       std::lock_guard<std::mutex> hold(g_lock);
       return (require_open && g_opens == 0) ? kIOReturnNotOpen : kIOReturnAborted;
     }
-    const int fd = take_connection(&generation, &owner, require_open);
+    // Keep the caller synchronous and preserve the real Free reply. A
+    // concurrent close owns cleanup; never send an old offset on reopen.
+    const int fd = take_connection(&generation, &owner, require_open,
+                                   free_owner ? &free_generation : nullptr,
+                                   free_owner ? &free_owner : nullptr);
+    if (fd == -3) return kIOReturnAborted;
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
+    if (free_owner) cd_trace("freeSend", owner, in[0], timer.start, timer.ready);
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
                         receives_fd ? &recv_fd : nullptr, &submitted, receives_fd);
+    if (free_owner) {
+      const uint64_t done = cd_clock_ns();
+      cd_trace("freeRecv", owner, in[0], answered, rp.result);
+      if (timer.start && done - timer.start >= 50000000ULL)
+        cd_panel("freeRpc", owner, in[0], timer.ready - timer.start, done - timer.ready);
+    }
     // Closing the accelerator shuts down the socket even if the host has
     // not yet entered surface_block. Remember this connection's client id,
     // not the possibly reopened client. A failed send cannot have queued a packet.
@@ -1765,6 +1805,25 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   // A lost reply may follow a completed present. Do not replay it.
   // The caller must retire its registered front before any recovery RPC.
   return gpulink::swap_reply(result == 0, out);
+}
+
+// The app's main thread may be leaving a suspension inside a signal handler.
+// Never wait for a connection slot, a reply, or a shared GPU client lock.
+// A busy listener just misses this optional hint. Keep cold registration synchronous.
+bool notify_warm_resume() {
+  if (g_host.empty()) return false;
+  const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kFrameThread;
+  rq.scalars_in = 2;
+  rq.in[0] = syscall(SYS_gettid);
+  rq.in[1] = gpulink::kWarmResume;
+  const bool sent = connect_host(fd) &&
+      send(fd, &rq, sizeof rq, MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof rq);
+  ::close(fd);
+  return sent;
 }
 
 bool frame_thread(bool compositor, bool launch) {

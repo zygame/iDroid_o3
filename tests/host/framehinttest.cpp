@@ -47,6 +47,7 @@ struct Fake {
     std::string name;
   };
   std::vector<WorkloadIncrease> workload_increases;
+  int notify_rc = 0;
   std::vector<size_t> asked;                        // each session's threads, as asked for
   std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<int64_t> made_targets;                // target passed to each create attempt
@@ -131,7 +132,7 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
 int seam_max_threads(void*) { return g->cap; }
 int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
-  return 0;
+  return g->notify_rc;
 }
 int64_t seam_preferred_rate(void*) { return g->rate; }
 
@@ -2523,6 +2524,201 @@ void test_active_gpu_client_outranks_sleeping_queues() {
         "active gpu-client-4 displaces sleeping rvg-queue without displacing core kFrame threads");
 }
 
+void test_interaction_boost_and_floor() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;           // 120 Hz
+  constexpr int64_t target = (period * 3) / 4;  // 6.25 ms
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    hint.add_guest(500);
+    hint.add_guest(501, true);
+
+    // No-op before the first frame initializes sessions.
+    hint.notify_interaction(1, 160);
+    check(fake.workload_increases.empty() && fake.reports.empty(),
+          "notify_interaction before first frame is a no-op");
+
+    fake.now = 1000 * ms;
+    hint.report(2 * ms, period);
+    fake.workload_increases.clear();
+    fake.reports.clear();
+
+    // Invalid kind is ignored.
+    hint.notify_interaction(3, 160);
+    check(fake.workload_increases.empty() && fake.reports.empty(),
+          "notify_interaction ignores unknown kind");
+
+    // Press fires idroid-touch on both sessions immediately with 2x target duration.
+    fake.now += 10 * ms;
+    hint.notify_interaction(1, 160);
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].name == "idroid-touch" &&
+              fake.workload_increases[1].name == "idroid-touch" &&
+              fake.reports.size() == 2 && fake.reports[0] == target * 2 &&
+              fake.reports[1] == target * 2,
+          "press notify_interaction boosts both host and guest sessions immediately");
+
+    // Repeat press inside 80 ms cooldown is dropped.
+    fake.workload_increases.clear();
+    fake.reports.clear();
+    fake.now += 40 * ms;
+    hint.notify_interaction(1, 160);
+    check(fake.workload_increases.empty() && fake.reports.empty(),
+          "press notify_interaction respects 80 ms cooldown");
+
+    // Tap 60 ms after press uses its own 25 ms cooldown and fires immediately.
+    fake.now += 20 * ms;
+    hint.notify_interaction(2, 450);
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].name == "idroid-tap" &&
+              fake.workload_increases[1].name == "idroid-tap" &&
+              fake.reports.size() == 2 && fake.reports[0] == target * 2 &&
+              fake.reports[1] == target * 2,
+          "tap notify_interaction fires 60 ms after press using its own cooldown");
+
+    // Repeat tap inside 25 ms cooldown is dropped.
+    fake.workload_increases.clear();
+    fake.reports.clear();
+    fake.now += 10 * ms;
+    hint.notify_interaction(2, 450);
+    check(fake.workload_increases.empty() && fake.reports.empty(),
+          "tap notify_interaction respects 25 ms cooldown");
+
+    // Immediate next frame keeps 1.5x host / 2x guest floor and deduplicates idroid-resume.
+    fake.now += 20 * ms;
+    hint.report(2 * ms, period);
+    check(fake.workload_increases.empty(),
+          "report after notify_interaction deduplicates immediate idroid-resume");
+    check(fake.reports.size() == 2 &&
+              fake.reports[0] == target + target / 2 &&
+              fake.reports[1] == target * 2,
+          "interaction floor holds host at 1.5x and guest at 2x target across short frames");
+
+    // Advance with active frames so t=1520ms checks floor expiry without triggering idle resume.
+    for (int64_t t = 1120; t <= 1500; t += 40) {
+      fake.now = t * ms;
+      hint.report(2 * ms, period);
+    }
+    fake.now = 1520 * ms;
+    fake.reports.clear();
+    hint.report(2 * ms, period);
+    check(fake.reports.size() == 2 && fake.reports[0] == 2 * ms && fake.reports[1] == 2 * ms,
+          "interaction floor expires cleanly after requested duration");
+  }
+
+  // Unsupported HAL ignores notify_interaction.
+  {
+    Fake fake;
+    g = &fake;
+    fake.rate = -1;
+    fake.refuse_above = 0;
+    fake.threads = {101};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    second(hint);
+    hint.notify_interaction(2, 450);
+    check(fake.workload_increases.empty(), "notify_interaction is a no-op when HAL unsupported");
+  }
+}
+
+void test_notify_resume_sparse_idle() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  fake.now = 1000 * ms;
+  hint.report(1 * ms, period);
+  // Sparse 10 Hz light updates (100 ms gap > 50 ms active, <= 250 ms idle).
+  for (int i = 0; i < 4; ++i) {
+    fake.now += 100 * ms;
+    hint.report(1 * ms, period);
+  }
+  fake.workload_increases.clear();
+  fake.now += 8 * ms;
+  hint.notify_resume();
+  check(fake.workload_increases.size() == 2 &&
+            fake.workload_increases[0].name == "idroid-resume" &&
+            fake.workload_increases[1].name == "idroid-resume",
+        "notify_resume triggers during sparse 10 Hz idle run");
+}
+
+void test_guest_warm_resume_boost() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;
+  constexpr int64_t target = (period * 3) / 4;
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  fake.cap = fake.refuse_above = 3;  // compositor + SpringBoard + 1 newest app slot
+  auto seams = test_seams();
+  seams.guest_runtime = seam_runtime;
+  FrameHint hint(seam_say, seams, &fake);
+  hint.add_guest(500);
+  hint.add_guest(501, true);
+  fake.guests[600] = "OldApp";
+  fake.guests[601] = "NewApp";
+  fake.runtime[600] = 50 * ms;
+  fake.runtime[601] = 0;
+  hint.add_guest(600);
+  hint.add_guest(601);
+  fake.now = 1000 * ms;
+  hint.report(1 * ms, period);
+  // Under cap 3, newest app (601) displaces 600 initially.
+  check(!fake.made.empty() && fake.made.back().size() == 3 &&
+            std::binary_search(fake.made.back().begin(), fake.made.back().end(), 601) &&
+            !std::binary_search(fake.made.back().begin(), fake.made.back().end(), 600),
+        "before warm resume, newest app occupies the capped slot");
+
+  fake.workload_increases.clear();
+  fake.reports.clear();
+  fake.set_to.clear();
+  fake.now += 200 * ms;
+  // Warm resume of already-known app 600 promotes it and triggers idroid-launch boost.
+  hint.add_guest(600, false, true);
+  check(!fake.set_to.empty() && fake.set_to.back().size() == 3 &&
+            std::binary_search(fake.set_to.back().begin(), fake.set_to.back().end(), 600),
+        "warm resume re-ranks existing app TID into the accepted guest session");
+  check(fake.workload_increases.size() == 2 &&
+            fake.workload_increases[0].name == "idroid-launch" &&
+            fake.workload_increases[1].name == "idroid-launch" &&
+            fake.reports.size() == 1 && fake.reports.back() == target * 2,
+        "warm resume triggers idroid-launch workload increase and boosted report");
+}
+
+void test_notify_workload_failure_logged_once() {
+  constexpr int64_t ms = 1000000;
+  constexpr int64_t period = 8333333;
+  constexpr int64_t target = (period * 3) / 4;
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.notify_rc = -1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  fake.now = 1000 * ms;
+  hint.report(1 * ms, period);
+  fake.reports.clear();
+  fake.workload_increases.clear();
+  fake.now += 100 * ms;
+  hint.notify_interaction(1, 160);
+  fake.now += 100 * ms;
+  hint.notify_interaction(2, 450);
+  check(fake.workload_increases.size() == 2 && fake.reports.size() == 2 &&
+            fake.reports[0] == target * 2 && fake.reports[1] == target * 2 &&
+            logged("notifyWorkloadIncrease(") == 1,
+        "notifyWorkloadIncrease failure logs once without dropping interaction report");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2571,6 +2767,10 @@ int main() {
   test_no_import_workers_and_fresh_other_priority();
   test_guest_cold_launch_boost();
   test_active_gpu_client_outranks_sleeping_queues();
+  test_interaction_boost_and_floor();
+  test_notify_resume_sparse_idle();
+  test_guest_warm_resume_boost();
+  test_notify_workload_failure_logged_once();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

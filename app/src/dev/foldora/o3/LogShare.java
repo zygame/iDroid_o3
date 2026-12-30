@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
 
@@ -70,11 +71,19 @@ final class LogShare {
                     + (DisplayLink.LOADED ? DisplayLink.frameSummary() : "")
                     + (guest == Device.DUO && DisplayLink.LOADED
                             ? "\n- GPU log tail: " + PipelineSummary.read(new File(home, "gpu-host.log"), LOG_TAIL)
-                              + DisplayLink.cadenceSummary() + DuoCadence.summary()
+                              + DisplayLink.cadenceSummary() + DuoCadence.summary() + duoPowerAtExport(c)
                               + "\n- Duo video decoder selection=guest (Android bridge disabled), active codec unknown"
                               + "\n- Duo overlay_setting=" + PerformanceOverlay.enabled(c) : "")
                     + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
+            if (guest == Device.DUO && DisplayLink.LOADED) {
+                String path = new File(home, DuoCadence.HISTORY).getAbsolutePath();
+                String[] traces = {"duo-frames.csv", "duo-after-stall.csv", "duo-panels.csv"};
+                for (int i = 0; i < traces.length; ++i) {
+                    String data = DisplayLink.duoTrace(path, i);
+                    if (data != null) text(out, traces[i], data);
+                }
+            }
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
@@ -100,6 +109,20 @@ final class LogShare {
             return CameraEvidence.summarize(text);
         } catch (IOException ignored) {
             return "unreadable ikernel.log";
+        }
+    }
+
+    // Compare with the first battery report in ikernel.log without polling during gestures.
+    private static String duoPowerAtExport(Context c) {
+        try {
+            BatteryManager battery = c.getSystemService(BatteryManager.class);
+            PowerManager power = c.getSystemService(PowerManager.class);
+            int level = battery == null ? -1 : battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            return "\n- Duo power at export: battery=" + (level >= 0 && level <= 100 ? level + "%" : "unknown")
+                    + " charging=" + (battery == null ? "unknown" : Boolean.toString(battery.isCharging()))
+                    + " saver=" + (power == null ? "unknown" : Boolean.toString(power.isPowerSaveMode()));
+        } catch (RuntimeException ignored) {
+            return "\n- Duo power at export: unavailable";
         }
     }
 

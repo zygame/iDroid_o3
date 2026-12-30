@@ -100,6 +100,7 @@
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
+#include "duo_dump.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
 #include "mem_warm.hpp"
@@ -459,7 +460,10 @@ class Host {
   int placement_fd() const { return placement_fd_; }
   void refresh_placement() {
     uint64_t requests;
-    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) apply_placement();
+    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) {
+      apply_placement();
+      if (display_out_ && prepare_panel_.exchange(false)) display_out_->prepare_inner();
+    }
   }
   void apply_placement() {
     perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
@@ -472,7 +476,7 @@ class Host {
     if (display_out_) {
       display_out_->set_release_callback(
           [](void* ctx, uint64_t name, uint64_t value) {
-            static_cast<Host*>(ctx)->display_signal(name, value);
+            static_cast<Host*>(ctx)->trace_signal(name, value);
           },
           this,
           [](void* ctx, uint64_t name) {
@@ -481,6 +485,16 @@ class Host {
       display_out_->set_showing_callback(
           [](void* ctx, bool showing) {
             static_cast<Host*>(ctx)->warm_.on_visibility(showing);
+          },
+          this);
+      display_out_->set_boost_callback(
+          [](void* ctx, uint32_t kind, uint32_t duration_ms) {
+            auto* h = static_cast<Host*>(ctx);
+            // Match the kernel placement window, including time before the first swap.
+            if (cd_interactive())
+              duration_ms = kind == kDisplayBoostPress ? CD_PRESS_MS : CD_TAP_MS;
+            if (g_frame_hint) h->frame_hint_.notify_interaction(kind, duration_ms);
+            if (cd_page) cd_add(&cd_page->tap_boosts, 1);
           },
           this);
     }
@@ -769,10 +783,12 @@ class Host {
           break;
         case gpulink::kEventWait:
           rp.scalars_out = 1;
+          cd_trace("wait", rq.in[0], rq.in[1], rq.in[2], 0);
           rp.result = display_wait(fd, peer.get(), rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
+          cd_trace("waitDone", rq.in[0], rq.in[1], (uint32_t)rp.result, rp.out[0]);
           break;
         case gpulink::kEventSignal:
-          rp.result = display_signal(rq.in[0], rq.in[1]);
+          rp.result = trace_signal(rq.in[0], rq.in[1]);
           break;
         case gpulink::kSwap: {
           if ((rq.scalars_in != 8 && rq.scalars_in != 10) || !rq.in[0] || rq.in[0] > UINT32_MAX ||
@@ -797,6 +813,8 @@ class Host {
           rp.scalars_out = 1;
           bool unwaited = false;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
+          const auto swap_id = rq.scalars_in == 10 ? rq.in[8] : 0;
+          cd_trace("gpuSwap", swap_id, rq.in[0], rq.in[3], rq.in[4]);
           auto result = gpulink::run_swap(
               [&] {
                 // No wait for the frame's render here: the device shows a present once the
@@ -833,14 +851,17 @@ class Host {
               [&] {
                 if (g_verbose) copied_at = trace_now_ms();
                 if (display_out_ && display_event_ready(rq.in[6]) &&
-                    display_out_->defer_release(rq.in[2], rq.in[6], rq.in[7]))
+                    display_out_->defer_release(rq.in[2], rq.in[6], rq.in[7])) {
+                  cd_trace("defer", rq.in[6], rq.in[7], swap_id, 0);
                   return true;
-                return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
+                }
+                return trace_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               });
           // A declined picture whose render's wait failed is the failed wait it was before the
           // present went first: the kernel logs it and presents on its own.
           if (result == gpulink::SwapResult::Panel && unwaited) result = gpulink::SwapResult::WaitFailed;
           rp.out[0] = static_cast<uint64_t>(result);
+          cd_trace("gpuDone", swap_id, rp.out[0], rq.in[6], rq.in[7]);
           // Read -v's end before any log write and finish the frame trace before the -v
           // summary, so neither log's formatting is charged to a release interval.
           const double end = g_verbose && result == gpulink::SwapResult::Released ? trace_now_ms() : 0;
@@ -878,9 +899,18 @@ class Host {
           }
           const uint32_t w = static_cast<uint32_t>(rq.in[0]), h = static_cast<uint32_t>(rq.in[1]);
           if (cd_page) cd_add(&cd_page->mode_received, 1);
+          auto prepare_inner = [&] {
+            if (cd_interactive() && placement_fd_ >= 0 &&
+                cd_read(&cd_page->inner_size) != ((uint64_t(w) << 32) | h)) {
+              prepare_panel_.store(true);
+              const uint64_t request = 1;
+              (void)write(placement_fd_, &request, sizeof request);
+            }
+          };
           std::lock_guard<std::mutex> hold(present_lock_);
           if (cd_page) cd_add(&cd_page->mode_locked, 1);
           if (w == display_out_->width() && h == display_out_->height()) {
+            prepare_inner();
             rp.result = kIOReturnSuccess;
             break;
           }
@@ -888,6 +918,8 @@ class Host {
           rp.result = display_out_->resize(w, h) ? kIOReturnSuccess : kIOReturnInternalError;
           first_after_resize_ = cd_page && rp.result == kIOReturnSuccess;
           if (first_after_resize_) cd_add(&cd_page->resized, 1);
+          cd_panel("resized", w, h, rp.result, 0);
+          if (first_after_resize_) prepare_inner();
           break;
         }
         case gpulink::kShown: {
@@ -989,6 +1021,14 @@ class Host {
           break;
         case gpulink::kFrameThread: {
           const uint64_t kind = rq.scalars_in > 1 ? rq.in[1] : 0;
+          if (kind == gpulink::kWarmResume) {
+            if (!client && rq.scalars_in == 2 && !rq.struct_in_size) {
+              cd_trace("warmHost", rq.in[0], 0, 0, 0);
+              const auto result = frame_thread(fd, static_cast<int32_t>(rq.in[0]), false, true);
+              cd_trace("warmDone", rq.in[0], (uint32_t)result, 0, 0);
+            }
+            continue;  // one-way even if a stale thread was rejected
+          }
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
                                    kind == 1, kind == 2);
           break;
@@ -1964,12 +2004,14 @@ class Host {
   }
 
   void finish_return(const BlockReturn& block) {
+    const uint64_t start = cd_page ? cd_clock_ns() : 0;
     std::vector<uint8_t> reply;
     bool asked = false;
     await_control(block.seqno, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a block's release waits", block.offset);
       return false;
     });
+    const uint64_t ack = start ? cd_clock_ns() : 0;
     const auto status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
       reclaim_block(block.offset, block.bytes, block.dmabuf_fd);
@@ -1981,14 +2023,26 @@ class Host {
         held_block_fds_.push_back(block.dmabuf_fd);
       }
     }
+    if (start) {
+      const uint64_t done = cd_clock_ns();
+      cd_trace("freeDone", block.seqno, block.offset, status, done - start);
+      if (done - start >= 50000000ULL)
+        cd_panel("freeWait", block.seqno, block.offset, ack - start, done - ack);
+    }
   }
 
   void return_block(Client& c, const RgfxBlockRelease& release, bool had_queue,
                     int dmabuf_fd = -1) {
+    const uint64_t start = cd_page ? cd_clock_ns() : 0;
     BlockReturn block{&c, 0, release.offset, release.size, dmabuf_fd};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+    }
+    if (start) {
+      const uint64_t elapsed = cd_clock_ns() - start;
+      cd_trace("freePost", block.seqno, block.offset, block.bytes, elapsed);
+      if (elapsed >= 50000000ULL) cd_panel("freePost", block.seqno, block.offset, block.bytes, elapsed);
     }
     // Never hold the producer lock while taking the allocator lock or waiting.
     if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
@@ -2518,6 +2572,7 @@ class Host {
       }
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
+        cd_trace("freeIn", c.id, in[0], 0, 0);
         uint64_t bytes = 0;
         bool had_queue = false;
         int dmabuf_fd = -1;
@@ -2723,6 +2778,7 @@ class Host {
                  type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
+        if (cd_page) trace_large_texture(struct_in, size);
         if (g_trace || (g_trace_pipelines && pipeline)) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
@@ -2879,6 +2935,7 @@ class Host {
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if (cd_page) trace_large_texture(struct_in + at, h.size);
           at += h.size;
         }
         if (g_trace)
@@ -3230,6 +3287,42 @@ class Host {
   // `producer` (lock_ held, the service thread): true where its count moved.
   static double trace_now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  // Record the guest's requests, not physical Vulkan allocation sizes. Use a
+  // bounded, best-effort index to filter unrelated object destroys. A collision
+  // can omit a destroy but must never attribute it to the wrong texture.
+  static void trace_large_texture(const uint8_t* message, uint64_t size) {
+    if (size < sizeof(RgfxMsgHeader) + sizeof(uint64_t)) return;
+    RgfxMsgHeader h;
+    memcpy(&h, message, sizeof h);
+    uint64_t obj;
+    memcpy(&obj, message + sizeof h, sizeof obj);
+    if (!obj) return;
+    static std::atomic<uint64_t> tracked[16384]{};
+    auto& slot = tracked[(obj * 11400714819323198485ULL) >> 50];
+    if (h.type == RGFX_CMD_OBJECT_DESTROY) {
+      if (slot.load(std::memory_order_relaxed) == obj &&
+          slot.compare_exchange_strong(obj, 0, std::memory_order_relaxed))
+        cd_trace("texDrop", obj, 0, 0, 0);
+      return;
+    }
+    auto note = [&](auto* request) {
+      if (size < sizeof(*request)) return;
+      memcpy(request, message, sizeof(*request));
+      const auto& desc = request->desc;
+      if ((uint64_t)desc.width * desc.height < 1024 * 1024) return;
+      slot.store(obj, std::memory_order_relaxed);
+      cd_trace("texNew", obj, desc.width, desc.height, desc.pixel_format);
+    };
+    switch (h.type) {
+      case RGFX_CMD_TEXTURE_CREATE: { RgfxTextureCreate m; note(&m); break; }
+      case RGFX_CMD_TEXTURE_FROM_IOSURFACE: { RgfxTextureFromIOSurface m; note(&m); break; }
+      case RGFX_CMD_MANAGED_TEXTURE_CREATE: { RgfxManagedTextureCreate m; note(&m); break; }
+      case RGFX_CMD_TEXTURE_FROM_BUFFER: { RgfxTextureFromBuffer m; note(&m); break; }
+      case RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER: { RgfxLinearTextureFromBuffer m; note(&m); break; }
+      case RGFX_CMD_SHARED_TEXTURE_CREATE: { RgfxSharedTextureCreate m; note(&m); break; }
+    }
   }
 
   // --trace: the size of each texture a client's message makes, by its object.
@@ -4695,6 +4788,13 @@ class Host {
     return display_event(name) != 0;
   }
 
+  int32_t trace_signal(uint64_t name, uint64_t value) {
+    cd_trace("signal", name, value, 0, 0);
+    int32_t result = display_signal(name, value);
+    cd_trace("signaled", name, value, (uint32_t)result, 0);
+    return result;
+  }
+
   int32_t display_signal(uint64_t name, uint64_t value) {
     uint64_t obj = 0;
     {
@@ -4790,6 +4890,7 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
+    cd_trace("copy", swap, surface, seqno, since_ns);
     auto pending = copies_.try_emplace(seqno).first;
     const uint64_t posted = entering ? record_now_ns() : 0;
     // A new reader may still be rebuilding its swapchain. Only its first
@@ -4797,11 +4898,43 @@ class Host {
     const bool rebuilding = first_after_resize_ && present_drawn_ms_ == kPresentDrawnMs;
     first_after_resize_ = false;
     const int normal_ms = present_drawn_ms_ + render_ms;
-    const int drawn_ms = normal_ms + (rebuilding ? kPresentDrawnMs : 0);
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
-                           [&] { return pending->second.state != CopyState::kPending; });
+    int drawn_ms = normal_ms;
+    const auto start = std::chrono::steady_clock::now();
+    auto wait_for_reply = [&] {
+      return copy_changed_.wait_until(hold, start + std::chrono::milliseconds(drawn_ms),
+                                      [&] { return pending->second.state != CopyState::kPending; });
+    };
+    // H and I check once after three 120 Hz beats, in addition to any render
+    // allowance. Keep the original absolute deadlines if there is no successor.
+    const bool probe = rebuilding && swap && since_ns && cd_inner_fast(1) &&
+                       cd_since_unfold(record_now_ns(), 3000000000ULL);
+    if (probe) drawn_ms = render_ms + kPresentDrawnMs / 2;
+    bool answered = wait_for_reply();
+    if (!answered && probe) {
+      if (cd_inner_fast(1) && cd_inner_successor(since_ns, record_now_ns())) {
+        cd_add(&cd_page->inner_early_timeout, 1);
+      } else {
+        drawn_ms = normal_ms;
+        answered = wait_for_reply();
+      }
+    }
+    if (!answered && rebuilding) {
+      // The swap worker is serial. Leave a pending copy unconfirmed and
+      // retain its release signals as usual, but don't make a queued inner
+      // frame wait out a second grace period behind it.
+      if (drawn_ms < normal_ms || (swap && cd_inner_successor(since_ns, record_now_ns()))) {
+        cd_panel("nextDraw", swap, since_ns, cd_read(&cd_page->inner_queued_ns), drawn_ms);
+      } else {
+        drawn_ms += kPresentDrawnMs;
+        wait_for_reply();
+      }
+    }
     const uint64_t notified = entering ? record_now_ns() : 0;
     const CopyState state = pending->second.state;
+    if (rebuilding || state == CopyState::kPending)
+      cd_panel("drawWait", swap, drawn_ms, state == CopyState::kDrawn, notified - posted);
+    cd_trace("copyDone", swap, seqno, state == CopyState::kDrawn ? 1 : state == CopyState::kRefused ? 2 : 0,
+             notified - posted);
     const uint64_t received = pending->second.received;
     if (frame) {
       frame->mark(FrameTrace::Notified);
@@ -5275,6 +5408,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 100;  // paces backgrounded-app presents to ~10 Hz while bounding evented iOS surface bursts well below 1024 MiB surface RAM
+  std::atomic<bool> prepare_panel_{false};
   bool first_after_resize_ = false;  // present_lock_
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
@@ -5647,6 +5781,21 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+  if (cd_page) {
+    pthread_t watcher;
+    int err = pthread_create(&watcher, nullptr, [](void*) -> void* {
+      pthread_setname_np(pthread_self(), "duo-dump");
+      cd_watch_dumps([](unsigned gen, unsigned sample) {
+        cd_trace("gpuDump", gen, sample, 0, 0);
+        say("Duo dump gen=%u sample=%u", gen, sample);
+        // Dispatch via the existing sigwait thread to serialize manual dumps.
+        kill(getpid(), SIGUSR2);
+      });
+      return nullptr;
+    }, nullptr);
+    if (!err) pthread_detach(watcher);
+    else say("Duo dump watcher failed error=%d", err);
+  }
   say("listening on %s", path);
   // A missing eventfd leaves the original startup and QueueCreate scans in place.
   pollfd wake[] = {{listener, POLLIN, 0}, {host.placement_fd(), POLLIN, 0}};

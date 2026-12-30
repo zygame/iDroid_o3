@@ -1591,8 +1591,12 @@ public class MainActivity extends Activity {
             boolean interactive = DuoCadence.interactive();
             if (now >= nextInnerRenew && DuoRecovery.stableFallback(request, live, lastRefreshModeHz,
                     shortest, longest) && canCheckRate() && DuoDisplay.onUnfoldedScreen(MainActivity.this)) {
-                nextInnerRenew = now + (interactive ? 3000 : 10_000);
+                nextInnerRenew = now + 10_000;
                 panel.retryDuoRate(request);
+                if (interactive) {
+                    panel.removeCallbacks(verifyDuoRate);
+                    panel.postDelayed(verifyDuoRate, 500);
+                }
                 DuoCadence.noteRenewal();
                 android.util.Log.i("iDroidDisplay", "Duo inner retry at 60 Hz");
             }

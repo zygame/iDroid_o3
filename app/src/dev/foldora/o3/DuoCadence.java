@@ -7,7 +7,8 @@ import java.io.File;
 /** Preferences are sampled once per Duo GPU boot. A pending choice never changes a live guest. */
 enum DuoCadence {
     // Keep the native IDs stable when removing choices. Ordinals only index the dialog.
-    A(R.string.duo_cadence_a, 0), E(R.string.duo_cadence_e, 4);
+    A(R.string.duo_cadence_a, 0), E(R.string.duo_cadence_e, 4),
+    G(R.string.duo_cadence_g, 6), H(R.string.duo_cadence_h, 7), I(R.string.duo_cadence_i, 8);
 
     private static final String PREF = "duo_cadence";
     private static final int[] samples = new int[4];
@@ -46,6 +47,9 @@ enum DuoCadence {
 
     static DuoCadence selected(Context c) {
         String saved = WatchSettings.string(c, PREF, "A");
+        if ("G".equals(saved)) return G;
+        if ("H".equals(saved)) return H;
+        if ("I".equals(saved)) return I;
         // F extended E. Retain its touch scheduling, drop the per-swap placement.
         return "E".equals(saved) || "F".equals(saved) ? E : A;
     }
@@ -53,6 +57,8 @@ enum DuoCadence {
     void save(Context c) {
         c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
     }
+
+    static final String HISTORY = ".duo-cadence-1524";
 
     static String prepare(File home, DuoCadence trial) {
         synchronized (DuoCadence.class) {
@@ -62,11 +68,11 @@ enum DuoCadence {
             shortest = longest = 0;
         }
         if (!DisplayLink.LOADED) return null;
-        File f = new File(home, ".duo-cadence-1524");
+        File f = new File(home, HISTORY);
         // A stale mapping in a finishing process must never see a truncated file.
         String path = trial != null && (!f.exists() || f.delete()) ? f.getAbsolutePath() : null;
         if (!DisplayLink.beginCadence(path, trial == null ? 0 : trial.id)) return null;
-        interactive = path != null && trial == E;
+        interactive = path != null && trial != A;
         return path;
     }
 }

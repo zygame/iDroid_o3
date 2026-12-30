@@ -2916,6 +2916,8 @@ void frame_info_tell(int display, uint32_t swap, uint64_t glass_ns, uint64_t lea
          (unsigned long long)(!glass_ns ? 0 : g_glass_lead_us >= 0 ? g_glass_lead_us : f.phase.lead(f.lead_ns) / 1000),
          (unsigned long long)lead_ns / 1000,
          requested ? ((long long)requested - (long long)when) * 1000000 / (long long)commpage::kFrequency : 0);
+  if (cd_page) cd_trace("feedback", display, swap, glass_ns,
+                        (f.mask & kFramePresentation) ? ns_of_mach_time(when) : 0);
   data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
 }
 
@@ -3096,16 +3098,25 @@ bool shows(int display) {
       if (display != hinged) return false;
       g_displays->fresh[display].store(false);
     } else if (hinged >= 0) {
+      // Ignore inner transition pictures while the just-selected cover
+      // briefly cycles power. Retain the normal fallback after the grace.
+      if (hinged == 0 && display == 1 && g_displays->shown.load() == 0 &&
+          cd_cover_grace(frames_now_ns())) {
+        cd_panel("cover", display, hinged, 0, 0);
+        return false;
+      }
       // The hinge's display off: iOS is on this one, whatever the hinge says.
       g_displays->fresh[display].store(false);
     } else if (!g_displays->fresh[display].exchange(false)) {
       return false;
     }
     g_displays->shown.store(display, std::memory_order_release);
+    cd_clear_tap();
     if (cd_page) cd_write(&cd_page->inner, display == 1);
     hostlink::power(true);
     hinge_said = hinged >= 0;
   }
+  if (display == 1 && cd_since_unfold(cd_clock_ns(), 3000000000ULL)) home_cores::unfold_boost(3);
   logf("framebuffer: the panel link shows display %d (%ux%u)%s", display, panel_width(display),
        panel_height(display), hinge_said ? ", the hinge's" : "");
   return true;
@@ -3216,7 +3227,11 @@ bool present_on(int display, uint32_t swap_id, uint32_t surface_id, Swap* swap =
   if (swap && panel_width(1) && gpu::present() && !gpu::kept_from_here()) {
     const uint32_t w = panel_width(display), h = panel_height(display);
     if (w != g_gpu_display_w || h != g_gpu_display_h) {
-      if (cd_page) cd_add(&cd_page->mode_sent, 1);
+      if (cd_page) {
+        cd_write(&cd_page->inner_size, (uint64_t(panel_width(1)) << 32) | panel_height(1));
+        cd_add(&cd_page->mode_sent, 1);
+        cd_panel("modeReq", display, swap_id, w, h);
+      }
       const bool changed = gpu::set_display_mode(w, h);
       if (cd_page) cd_add(&cd_page->mode_returned, 1);
       if (changed) {
@@ -3401,18 +3416,71 @@ bool swap_replaces_frame(const Swap& swap) {
   return swap.presentable || Composer::composes(swap);
 }
 
+// Only a powered panel that agrees with the hinge is a stable target. In
+// particular, leave the first picture after a fold on the normal path.
+bool stable_panel(int display) {
+  return g_displays->shown.load() == display && g_displays->hinged.load() == display &&
+         g_displays->on[display].load();
+}
+
+// Called with the queue locked. Both entries must be pinned, ordinary GPU
+// frames. Never cross a blank, a panel boundary or a multi-layer dependency.
+bool stale_candidate(const Swap& old, const Swap& next, uint64_t now) {
+  auto simple = [](const Swap& s) {
+    return !s.blank && !s.held && s.surface && s.presentable && s.layers.size() == 1 &&
+           s.layers.front().held && s.layers.front().surface == s.surface &&
+           !Composer::composes(s) && s.waits.size() == 1 && s.signals.size() == 1;
+  };
+  const uint64_t age_limit = cd_inner_fast(old.display) ? 25000000ULL : 50000000ULL;
+  return old.queued_ns && now >= old.queued_ns && now - old.queued_ns >= age_limit &&
+         old.display == next.display && old.surface != next.surface &&
+         next.queued_ns > old.queued_ns && simple(old) && simple(next);
+}
+
+// Poll outside the queue lock. Even an already submitted render can still
+// be writing its source. Failure of either poll leaves the usual GPU swap,
+// its full timeout and its release protocol intact.
+bool retire_stale(const Swap& swap, SwapEvent replacement) {
+  if (!replacement.name) return false;
+  const auto& producer = swap.waits.front();
+  if (!gpu::event_wait(producer.name, producer.value, 0) ||
+      !gpu::event_wait(replacement.name, replacement.value, 0) ||
+      !stable_panel(swap.display) || !g_front_on_host.load() || !cd_interactive()) return false;
+  {
+    std::lock_guard hold(g_front.lock);
+    if (!g_front.id || g_front.id == swap.surface) return false;
+  }
+  const auto& release = swap.signals.front();
+  gpu::event_signal(release.name, release.value);
+  frame_info_tell(swap.display, swap.id, 0, 0);
+  g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
+  cd_add(&cd_page->stale_copies_skipped, 1);
+  return true;
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
+  if (cd_page) cd_write(&cd_page->swap_tid, syscall(SYS_gettid));
   setpriority(PRIO_PROCESS, 0, -8);
+  {
+    const auto& topo = cpu_topo::info();
+    cpu_set_t allowed{}, fast{};
+    if (topo.p_cpus >= 4 && sched_getaffinity(0, sizeof allowed, &allowed) == 0 &&
+        home_cores::choose(topo, allowed, &fast)) {
+      (void)sched_setaffinity(0, sizeof fast, &fast);
+    }
+  }
   constexpr uint64_t kHiddenRetryIntervalMs = 100;
   std::vector<SwapEvent> on_glass[kDisplays];  // the signals of the swap on each display's glass
   bool settle = false;
   uint64_t last_present_ms = 0;
+  int copied_panel = -1;
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
+    SwapEvent replacement{};
     {
       std::unique_lock<std::mutex> hold(g_swaps_lock);
       while (g_swaps.empty()) {
@@ -3430,6 +3498,11 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      cd_trace("take", swap.display, swap.id, swap.surface, g_swaps.size());
+      if (copied_panel == swap.display && cd_interactive() && !g_swaps.empty() && g_front_on_host.load() &&
+          on_glass[swap.display].empty() && stable_panel(swap.display) &&
+          stale_candidate(swap, g_swaps.front(), frames_now_ns()))
+        replacement = g_swaps.front().waits.front();
       superseded_evented =
           !g_front_on_host.load() &&
           last_present_ms != 0 &&
@@ -3446,12 +3519,14 @@ void* show_swaps(void*) {
       // glass fire.
       if (swap.display == g_displays->shown.load(std::memory_order_acquire)) {
         last_present_ms = 0;
+        copied_panel = -1;
         if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       }
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
       continue;
     }
+    if (retire_stale(swap, replacement)) continue;  // layer holds follow swap out of scope
     if (superseded_evented) {
       // A newer valid evented swap is already queued behind this one while presentation
       // is off the host display. Release any pending signals from the previous uncopied
@@ -3478,25 +3553,41 @@ void* show_swaps(void*) {
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
     uint64_t asked_ns = 0, lead_ns = 0, not_before_ns = 0;
-    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.display, swap.requested, period_ns, &lead_ns);
+    const bool hidden = cd_interactive() && stable_panel(1 - swap.display);
+    if (g_frame_pace && !composed) {
+      // No host presentation feedback is possible for the hidden panel.
+      // Keep its surface and frame-info report in present_on as usual.
+      if (hidden) cd_add(&cd_page->hidden_pace_skips, 1);
+      else asked_ns = frame_info_asked_glass(swap.display, swap.requested, period_ns, &lead_ns);
+    }
     // A time far from the swap's own is no refresh its compositor drew it for.
     if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
     uint32_t kept = 0;
     CdBucket* motion = nullptr;
+    bool tap = false;
     if (cd_page && !composed && swap.display == g_displays->shown.load(std::memory_order_acquire)) {
       const uint64_t taken = frames_now_ns();
       motion = cd_at(swap.queued_ns, taken);
+      tap = cd_tap_pace(swap.display, swap.queued_ns, taken);
       if (motion) cd_record(&motion->delay[CD_QUEUE_WAIT], taken - swap.queued_ns);
     }
     if (motion && !asked_ns) cd_add(&motion->untimed, 1);
-    if (asked_ns) {
+    if (asked_ns && cd_no_target()) {
+      // Keep the requested time for diagnostics. Leave not_before_ns at zero
+      // so the display uses its normal untimed commit path.
+      cd_add(&cd_page->targets_removed, 1);
+    } else if (asked_ns) {
+      const bool short_pace = cd_short_pace(motion, swap.display);
+      const bool immediate = short_pace && cd_inner_fast(swap.display) && stable_panel(swap.display);
+      if (immediate) cd_add(&cd_page->inner_immediate, 1);
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
       not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
-                                         cd_short_pace(motion, swap.display));
+                                         short_pace, tap || immediate);
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
+    if (cd_page) cd_trace("pace", swap.display, swap.id, asked_ns, not_before_ns);
     if (composed) {
       for (const SwapEvent& e : swap.waits)
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
@@ -3507,15 +3598,23 @@ void* show_swaps(void*) {
       shown.clear();
       // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
       // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present_on(swap.display, swap.id, composed_surface);
+      if (hidden && !g_displays->on[swap.display].load() && stable_panel(1 - swap.display)) {
+        // A powered-off panel cannot supply the fallback picture. Skip the
+        // CPU scaler only after its producer waits and previous releases.
+        frame_info_tell(swap.display, swap.id, 0, 0);
+      } else if (uint32_t composed_surface = g_composer.shown(swap)) {
+        present_on(swap.display, swap.id, composed_surface);
+      }
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
       copied = present_on(swap.display, swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
+    cd_trace("return", swap.display, swap.id, swap.surface, copied);
     g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
+    copied_panel = copied && !composed ? swap.display : -1;
     last_present_ms = frames_now_ms();
-    if (asked_ns && copied) {
+    if (not_before_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
       {
@@ -3598,7 +3697,11 @@ void display_power(int d, bool on) {
   {
     shm::Hold hold(g_displays->lock);
     g_displays->fresh[d].store(on && d != g_displays->shown.load(std::memory_order_acquire));
+    if (d == 0 && cd_interactive() && g_displays->on[d].load() != on)
+      cd_write(&cd_page->cover_off_ns, !on && g_displays->shown.load() == 0 &&
+               g_displays->hinged.load() == 0 ? frames_now_ns() : 0);
     g_displays->on[d].store(on, std::memory_order_release);
+    cd_panel("power", d, on, g_displays->shown.load(), g_displays->hinged.load());
     const int shown = g_displays->shown.load(std::memory_order_acquire);
     hinged = g_displays->hinged.load(std::memory_order_acquire);
     want = shown;
@@ -3609,6 +3712,7 @@ void display_power(int d, bool on) {
     moved = want != shown;
     if (moved) {
       g_displays->shown.store(want, std::memory_order_release);
+      cd_clear_tap();
       if (cd_page) cd_write(&cd_page->inner, want == 1);
       hostlink::power(g_displays->on[want].load(std::memory_order_acquire));
     } else if (d == shown) {
@@ -3683,12 +3787,21 @@ void swap_end(Swap swap) {
   swap.queued_ns = frames_now_ns();
   if (cd_page) {
     cd_tick(CD_QUEUE, swap.queued_ns);
+    cd_trace("queue", swap.display, swap.id, swap.surface, swap.queued_ns);
+    for (const auto& e : swap.waits) cd_trace("waitFor", swap.display, swap.id, e.name, e.value);
+    for (const auto& e : swap.signals) cd_trace("release", swap.display, swap.id, e.name, e.value);
     // Count only plausible presentation targets. Missing timestamps must
     // not push the previous target arbitrarily far into the future.
     if (swap.requested) {
       const uint64_t ask = ns_of_mach_time(swap.requested);
       const uint64_t apart = ask > swap.queued_ns ? ask - swap.queued_ns : swap.queued_ns - ask;
       if (apart < 100000000) cd_tick(CD_ASK, ask);
+      const bool visible = swap.display == g_displays->shown.load();
+      cd_target(swap.display, apart < 100000000 ? ask : 0, visible);
+      cd_trace("target", swap.display, swap.id, ask, visible);
+    } else {
+      cd_target(swap.display, 0, false);
+      cd_trace("target", swap.display, swap.id, 0, swap.display == g_displays->shown.load());
     }
   }
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
@@ -3708,6 +3821,9 @@ void swap_end(Swap swap) {
   }
   g_displays->queued[swap.display].fetch_add(1, std::memory_order_relaxed);
   g_swaps.push_back(std::move(swap));
+  const auto& queued = g_swaps.back();
+  if (cd_page && queued.display == 1 && queued.presentable && queued.surface)
+    cd_write(&cd_page->inner_queued_ns, queued.queued_ns);
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
@@ -4701,10 +4817,13 @@ void send_device_state(uint64_t time_ns) {
 void device_state_from_hinge(double degrees, int screen, uint64_t time_ns) {
   const uint8_t hinge = duo::hinge_device_state(degrees, screen);
   if (hinge == g_state_hinge) return;
+  const uint8_t previous = g_state_hinge;
   g_state_hinge = hinge;
+  cd_clear_tap();
   // The panel the host's screen in use is (the app keeps the angle on its side): the link
   // shows it from the compositor's next picture of either display on.
   if (g_displays) g_displays->hinged.store(hinge == 1 ? 0 : 1, std::memory_order_release);
+  home_cores::on_panel_change(previous, hinge, cd_clock_ns());
   send_device_state(time_ns);
 }
 
@@ -4746,6 +4865,19 @@ void hinge_from_host(HidService& d, double degrees, int screen, uint64_t time_ns
   q.length = sizeof q.unknown + sizeof q.progress + sizeof q.flags;
   q.progress = static_cast<float>(std::clamp(degrees / 180.0, 0.0, 1.0));
   q.e.velocity = duo::hinge_velocity(degrees, time_ns, last_degrees, last_ns);
+  // Rearm only after closing past the threshold, so resting the hinge
+  // near 80 degrees cannot keep renewing placement on sensor jitter.
+  static bool mid_open = false;
+  if (degrees < duo::kHingeClosedBelow) mid_open = false;
+  if (g_state_hinge == 1 && screen == 1 && q.e.velocity > 0) {
+    if (last_degrees < duo::kHingeClosedBelow && degrees >= duo::kHingeClosedBelow) {
+      home_cores::unfold_boost(1);
+      mid_open = degrees >= 80;
+    } else if (!mid_open && last_degrees < 80 && degrees >= 80) {
+      mid_open = true;
+      home_cores::unfold_boost(4);
+    }
+  }
   static double logged = -1000;
   const bool flat_changed =
       logged >= 0 && ((degrees >= duo::kHingeOpenFlatAt) != (logged >= duo::kHingeOpenFlatAt));
@@ -5873,6 +6005,7 @@ void input_from_host(const hostlink::Input& in) {
         }
         if (retry || now - d->last_trace_ms >= 3000) {
           d->last_trace_ms = now;
+          cd_trace("down", panel, head, tail, g_displays->queued[panel].load());
           logf("ikernel: Duo down ms=%llu panel=%d hinge=%d on=%d ready=%d head=%u tail=%u queued=%u returned=%u",
                (unsigned long long)now, panel, g_displays->hinged.load(), int(g_displays->on[panel].load()),
                int(d->queue && d->notify_port), head, tail, g_displays->queued[panel].load(),
@@ -7097,6 +7230,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       }
+      if (cd_page && v && nm == "IOMFBDisplayRefresh") {
+        cd_write(&cd_page->refresh_min, num_of(*v, "displayMinRefreshIntervalMachTime"));
+        cd_write(&cd_page->refresh_max, num_of(*v, "displayMaxRefreshIntervalMachTime"));
+        cd_add(&cd_page->refresh_reads, 1);
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -7938,18 +8076,36 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
           frame_info_enable(display, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
+          static thread_local uint64_t begin_epoch = UINT64_MAX;
+          if (home_cores::register_panel_worker(begin_epoch, display, g_displays->hinged))
+            home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
           static std::atomic<uint32_t> swap_id{0};
           oscal[0] = swap_id.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cd_page) {
             const uint64_t now = frames_now_ns();
+            if (home_cores::early_inner_worker(display, now)) {
+              home_cores::register_compositor_thread(home_cores::SwapStage::Begin);
+              cd_panel("early", display, oscal[0], now, 0);
+            }
             cd_tick(CD_BEGIN, now);
-            swap_pairs[display].begin(oscal[0], now);
+            const bool visible = display == g_displays->shown.load();
+            if (visible) {
+              cd_add(&cd_page->visible_begins, 1);
+              cd_tap_begin(display, now);
+            }
+            cd_trace("begin", display, oscal[0], now, visible);
+            swap_pairs[display].begin(oscal[0], now, gettid());
             swap_trace[display].begin(oscal[0], now, swap_cpu_ns(now));
           }
           if (!home_cores::continuous_drag) home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
+          const uint64_t entered = cd_page ? frames_now_ns() : 0;
+          cd_trace("endEnter", display, inband.size(), 0, 0);
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
+          static thread_local uint64_t end_epoch = UINT64_MAX;
+          if (home_cores::register_panel_worker(end_epoch, display, g_displays->hinged))
+            home_cores::register_compositor_thread(home_cores::SwapStage::End);
           static thread_local bool frame_thread = false;
           if (!frame_thread) {
             frame_thread = true;
@@ -8016,7 +8172,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           if (cd_page) {
             const uint64_t now = frames_now_ns();
-            swap_pairs[display].finish(swap.id, now);
+            const auto elapsed = swap_pairs[display].finish(swap.id, now, entered);
+            cd_trace("end", display, swap.id, elapsed, now);
+            if (elapsed >= 100000000ULL)
+              cd_panel("slowSwap", display, swap.id, elapsed, now);
             swap_trace[display].finish(swap.id, now, swap_cpu_ns(now));
           }
           swap.requested = delta ? 0 : stamps[0];
@@ -8024,6 +8183,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (log_on(Log::kMissing) && !said_before(0xD15900000ull | (static_cast<uint64_t>(display) << 4)))
             logf("framebuffer: first swap on display %d (%ux%u), surfaces %u %u %u %u", display, pw, ph, ids[1], ids[2],
                  ids[3], ids[4]);
+          uint32_t missing = 0, small = 0;
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;
@@ -8031,7 +8191,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
-              if (!iosurface::hold(ids[l], &lay, &base)) continue;
+              if (!iosurface::hold(ids[l], &lay, &base)) {
+                missing |= 1u << (l - 1);
+                continue;
+              }
               const bool full = lay.width >= pw / 2 && lay.height >= ph / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
@@ -8039,9 +8202,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                      (unsigned long)lay.bytes_per_row);
               }
               iosurface::unhold(ids[l]);
-              if (!full) continue;
+              if (!full) {
+                small |= 1u << (l - 1);
+                continue;
+              }
             }
             swap.surface = ids[l];
+          }
+          if (cd_page && display == 1 && !swap.surface) {
+            uint32_t named = 0;
+            for (int l = 1; l <= 4; ++l)
+              if (ids[l]) named |= 1u << (l - 1);
+            cd_add(named ? &cd_page->inner_filtered : &cd_page->inner_no_ids, 1);
+            cd_trace("noSurf", swap.id, named, missing, small);
+            cd_panel("noSurf", swap.id, named, missing, small);
+            cd_panel("layers", swap.id, active_mask, g_displays->on[display].load(),
+                     g_displays->shown.load());
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).

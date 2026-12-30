@@ -31,5 +31,8 @@
     <string name="duo_cadence">Duo 滑动节奏</string>
     <string name="duo_cadence_a">A · 原有节奏（自动）</string>
     <string name="duo_cadence_e">E · 触摸大核调度与低延迟滑动</string>
-    <string name="duo_cadence_help">请使用自动刷新率和正常 GPU 模式，修改后重启 Duo。E 在触摸时请求大核，并在 120 Hz 滑动时限制额外等待，可能增加耗电。选 A 恢复默认调度。</string>
+    <string name="duo_cadence_g">G · 对照实验，取消宿主指定的显示时间</string>
+    <string name="duo_cadence_h">H · 内屏低延迟实验</string>
+    <string name="duo_cadence_i">I · 综合模式（G 显示策略 + H 内屏优化）</string>
+    <string name="duo_cadence_help">请使用自动刷新率和正常 GPU 模式，修改后重启 Duo。E 在触摸时请求大核。G 和 H 分别在 E 的基础上测试，G 取消指定显示时间，H 减少内屏排队和展开等待。I 沿用 G 的显示策略，同时提前检查内屏积压帧和展开后的下一帧。实验可能增加耗电或掉帧。选 A 恢复默认调度。</string>
 </resources>

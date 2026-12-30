@@ -64,6 +64,20 @@ class DisplayOut {
     return true;
   }
 
+  // Called by the placement worker, never on the present path. The spare
+  // has no producer and owns its window until consumed or process exit.
+  void prepare_inner() {
+    if (!cd_interactive() || cd_read(&cd_page->tight)) return;
+    const uint64_t size = cd_read(&cd_page->inner_size);
+    const uint32_t w = size >> 32, h = static_cast<uint32_t>(size);
+    if (!w || !h || w > 8192 || h > 8192 || (w == width() && h == height())) return;
+    std::unique_lock<std::mutex> guard(spare_lock_, std::try_to_lock);
+    if (!guard || spare_) return;
+    spare_ = make_reader(w, h, &spare_window_);
+    spare_size_ = size;
+    cd_panel("prepare", w, h, spare_ != nullptr, 0);
+  }
+
   // Resizes the display's backing AImageReader and replaces the active ANativeWindow so a
   // multi-panel guest (e.g. iPhone Duo) keeps zero-copy AHardwareBuffer presentation across
   // panel switches. Serialized against disconnect replacement.
@@ -117,6 +131,13 @@ class DisplayOut {
     std::lock_guard<std::mutex> hold(lock_);
     showing_cb_ = fn;
     showing_ctx_ = ctx;
+  }
+
+  using BoostFn = void (*)(void* ctx, uint32_t kind, uint32_t duration_ms);
+  void set_boost_callback(BoostFn fn, void* ctx) {
+    std::lock_guard<std::mutex> hold(lock_);
+    boost_cb_ = fn;
+    boost_ctx_ = ctx;
   }
 
   // Schedules a swap surface release on the physical display's live period when
@@ -249,7 +270,16 @@ class DisplayOut {
 
   bool replace_reader_locked(uint32_t width, uint32_t height) {
     ANativeWindow* next_window = nullptr;
-    AImageReader* next = make_reader(width, height, &next_window);
+    AImageReader* next = nullptr;
+    if (cd_interactive() && !cd_read(&cd_page->tight)) {
+      std::unique_lock<std::mutex> guard(spare_lock_, std::try_to_lock);
+      if (guard && spare_ && spare_size_ == ((uint64_t(width) << 32) | height)) {
+        next = std::exchange(spare_, nullptr);
+        next_window = std::exchange(spare_window_, nullptr);
+      }
+    }
+    cd_panel("reader", width, height, next != nullptr, 0);
+    if (!next) next = make_reader(width, height, &next_window);
     if (!next) return false;
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -721,6 +751,9 @@ class DisplayOut {
         ShowingFn notify_fn = nullptr;
         void* notify_ctx = nullptr;
         bool notify_showing = false;
+        BoostFn boost_fn = nullptr;
+        void* boost_ctx = nullptr;
+        uint32_t boost_kind = 0, boost_ms = 0;
         HeldAhb released_ahb = {};
         int released_ahb_fence = -1;
         {
@@ -800,6 +833,11 @@ class DisplayOut {
                      1e9 / static_cast<double>(active_ns));
               }
             }
+          } else if (p.magic == kDisplayBoost) {
+            if (display_parse_boost_packet(&p, &boost_kind, &boost_ms) && boost_cb_) {
+              boost_fn = boost_cb_;
+              boost_ctx = boost_ctx_;
+            }
           }
         }
         if (released_ahb.release_cb) {
@@ -807,6 +845,7 @@ class DisplayOut {
           AHardwareBuffer_release(released_ahb.buffer);
         }
         if (notify_fn) notify_fn(notify_ctx, notify_showing);
+        if (boost_fn) boost_fn(boost_ctx, boost_kind, boost_ms);
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
@@ -873,6 +912,10 @@ class DisplayOut {
   std::mutex replace_lock_;  // serializes replace_reader / resize
   std::mutex lock_;  // all below
   DisplayRefreshFilter refresh_filter_;
+  std::mutex spare_lock_;
+  AImageReader* spare_ = nullptr;
+  ANativeWindow* spare_window_ = nullptr;
+  uint64_t spare_size_ = 0;
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;
@@ -880,6 +923,8 @@ class DisplayOut {
   bool showing_ = false;
   ShowingFn showing_cb_ = nullptr;
   void* showing_ctx_ = nullptr;
+  BoostFn boost_cb_ = nullptr;
+  void* boost_ctx_ = nullptr;
   bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
   unsigned feedback_ = 0;

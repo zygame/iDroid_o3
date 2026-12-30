@@ -15,6 +15,7 @@ def methods(first, after):
 
 
 HARNESS = r'''
+#include "duo_cadence.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -194,6 +195,7 @@ class BlockReturnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'block-return'
             subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-pthread',
+                            '-I', str(Path(__file__).resolve().parents[2] / 'kernel'),
                             '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', output],
                            input=HARNESS, text=True, check=True)
             subprocess.run([output], timeout=5, check=True)

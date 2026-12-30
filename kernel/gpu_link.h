@@ -125,6 +125,9 @@ enum Op : uint32_t {
   // the frame, the compositor's before the apps' where the hint takes fewer threads than there
   // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
   // Of no client.
+  // Kind kWarmResume is sent once on a fresh connection. It has the same
+  // ownership checks and priority as 2 but no reply. Older hosts can safely
+  // treat it as 0 and attempt their usual reply to the closed socket.
   kFrameThread = 17,
 
   // For a host advertising kSurfacePolling, one IOSurfaceID per input, after the last
@@ -212,6 +215,8 @@ int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
   if (again != refused) *plain = true;
   return again;
 }
+
+inline constexpr uint64_t kWarmResume = 3;  // kFrameThread in[1]
 
 struct Request {
   uint32_t magic;
