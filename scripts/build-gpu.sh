@@ -391,9 +391,9 @@ build_driver() {
             echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
             cat "$PANVK_NOTICES"; echo
         else
-            echo "== PanVK $(cat "$GPU_SRC/panvk/VERSION" 2>/dev/null) (libvulkan_panfrost.so, JimVulkan/mali-panvk)"
-            cat "$GPU_SRC/panvk/android/NOTICE.txt"; echo
-            mesa_notices "$GPU_SRC/panvk/build-android" "$GPU_SRC/panvk/LICENSES" "$GPU_SRC/panvk"
+            echo "== PanVK $(cat "$GPU_SRC/panvk/driver/VERSION" 2>/dev/null) (libvulkan_panfrost.so, freefrank/mali-g2-panvk)"
+            cat "$GPU_SRC/panvk/driver/android/NOTICE.txt"; echo
+            mesa_notices "$GPU_SRC/panvk/driver/build-android" "$GPU_SRC/panvk/driver/LICENSES" "$GPU_SRC/panvk/driver"
         fi
         shim_notices
     } > "$D/LICENSES.txt"
@@ -480,12 +480,12 @@ CROSS
     "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
 }
 
-# PanVK, Mesa's Vulkan driver for ARM Mali on kbase, from the pinned JimVulkan/mali-panvk tree:
+# PanVK, Mesa's Vulkan driver for ARM Mali on kbase, from the pinned freefrank/mali-g2-panvk tree:
 # its host tools first (mesa_clc, vtn_bindgen2, panfrost_compile), which need clang, LLVM,
 # libclc and the SPIR-V LLVM translator of one major version, then libvulkan_panfrost.so for
 # Android arm64. Linux only, as the upstream build.sh is (host tools need LLVM).
 build_panvk() {
-    local P=$GPU_SRC/panvk
+    local P=$GPU_SRC/panvk/driver
     if [ ! -f "$P/build.sh" ]; then
         echo "build-gpu.sh: no $P/build.sh: run scripts/gpu-sources.sh panvk" >&2
         exit 1
