@@ -119,7 +119,7 @@ public class Context {
             test = Path(tmp) / 'Check.java'
             test.write_text("""
 package dev.foldora.o3;
-class R { static class string { static int duo_cadence_a, duo_cadence_e, duo_cadence_g, duo_cadence_h; } }
+class R { static class string { static int duo_cadence_a, duo_cadence_e, duo_cadence_g, duo_cadence_h, duo_cadence_i; } }
 class DisplayLink {
     static boolean LOADED;
     static int nativeId;
@@ -131,7 +131,7 @@ class WatchSettings {
 }
 class Check {
     public static void main(String[] args) {
-        assert DuoCadence.values().length == 4;
+        assert DuoCadence.values().length == 5;
         DisplayLink.LOADED = true;
         java.io.File home = new java.io.File(args[0]).getParentFile();
         for (String old : new String[]{"A", "B", "C", "D", "E", "F", "unknown", null}) {
@@ -145,11 +145,11 @@ class Check {
             WatchSettings.pick = "A";
             assert DuoCadence.interactive() == touch;
         }
-        for (DuoCadence t : new DuoCadence[]{DuoCadence.G, DuoCadence.H}) {
+        for (DuoCadence t : new DuoCadence[]{DuoCadence.G, DuoCadence.H, DuoCadence.I}) {
             WatchSettings.pick = t.name();
             assert DuoCadence.selected(null) == t;
             assert DuoCadence.prepare(home, t) != null && DuoCadence.interactive();
-            assert DisplayLink.nativeId == (t == DuoCadence.G ? 6 : 7);
+            assert DisplayLink.nativeId == t.name().charAt(0) - 'A';
         }
         String gpu = PipelineSummary.read(new java.io.File(args[0]), 4096);
         assert gpu.equals("graphics_sig11=1 pipeline_not_made=1 colors={[91, 97]=1} format542_lines=1 widget_refusals=1");
@@ -185,8 +185,8 @@ class Check {
 #include <assert.h>
 int main(int argc, char** argv) {
   if (argc == 2) {
-    for (int trial = -1; trial <= 8; ++trial)
-      assert(cd_valid_trial(trial) == (trial == 0 || trial == 4 || trial == 6 || trial == 7));
+    for (int trial = -1; trial <= 9; ++trial)
+      assert(cd_valid_trial(trial) == (trial == 0 || trial == 4 || trial == 6 || trial == 7 || trial == 8));
     struct CdPage initial = {.magic=CD_MAGIC, .trial=CD_BACKBOARD};
     int fd = open(argv[1], O_CREAT|O_EXCL|O_WRONLY, 0600);
     assert(fd >= 0 && write(fd, &initial, sizeof initial) == sizeof initial);
@@ -231,12 +231,13 @@ int main(int argc, char** argv) {
   cd_write(&cd_page->kernel_hz, 120);
   assert(cd_short_pace(inner, 1) && cd_short_pace(drag, 0));
   assert(!cd_no_target() && !cd_inner_fast(1));
-  for (unsigned trial = 6; trial <= 7; ++trial) {
+  for (unsigned trial = 6; trial <= 8; ++trial) {
     cd_write(&cd_page->trial, trial);
     assert(cd_short_pace(inner, 1) && !cd_inner_fast(0));
-    assert(cd_no_target() == (trial == 6) && cd_inner_fast(1) == (trial == 7));
+    assert(cd_no_target() == (trial == 6 || trial == 8));
+    assert(cd_inner_fast(1) == (trial == 7 || trial == 8));
     cd_write(&cd_page->inner, 0);
-    assert(!cd_inner_fast(1));
+    assert(!cd_inner_fast(1) && cd_no_target() == (trial == 6 || trial == 8));
     cd_write(&cd_page->inner, 1);
     cd_write(&cd_page->capped, 1);
     assert(!cd_no_target() && !cd_inner_fast(1));

@@ -8,7 +8,7 @@ import java.io.File;
 enum DuoCadence {
     // Keep the native IDs stable when removing choices. Ordinals only index the dialog.
     A(R.string.duo_cadence_a, 0), E(R.string.duo_cadence_e, 4),
-    G(R.string.duo_cadence_g, 6), H(R.string.duo_cadence_h, 7);
+    G(R.string.duo_cadence_g, 6), H(R.string.duo_cadence_h, 7), I(R.string.duo_cadence_i, 8);
 
     private static final String PREF = "duo_cadence";
     private static final int[] samples = new int[4];
@@ -49,6 +49,7 @@ enum DuoCadence {
         String saved = WatchSettings.string(c, PREF, "A");
         if ("G".equals(saved)) return G;
         if ("H".equals(saved)) return H;
+        if ("I".equals(saved)) return I;
         // F extended E. Retain its touch scheduling, drop the per-swap placement.
         return "E".equals(saved) || "F".equals(saved) ? E : A;
     }

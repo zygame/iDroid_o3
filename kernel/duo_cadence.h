@@ -21,7 +21,7 @@ enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, 
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
 enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443142, CD_AUTO = 0, CD_BACKBOARD = 4,
-       CD_NO_TARGET = 6, CD_INNER_FAST = 7, CD_BUCKETS = CD_RATES * 4 };
+       CD_NO_TARGET = 6, CD_INNER_FAST = 7, CD_COMBINED = 8, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -183,7 +183,7 @@ static inline void cd_format(const struct CdHistory* h, char* buf, size_t size) 
 }
 
 static inline int cd_backboard_trial(uint64_t trial) {
-  return trial == CD_BACKBOARD || trial == CD_NO_TARGET || trial == CD_INNER_FAST;
+  return trial == CD_BACKBOARD || trial == CD_NO_TARGET || trial == CD_INNER_FAST || trial == CD_COMBINED;
 }
 
 static inline int cd_valid_trial(uint64_t trial) {
@@ -253,20 +253,24 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
   return NULL;
 }
 
-// Only the interactive Duo trial. A cap arriving after lift also cancels short pacing.
+// Only the interactive Duo trials. A cap arriving after lift also cancels short pacing.
 static inline int cd_interactive(void) {
   return cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) && !cd_read(&cd_page->capped) &&
          cd_read(&cd_page->kernel_hz) == 120;
 }
 
-// Keep actual presentation reports and all producer/release fences in both trials.
+// I uses G's untimed submission on both panels. H's queue and resize
+// checks are independent of presentation targets and only apply to the inner panel.
 static inline int cd_no_target(void) {
-  return cd_interactive() && cd_read(&cd_page->trial) == CD_NO_TARGET;
+  if (!cd_interactive()) return 0;
+  const uint64_t trial = cd_read(&cd_page->trial);
+  return trial == CD_NO_TARGET || trial == CD_COMBINED;
 }
 
 static inline int cd_inner_fast(int display) {
-  return display == 1 && cd_interactive() && cd_read(&cd_page->trial) == CD_INNER_FAST &&
-         cd_read(&cd_page->inner);
+  if (display != 1 || !cd_interactive() || !cd_read(&cd_page->inner)) return 0;
+  const uint64_t trial = cd_read(&cd_page->trial);
+  return trial == CD_INNER_FAST || trial == CD_COMBINED;
 }
 
 // A closing transition can temporarily power off the cover after its first

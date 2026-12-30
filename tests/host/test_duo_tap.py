@@ -150,7 +150,10 @@ int main() {
   assert(run(CD_INNER_FAST) > 0 && page.inner_immediate == 1);
   page.capped = 1;
   assert(run(CD_NO_TARGET) > 0 && run(CD_INNER_FAST) > 0);
-  assert(page.targets_removed == 1 && page.inner_immediate == 1);
+  assert(run(CD_COMBINED) > 0);
+  page.capped = 0;
+  assert(run(CD_COMBINED) == 0);
+  assert(page.targets_removed == 2 && page.inner_immediate == 1);
 }
 """)
 
@@ -229,6 +232,12 @@ int main() {
   page.capped = 0;
   page.trial = CD_NO_TARGET;
   run(0, true, 50, 0, 50, false);
+  page.trial = CD_COMBINED;
+  run(0, true, 50, 0, 25, false);
+  run(0, true, 120, 0, 120, false);
+  assert(page.inner_early_timeout == 3);
+  page.inner_queued_ns = 0;
+  run(3, true, 50, 0, 100, true);
 }
 """)
 
@@ -435,6 +444,11 @@ int main() {
   assert(!stale_candidate(a,b,125000000));
   a.display = b.display = 1;
   assert(!stale_candidate(a,b,124999999) && stale_candidate(a,b,125000000));
+  page.trial = CD_NO_TARGET;
+  assert(!stale_candidate(a,b,125000000));
+  page.trial = CD_COMBINED;
+  assert(cd_no_target() && stale_candidate(a,b,125000000));
+  assert(!stale_candidate(a,b,124999999));
   page.capped = 1;
   assert(!stale_candidate(a,b,125000000));
   page.capped = page.inner = 0;

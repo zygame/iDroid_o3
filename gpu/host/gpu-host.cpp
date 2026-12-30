@@ -4904,7 +4904,7 @@ class Host {
       return copy_changed_.wait_until(hold, start + std::chrono::milliseconds(drawn_ms),
                                       [&] { return pending->second.state != CopyState::kPending; });
     };
-    // H checks once after three 120 Hz beats, in addition to any render
+    // H and I check once after three 120 Hz beats, in addition to any render
     // allowance. Keep the original absolute deadlines if there is no successor.
     const bool probe = rebuilding && swap && since_ns && cd_inner_fast(1) &&
                        cd_since_unfold(record_now_ns(), 3000000000ULL);
