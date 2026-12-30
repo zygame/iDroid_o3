@@ -3,6 +3,8 @@
 package dev.foldora.o3;
 
 import android.content.Context;
+import android.graphics.Rect;
+import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -78,6 +80,7 @@ final class PerformanceOverlay extends TextView {
     }
 
     private final PanelView panel;
+    private final Rect visibleBounds = new Rect();
     private boolean running;
     private boolean wasConnected;
     private long sampledAt, displayFrames, linkFrames;
@@ -115,6 +118,16 @@ final class PerformanceOverlay extends TextView {
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         return false;  // touches pass straight through to the panel underneath
+    }
+
+    @Override
+    public boolean gatherTransparentRegion(Region region) {
+        if (region == null || layerAngle() == 0) return super.gatherTransparentRegion(region);
+        // SurfaceView punches a hole in the window. View normally subtracts the
+        // transformed origin plus the *unrotated* size, which can miss the entire
+        // counter when Duo's landscape window is held upright. Map all four corners.
+        if (getGlobalVisibleRect(visibleBounds)) region.op(visibleBounds, Region.Op.DIFFERENCE);
+        return true;
     }
 
     static boolean enabled(Context context) {
@@ -258,13 +271,15 @@ final class PerformanceOverlay extends TextView {
         return super.onApplyWindowInsets(insets);
     }
 
+    private int layerAngle() {
+        return getParent() instanceof View ? Math.round(((View) getParent()).getRotation()) : 0;
+    }
+
     @android.annotation.TargetApi(30)
     private int safeTopApi30(WindowInsets insets) {
         android.graphics.Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()
                 | WindowInsets.Type.displayCutout());
-        int angle = getParent() instanceof android.view.View
-                ? Math.round(((android.view.View) getParent()).getRotation()) : 0;
-        switch (angle) {
+        switch (layerAngle()) {
             case -90: return safe.left;
             case -180: return safe.bottom;
             case -270: return safe.right;
