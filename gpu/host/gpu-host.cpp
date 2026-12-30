@@ -2004,12 +2004,14 @@ class Host {
   }
 
   void finish_return(const BlockReturn& block) {
+    const uint64_t start = cd_page ? cd_clock_ns() : 0;
     std::vector<uint8_t> reply;
     bool asked = false;
     await_control(block.seqno, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a block's release waits", block.offset);
       return false;
     });
+    const uint64_t ack = start ? cd_clock_ns() : 0;
     const auto status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
       reclaim_block(block.offset, block.bytes, block.dmabuf_fd);
@@ -2021,14 +2023,26 @@ class Host {
         held_block_fds_.push_back(block.dmabuf_fd);
       }
     }
+    if (start) {
+      const uint64_t done = cd_clock_ns();
+      cd_trace("freeDone", block.seqno, block.offset, status, done - start);
+      if (done - start >= 50000000ULL)
+        cd_panel("freeWait", block.seqno, block.offset, ack - start, done - ack);
+    }
   }
 
   void return_block(Client& c, const RgfxBlockRelease& release, bool had_queue,
                     int dmabuf_fd = -1) {
+    const uint64_t start = cd_page ? cd_clock_ns() : 0;
     BlockReturn block{&c, 0, release.offset, release.size, dmabuf_fd};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+    }
+    if (start) {
+      const uint64_t elapsed = cd_clock_ns() - start;
+      cd_trace("freePost", block.seqno, block.offset, block.bytes, elapsed);
+      if (elapsed >= 50000000ULL) cd_panel("freePost", block.seqno, block.offset, block.bytes, elapsed);
     }
     // Never hold the producer lock while taking the allocator lock or waiting.
     if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
@@ -2558,6 +2572,7 @@ class Host {
       }
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
+        cd_trace("freeIn", c.id, in[0], 0, 0);
         uint64_t bytes = 0;
         bool had_queue = false;
         int dmabuf_fd = -1;

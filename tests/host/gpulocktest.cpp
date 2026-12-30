@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/duo_cadence.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
 #include "../../kernel/gpu_shm_rpc.h"
@@ -156,6 +157,7 @@ struct MockHost {
   int block_fd = -1;
   std::string name;
   std::atomic<bool> open_seen{false};
+  std::atomic<bool> hold_free{false}, free_seen{false}, free_timeout{false};
   std::atomic<bool> advertise_one_way{false};
   std::atomic<bool> advertise_shm_rpc{false};
   std::atomic<bool> crash_after_shm_attach{false};
@@ -253,6 +255,12 @@ struct MockHost {
             const auto deadline = now_ms() + 3000;
             while (!complete && !stop && now_ms() < deadline) usleep(1000);
             drained = true;
+          } else if (rq.selector == 0x102 && hold_free) {
+            free_seen = true;
+            const auto deadline = now_ms() + 2000;
+            while (hold_free && now_ms() < deadline) usleep(1000);
+            free_timeout = hold_free.load();
+            rp.result = static_cast<int32_t>(0xE00002C2);  // preserve the host error
           } else if (rq.selector == 0x101 /* Alloc */ && block_fd >= 0) {
             rp.scalars_out = 1;
             rp.out[0] = 0x10000;
@@ -758,6 +766,31 @@ int main() {
     check(now_ms() - t2 < 200 && rpc->closed.load(std::memory_order_acquire) == 1,
           "shm_rpc_close before indefinite host FUTEX_WAIT cannot miss final wake");
 
+    // Drop the initial wake. The client must wake the host again without
+    // reposting the request or forging a reply.
+    gpulink::shm_rpc_init(rpc);
+    rpc->host_sleeping.store(1);
+    rq.op = gpulink::kMethod;
+    rq.struct_in_size = 0;
+    std::thread sleeper([&] {
+      const auto limit = now_ms() + 1500;
+      while (rpc->host_wake_gen.load() < 2 && now_ms() < limit) usleep(1000);
+      if (rpc->host_wake_gen.load() < 2) {
+        gpulink::shm_rpc_close(rpc);
+        return;
+      }
+      rpc->host_sleeping.store(0);
+      rpc->req_cons.store(rpc->req_prod.load());
+      rpc->reply.result = 42;
+      rpc->reply_seq.store(rpc->req_seq.load());
+      gpulink::shm_rpc_futex_wake(&rpc->reply_seq);
+    });
+    gpulink::Reply reply{};
+    std::vector<uint8_t> data;
+    const bool answered = gpulink::shm_rpc_exchange(rpc, rq, nullptr, reply, data, nullptr, [] { return false; });
+    sleeper.join();
+    check(answered && reply.result == 42 && rpc->req_seq.load() == 1,
+          "sleeping peer with unread request gets another wake and exactly one request");
     munmap(rpc, sizeof(gpulink::ShmRpc));
   }
 
@@ -853,6 +886,47 @@ int main() {
       if (ok) memcpy(&seen, reinterpret_cast<const void*>(win + 0x10000), sizeof seen);
       ok = ok && seen == blk_magic;
 
+      // Hold a real mapped Free reply. Earlier one-way work must drain,
+      // while the next compositor request must finish before we release Free.
+      static CdPage page{};
+      page.trial = CD_BACKBOARD;
+      page.inner = 1;
+      cd_page = &page;
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      {
+        std::lock_guard guard(h.log_lock);
+        h.seen.clear();
+      }
+      h.hold_free = true;
+      const uint64_t bell[] = {1}, block[] = {0x10000};
+      std::vector<uint64_t> none;
+      ok = ok && gpu::method(gpu::kBundleClient, 0, bell, "", 0, none, struct_out) == 0;
+      std::atomic<bool> returned{false};
+      int32_t result = 0;
+      std::thread freeing([&] {
+        std::vector<uint8_t> reply;
+        result = gpu::method(gpu::kBundleClient, 0x102, block, "", 0, {}, reply);
+        returned = true;
+      });
+      const auto limit = now_ms() + 2000;
+      while (!h.free_seen && !returned && now_ms() < limit) usleep(1000);
+      ok = ok && h.free_seen && !returned;
+      ok = ok && gpu::method(gpu::kBundleClient, 0, bell, "", 0, none, struct_out) == 0;
+      ok = ok && gpu::method(gpu::kBundleClient, 0x10b, {}, "", 16, none, struct_out) == 0;
+      ok = ok && !returned && struct_out.size() == 16;
+      h.hold_free = false;
+      freeing.join();
+      ok = ok && !h.free_timeout && result == static_cast<int32_t>(0xE00002C2);
+      {
+        std::lock_guard guard(h.log_lock);
+        const std::vector<std::pair<uint32_t, uint32_t>> expected = {
+            {gpulink::kMethodNoReply, 0}, {gpulink::kMethod, 3}, {gpulink::kMethod, 0x102},
+            {gpulink::kMethodNoReply, 0}, {gpulink::kMethod, 0x10b}};
+        ok = ok && h.seen == expected;
+      }
+      if (!ok) _exit(4);
+      cd_page = nullptr;
+
       // Exhaust fd slots so recvmsg delivers MSG_CTRUNC and discards the SCM_RIGHTS fd.
       struct rlimit orig_rl{};
       bool rl_ok = getrlimit(RLIMIT_NOFILE, &orig_rl) == 0;
@@ -885,7 +959,7 @@ int main() {
     }
     int status = 0;
     check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
-          "alloc maps SCM_RIGHTS block fd and rejects MSG_CTRUNC without region fallback");
+          "mapped Free drains prior work without blocking the next doorbell; alloc checks SCM_RIGHTS and MSG_CTRUNC");
   }
   printf("gpulocktest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
