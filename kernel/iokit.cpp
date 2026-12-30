@@ -3431,7 +3431,8 @@ bool stale_candidate(const Swap& old, const Swap& next, uint64_t now) {
            s.layers.front().held && s.layers.front().surface == s.surface &&
            !Composer::composes(s) && s.waits.size() == 1 && s.signals.size() == 1;
   };
-  return old.queued_ns && now >= old.queued_ns && now - old.queued_ns >= 50000000 &&
+  const uint64_t age_limit = cd_inner_fast(old.display) ? 25000000ULL : 50000000ULL;
+  return old.queued_ns && now >= old.queued_ns && now - old.queued_ns >= age_limit &&
          old.display == next.display && old.surface != next.surface &&
          next.queued_ns > old.queued_ns && simple(old) && simple(next);
 }
@@ -3571,11 +3572,18 @@ void* show_swaps(void*) {
       if (motion) cd_record(&motion->delay[CD_QUEUE_WAIT], taken - swap.queued_ns);
     }
     if (motion && !asked_ns) cd_add(&motion->untimed, 1);
-    if (asked_ns) {
+    if (asked_ns && cd_no_target()) {
+      // Keep the requested time for diagnostics. Leave not_before_ns at zero
+      // so the display uses its normal untimed commit path.
+      cd_add(&cd_page->targets_removed, 1);
+    } else if (asked_ns) {
+      const bool short_pace = cd_short_pace(motion, swap.display);
+      const bool immediate = short_pace && cd_inner_fast(swap.display) && stable_panel(swap.display);
+      if (immediate) cd_add(&cd_page->inner_immediate, 1);
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
       not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
-                                         cd_short_pace(motion, swap.display), tap);
+                                         short_pace, tap || immediate);
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }
@@ -3606,7 +3614,7 @@ void* show_swaps(void*) {
     g_displays->returned[swap.display].fetch_add(1, std::memory_order_relaxed);
     copied_panel = copied && !composed ? swap.display : -1;
     last_present_ms = frames_now_ms();
-    if (asked_ns && copied) {
+    if (not_before_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
       {

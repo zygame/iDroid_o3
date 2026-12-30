@@ -1056,7 +1056,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       // A blocked Free in backboardd must not monopolize the one ordered
       // reply slot needed by its compositor. Only split known allocations.
       // Pin the old client identity before dropping the mapping lock.
-      if (cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD &&
+      if (cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) &&
           op == gpulink::kMethod && std::string_view(g_exe_path).ends_with("/backboardd")) {
         free_generation = g_generation;
         free_owner = g_client;

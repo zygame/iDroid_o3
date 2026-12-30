@@ -812,6 +812,10 @@ JNIEXPORT jstring JNICALL Java_dev_foldora_o3_DisplayLink_cadenceSummary(JNIEnv*
     CD_APPEND("\n- Duo cadence trial=%c kernel_hz=%llu gpu_attached=%llu (count/sum_us/over22_5/over33)",
               (int)('A' + cd_read(&cd_page->trial)), (unsigned long long)cd_read(&cd_page->kernel_hz),
               (unsigned long long)cd_read(&cd_page->gpu));
+    CD_APPEND(" targets_removed=%llu inner_immediate=%llu inner_early_timeout=%llu",
+              (unsigned long long)cd_read(&cd_page->targets_removed),
+              (unsigned long long)cd_read(&cd_page->inner_immediate),
+              (unsigned long long)cd_read(&cd_page->inner_early_timeout));
     CD_APPEND(" heartbeat_springboard_backboard=%llu/%llu entries=%llu/%llu",
               (unsigned long long)cd_read(&cd_page->heartbeat[0]),
               (unsigned long long)cd_read(&cd_page->heartbeat[1]),

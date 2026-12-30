@@ -4904,11 +4904,25 @@ class Host {
       return copy_changed_.wait_until(hold, start + std::chrono::milliseconds(drawn_ms),
                                       [&] { return pending->second.state != CopyState::kPending; });
     };
-    if (!wait_for_reply() && rebuilding) {
+    // H checks once after three 120 Hz beats, in addition to any render
+    // allowance. Keep the original absolute deadlines if there is no successor.
+    const bool probe = rebuilding && swap && since_ns && cd_inner_fast(1) &&
+                       cd_since_unfold(record_now_ns(), 3000000000ULL);
+    if (probe) drawn_ms = render_ms + kPresentDrawnMs / 2;
+    bool answered = wait_for_reply();
+    if (!answered && probe) {
+      if (cd_inner_fast(1) && cd_inner_successor(since_ns, record_now_ns())) {
+        cd_add(&cd_page->inner_early_timeout, 1);
+      } else {
+        drawn_ms = normal_ms;
+        answered = wait_for_reply();
+      }
+    }
+    if (!answered && rebuilding) {
       // The swap worker is serial. Leave a pending copy unconfirmed and
       // retain its release signals as usual, but don't make a queued inner
       // frame wait out a second grace period behind it.
-      if (swap && cd_inner_successor(since_ns, record_now_ns())) {
+      if (drawn_ms < normal_ms || (swap && cd_inner_successor(since_ns, record_now_ns()))) {
         cd_panel("nextDraw", swap, since_ns, cd_read(&cd_page->inner_queued_ns), drawn_ms);
       } else {
         drawn_ms += kPresentDrawnMs;

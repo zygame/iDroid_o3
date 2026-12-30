@@ -117,6 +117,43 @@ int main() {
 }
 """)
 
+    def test_display_target_trials(self):
+        src = (ROOT / 'kernel/iokit.cpp').read_text()
+        a = src.index('    if (asked_ns && cd_no_target())')
+        b = src.index('    if (cd_page) cd_trace("pace"', a)
+        self.run_cpp(r"""
+#include "kernel/duo_cadence.h"
+#include "kernel/frame_pace.h"
+#include <cassert>
+#include <mutex>
+struct FrameInfo { std::mutex lock; idroid::FramePace pace; } info;
+FrameInfo& frame_info_for(int) { return info; }
+bool stable_panel(int display) { return display == 1; }
+int main() {
+  static CdPage page{};
+  cd_page = &page;
+  page.kernel_hz = 120;
+  page.inner = 1;
+  auto run = [&](int trial) {
+    page.trial = trial;
+    struct { int display; unsigned id; uint64_t queued_ns; } swap{1, 8, 100000000};
+    auto motion = &page.bucket[2 * CD_RATES + cd_rate(120)];
+    const uint64_t asked_ns = 120000000, period_ns = 8333333, lead_ns = 10000000;
+    uint64_t not_before_ns = 0;
+    unsigned kept = 0;
+    bool tap = false;
+""" + src[a:b] + r"""
+    return not_before_ns;
+  };
+  assert(run(CD_BACKBOARD) > 0);
+  assert(run(CD_NO_TARGET) == 0 && page.targets_removed == 1);
+  assert(run(CD_INNER_FAST) > 0 && page.inner_immediate == 1);
+  page.capped = 1;
+  assert(run(CD_NO_TARGET) > 0 && run(CD_INNER_FAST) > 0);
+  assert(page.targets_removed == 1 && page.inner_immediate == 1);
+}
+""")
+
     def test_first_copy_budget(self):
         # Run the host's wait code with a deterministic clock and a scripted copy reply.
         src = (ROOT / 'gpu/host/gpu-host.cpp').read_text()
@@ -136,6 +173,8 @@ struct Wait {
   std::chrono::steady_clock::time_point first;
   template<class F> bool wait_until(int&, std::chrono::steady_clock::time_point deadline, F ready) {
     if (++calls == 1) first = deadline;
+    else if (cd_inner_fast(1))
+      assert(calls <= 3 && deadline - first == std::chrono::milliseconds(calls == 2 ? 25 : 75));
     else assert(calls == 2 && deadline - first == std::chrono::milliseconds(50));
     if (answer == calls) copy.state = CopyState::kDrawn;
     return ready();
@@ -174,6 +213,22 @@ int main() {
   run(2, true, 50, 0, 100, true);
   run(0, true, 50, 0, 100, false);
   run(0, false, 50, 0, 50, false);
+  page.trial = CD_INNER_FAST;
+  run(3, true, 50, 0, 100, true);
+  run(2, true, 50, 0, 50, true);
+  run(0, true, 50, 0, 100, false);
+  page.inner_queued_ns = 6910420791872ULL;
+  run(0, true, 50, 0, 25, false);
+  run(0, true, 50, 30, 55, false);
+  run(1, true, 50, 0, 25, true);
+  assert(page.inner_early_timeout == 2);
+  run(0, true, 120, 0, 120, false);
+  run(0, false, 50, 0, 50, false);
+  page.capped = 1;
+  run(2, true, 50, 0, 100, true);
+  page.capped = 0;
+  page.trial = CD_NO_TARGET;
+  run(0, true, 50, 0, 50, false);
 }
 """)
 
@@ -375,6 +430,16 @@ int main() {
   b.surface = b.layers[0].surface = 2;
   b.queued_ns += 12000000; b.waits = {{2,2}};
   assert(!stale_candidate(a,b,149999999) && stale_candidate(a,b,150000000));
+  page.trial = CD_INNER_FAST;
+  page.inner = 1;
+  assert(!stale_candidate(a,b,125000000));
+  a.display = b.display = 1;
+  assert(!stale_candidate(a,b,124999999) && stale_candidate(a,b,125000000));
+  page.capped = 1;
+  assert(!stale_candidate(a,b,125000000));
+  page.capped = page.inner = 0;
+  a.display = b.display = 0;
+  page.trial = CD_BACKBOARD;
   auto reject = [&](Swap s) { assert(!stale_candidate(a,s,215000000)); };
   auto c = b; c.blank = true; reject(c);
   c = b; c.display = 1; reject(c);

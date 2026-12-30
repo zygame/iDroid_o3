@@ -1867,7 +1867,7 @@ static void clear_assumed_identity();
   publish_dyld(dyld, notify_exec);
   const bool backboard = !strcmp(resolved, "/usr/libexec/backboardd") ||
                          !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
-  const bool boost_backboard = cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && backboard;
+  const bool boost_backboard = cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) && backboard;
   if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     // Record the first heartbeat passed to each process, not just --refresh.
     constexpr char key[] = "CA_HEARTBEAT_RATE=";

@@ -20,7 +20,8 @@ enum { CD_BEGIN, CD_ASK, CD_QUEUE, CD_HOST, CD_SUBMIT, CD_GLASS, CD_STAGES };
 enum { CD_DEFER, CD_ACQUIRE, CD_TO_GLASS, CD_LISTENER, CD_PICTURE, CD_TO_LATCH, CD_FROM_LATCH, CD_DESIRED,
        CD_PRELOCK, CD_LOCK, CD_POST, CD_DRAW, CD_SWAP_WALL, CD_SWAP_CPU, CD_INTER_SWAP, CD_QUEUE_WAIT, CD_PAIR_WALL, CD_PAIR_GAP,
        CD_COPY_REPLY, CD_COPY_WAKE, CD_DELAYS };
-enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443142, CD_AUTO = 0, CD_BACKBOARD = 4, CD_BUCKETS = CD_RATES * 4 };
+enum { CD_WINDOWS = 64, CD_RATES = 4, CD_MAGIC = 0x43443142, CD_AUTO = 0, CD_BACKBOARD = 4,
+       CD_NO_TARGET = 6, CD_INNER_FAST = 7, CD_BUCKETS = CD_RATES * 4 };
 struct CdWindow {
   uint64_t start, end, bucket;
 };
@@ -72,6 +73,7 @@ struct CdPage {
   uint64_t visible_begins, visible_glass, refresh_reads, refresh_min, refresh_max;
   uint64_t last_target[2], target_gaps[2][4];
   uint64_t heartbeat[2], heartbeat_entries[2];
+  uint64_t targets_removed, inner_immediate, inner_early_timeout;
 };
 
 #ifdef __cplusplus
@@ -179,8 +181,12 @@ static inline void cd_format(const struct CdHistory* h, char* buf, size_t size) 
   }
 }
 
+static inline int cd_backboard_trial(uint64_t trial) {
+  return trial == CD_BACKBOARD || trial == CD_NO_TARGET || trial == CD_INNER_FAST;
+}
+
 static inline int cd_valid_trial(uint64_t trial) {
-  return trial == CD_AUTO || trial == CD_BACKBOARD;
+  return trial == CD_AUTO || cd_backboard_trial(trial);
 }
 
 static inline struct CdPage* cd_map(const char* path) {
@@ -248,8 +254,18 @@ static inline struct CdBucket* cd_at(uint64_t from, uint64_t to) {
 
 // Only the interactive Duo trial. A cap arriving after lift also cancels short pacing.
 static inline int cd_interactive(void) {
-  return cd_page && cd_read(&cd_page->trial) == CD_BACKBOARD && !cd_read(&cd_page->capped) &&
+  return cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) && !cd_read(&cd_page->capped) &&
          cd_read(&cd_page->kernel_hz) == 120;
+}
+
+// Keep actual presentation reports and all producer/release fences in both trials.
+static inline int cd_no_target(void) {
+  return cd_interactive() && cd_read(&cd_page->trial) == CD_NO_TARGET;
+}
+
+static inline int cd_inner_fast(int display) {
+  return display == 1 && cd_interactive() && cd_read(&cd_page->trial) == CD_INNER_FAST &&
+         cd_read(&cd_page->inner);
 }
 
 // A closing transition can temporarily power off the cover after its first
@@ -328,7 +344,7 @@ static inline void cd_tap_begin(int display, uint64_t now) {
 }
 
 // The app drops requested presentation times under a real 60 Hz cap.
-// Restrict only E on the panel and rate that the touch was recorded on.
+// Restrict the interactive trials to the panel and rate that the touch was recorded on.
 static inline int cd_short_pace(const struct CdBucket* motion, int display) {
   if (!motion || !cd_interactive()) return 0;
   const struct CdBucket* drag = &cd_page->bucket[(display == 1 ? 2 : 0) * CD_RATES + cd_rate(120)];
