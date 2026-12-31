@@ -170,7 +170,8 @@ class FrameHint {
         strncmp(comm, "rvg-surfaces-", 13) == 0 || matches_indexed(comm, "rvg-views-", 10) ||
         strncmp(comm, "rvg-into-pages-", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
         strncmp(comm, "reims-vgpu.page", 15) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
-        strncmp(comm, "mali-event-hand", 15) == 0 || matches_indexed(comm, "gpu-client-", 11))
+        strncmp(comm, "mali-event-hand", 15) == 0 || strncmp(comm, "m2v-blocks", 10) == 0 ||
+        strncmp(comm, "m2v-reaper", 10) == 0 || matches_indexed(comm, "gpu-client-", 11))
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -609,9 +610,9 @@ class FrameHint {
   // `reims-vgpu.rt-handed-on`), the parallel page-copy pool (`reims-vgpu.page`, truncated from
   // `reims-vgpu.page-copy.*`), the `AImageReader` output listener (`ImageReader-*`), and the
   // Mali CSF event handler (`mali-event-hand`, spawned internally by `libGLES_mali.so` during
-  // `vkCreateDevice`) form their own tier below core frame threads so early TIDs cannot evict
-  // them on capped devices; the rest of the library's `rvg-*` / `reims-vgpu*` threads are
-  // background workers.
+  // `vkCreateDevice`), and the memory block/reaper workers (`m2v-blocks`, `m2v-reaper`) form
+  // their own tier below core frame threads so early TIDs cannot evict them on capped devices;
+  // the rest of the library's `rvg-*` / `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;

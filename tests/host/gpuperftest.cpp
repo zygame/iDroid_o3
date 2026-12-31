@@ -1718,6 +1718,95 @@ void test_mt6899_no_import_worker_placement() {
   }
 }
 
+void test_o3_fast_memory_and_compile_placement() {
+  struct EnvGuard {
+    const char* name;
+    bool had;
+    std::string old;
+    EnvGuard(const char* n, const char* v) : name(n), had(getenv(n) != nullptr) {
+      if (had) old = getenv(n);
+      setenv(name, v, 1);
+    }
+    ~EnvGuard() {
+      if (had)
+        setenv(name, old.c_str(), 1);
+      else
+        unsetenv(name);
+    }
+  };
+  Fake fake;
+  g = &fake;
+  // XRing O3 10-core topology: 4x 3.15 GHz (0-3) + 4x 3.69 GHz (4-7) + 2x 4.36 GHz (8-9).
+  fake.policies = {{3148000, {0, 1, 2, 3}}, {3686000, {4, 5, 6, 7}}, {4358000, {8, 9}}};
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  fake.threads = {
+      {101, "m2v-blocks"},
+      {102, "m2v-reaper"},
+      {103, "rvg-compile-0"},
+  };
+  for (const auto& t : fake.threads) fake.affinities[t.tid] = fake.allowed;
+
+  auto nice_of = [&](int32_t tid) -> int {
+    int last = 0;
+    for (const auto& [id, val] : fake.nices)
+      if (id == tid) last = val;
+    return last;
+  };
+
+  {
+    EnvGuard guard("O3_FAST", "1");
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(1));
+    perf.apply_placement();
+    check(nice_of(101) == -8 && joined(fake.affinities[101]) == "4,5,6,7,8,9",
+          "m2v-blocks gets nice -8 and P-core pinning onto 4-9");
+    check(nice_of(102) == -8 && joined(fake.affinities[102]) == "4,5,6,7,8,9",
+          "m2v-reaper gets nice -8 and P-core pinning onto 4-9");
+    check(nice_of(103) == -2 && joined(fake.affinities[103]) == "4,5,6,7,8,9",
+          "O3_FAST gives rvg-compile-0 nice -2 and P-core pinning onto 4-9");
+
+    // A cpuset reset moves rvg-compile-0 back to 0-9; next scan repairs pinning to 4-9.
+    fake.affinities[103] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    fake.now += std::chrono::seconds(1);
+    perf.apply_placement();
+    check(joined(fake.affinities[103]) == "4,5,6,7,8,9",
+          "O3_FAST repairs rvg-compile-0 affinity after cpuset reset");
+
+    // Shrinking allowed CPUs so fewer than 3 P cores remain restores rvg-compile-0 to allowed set.
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::seconds(1);
+    perf.apply_placement();
+    check(joined(fake.affinities[103]) == "0,1,2,3,4,5",
+          "O3_FAST restores rvg-compile-0 affinity when live P cores drop below three");
+  }
+
+  // Without O3_FAST, rvg-compile-0 stays at kCompileNice unpinned.
+  Fake plain;
+  g = &plain;
+  plain.policies = {{3148000, {0, 1, 2, 3}}, {3686000, {4, 5, 6, 7}}, {4358000, {8, 9}}};
+  plain.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  plain.threads = {{201, "m2v-blocks"}, {202, "m2v-reaper"}, {203, "rvg-compile-0"}};
+  for (const auto& t : plain.threads) plain.affinities[t.tid] = plain.allowed;
+  GpuPerf perf_plain(seam_say, test_seams());
+  perf_plain.init();
+  plain.now = std::chrono::steady_clock::time_point(std::chrono::seconds(1));
+  perf_plain.apply_placement();
+  auto plain_nice = [&](int32_t tid) -> int {
+    int last = 0;
+    for (const auto& [id, val] : plain.nices)
+      if (id == tid) last = val;
+    return last;
+  };
+  check(plain_nice(201) == -8 && joined(plain.affinities[201]) == "4,5,6,7,8,9",
+        "m2v-blocks is placed on P cores even without O3_FAST");
+  check(plain_nice(202) == -8 && joined(plain.affinities[202]) == "4,5,6,7,8,9",
+        "m2v-reaper is placed on P cores even without O3_FAST");
+  check(plain_nice(203) == GpuPerf::kCompileNice &&
+            joined(plain.affinities[203]) == "0,1,2,3,4,5,6,7,8,9",
+        "without O3_FAST, rvg-compile-0 stays at kCompileNice unpinned");
+}
+
 }  // namespace
 
 int main() {
@@ -1752,6 +1841,7 @@ int main() {
   test_restricted_cpuset_burst_caches_allowed();
   test_live_default_seams_placement();
   test_mt6899_no_import_worker_placement();
+  test_o3_fast_memory_and_compile_placement();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

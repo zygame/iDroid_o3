@@ -1,7 +1,7 @@
 name: O3 System 1536
 on:
   push:
-    branches: [perf/o3-g2-r10]
+    branches: [perf/o3-g2-r11]
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,10 +45,14 @@ jobs:
           /tmp/swapschedtest
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tests/host/surfaceidlepolicytest.cpp -o /tmp/surfaceidlepolicytest
           /tmp/surfaceidlepolicytest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/gpuperftest.cpp -o /tmp/gpuperftest
+          /tmp/gpuperftest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/framehinttest.cpp -o /tmp/framehinttest
+          /tmp/framehinttest
           python3 -m unittest discover -s tests/host -p test_gpu_surface_release.py
           python3 -m unittest discover -s tests/host -p test_gpu_surface_retire.py
           scripts/build-gpu.sh host
-          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r10 scripts/build-apk.sh
+          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r11 scripts/build-apk.sh
           strip="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -O2 -Wall -Wextra -shared -fPIC -o build/apk/libidroidpanel.so app/jni/display.c app/jni/video.c -landroid -lnativewindow -llog -ldl
           grep -aFq 'Java_dev_foldora_o3_DisplayLink_checkWarmTapNative' build/apk/libidroidpanel.so
