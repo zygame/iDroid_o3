@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhao Ying <zygame@gmail.com>
+Date: Thu, 31 Dec 2026 16:06:35 +0800
+Subject: [PATCH] Runtime: adapt steelbrain/metal2vulkan 895fec3e for Android
+ and reuse merged single-flight ranges
+
+Signed-off-by: Zhao Ying <zygame@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs     | 13 +++++++++++++
+ crates/metal2vulkan-runtime/src/coherence.rs |  8 ++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 041c3f25e181c9bf1c36c6308d8f9c776babf948..7cf9163f118d04d4c68e7fe09534522dec157663 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1168,6 +1168,19 @@ pub(crate) fn read_whole(path: &Path, len: Option<u64>) -> io::Result<Option<Vec
+ /// The bytes of the file at `path` where `fits` takes its length; `None` where it does not, the
+ /// file unread.
+ fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
++    // Android adaptation of steelbrain/metal2vulkan 895fec3e. Avoid inode
++    // updates on reads of our own files, retaining normal open as fallback.
++    #[cfg(target_os = "android")]
++    let mut opened = {
++        use std::os::unix::fs::OpenOptionsExt;
++        File::options().read(true).custom_flags(libc::O_NOATIME).open(path)
++            .or_else(|err| match err.kind() {
++                ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported =>
++                    File::open(path),
++                _ => Err(err),
++            })?
++    };
++    #[cfg(not(target_os = "android"))]
+     let mut opened = File::open(path)?;
+     let held = opened.metadata()?.len();
+     if !fits(held) {
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 6f98fc4dcb19bd860bc67db1eaeb5a30207aa172..c7edb713ce43a34409a9f103da666ebffc8c55ed 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -382,6 +382,14 @@ impl Coherence {
+     pub(crate) fn signal_seen(&self, core: &Core) {
+         let mut flight = lock(&self.flight);
+         flight.retain(|held| held.strong_count() > 0);
++        // Ranges::of already merged each command buffer's writes. Keep
++        // the flight lock and the same settle call, even on repeated events.
++        if let [only] = flight.as_slice() {
++            if let Some(held) = only.upgrade() {
++                self.settle(core, Point::EventSeen, &held.written);
++            }
++            return;
++        }
+         let mut ranges = Vec::new();
+         for held in flight.iter().filter_map(Weak::upgrade) {
+             ranges.extend_from_slice(&held.written);

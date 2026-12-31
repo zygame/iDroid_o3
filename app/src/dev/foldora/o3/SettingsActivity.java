@@ -2275,12 +2275,18 @@ public final class SettingsActivity extends Activity {
                 ui.switchRow(gpu, "O3 · 性能优先", "系统驱动下提高前台调度优先级，自动刷新率请求最高同分辨率模式。重启 iOS 生效。",
                         prefs.getBoolean("o3_fast", true),
                         (v, on) -> prefs.edit().putBoolean("o3_fast", on).apply());
-                ui.switchRow(gpu, "O3 · 计算特效", "性能模式下允许系统使用计算模糊与复制。画面异常时关闭，重启 iOS 生效。",
-                        prefs.getBoolean("o3_compute", true),
-                        (v, on) -> prefs.edit().putBoolean("o3_compute", on).apply());
+                ui.switchRow(gpu, "O3 · 计算模糊（实验）", "仅系统驱动性能模式。默认关闭，建议单项测试，重启 iOS 生效。",
+                        prefs.getBoolean("o3_blur", false),
+                        (v, on) -> prefs.edit().putBoolean("o3_blur", on).apply());
+                ui.switchRow(gpu, "O3 · 纹理基础层复制（实验）", "仅系统驱动性能模式。默认关闭，建议单项测试，重启 iOS 生效。",
+                        prefs.getBoolean("o3_copy", false),
+                        (v, on) -> prefs.edit().putBoolean("o3_copy", on).apply());
+                ui.switchRow(gpu, "O3 · 降采样模糊（实验）", "仅系统驱动性能模式。默认关闭，建议单项测试，重启 iOS 生效。",
+                        prefs.getBoolean("o3_down", false),
+                        (v, on) -> prefs.edit().putBoolean("o3_down", on).apply());
                 ui.switchRow(gpu, "O3 · 黑条兼容", "默认由原厂驱动决定压缩。出现黑条时开启以限制部分颜色图像压缩，重启生效。",
-                        prefs.getBoolean("o3_no_afbc", false),
-                        (v, on) -> prefs.edit().putBoolean("o3_no_afbc", on).apply());
+                        prefs.getBoolean("o3_r4_no_afbc", false),
+                        (v, on) -> prefs.edit().putBoolean("o3_r4_no_afbc", on).apply());
             }
             if (Gpu.carriesTurnip(this))
                 ui.row(gpu, getString(R.string.settings_turnip_mode),

@@ -83,8 +83,17 @@ final class Gpu {
                 && WatchSettings.flag(c, "o3_fast", true);
     }
 
+    static final int BLUR = 1, COPY = 2, DOWN = 4;
+
+    private static int effects(Context c) {
+        if (!fast(c)) return 0;
+        return (WatchSettings.flag(c, "o3_blur", false) ? BLUR : 0)
+                | (WatchSettings.flag(c, "o3_copy", false) ? COPY : 0)
+                | (WatchSettings.flag(c, "o3_down", false) ? DOWN : 0);
+    }
+
     static boolean colorCompat(Context c) {
-        return o3() && WatchSettings.flag(c, "o3_no_afbc", false);
+        return o3() && WatchSettings.flag(c, "o3_r4_no_afbc", false);
     }
 
     enum DriverMode {
@@ -247,6 +256,7 @@ final class Gpu {
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, policy);
+            if (o3()) LogShare.saveTail(home, "gpu-host.log", "gpu-host.previous.log");
             log.delete();
             boolean prepDone = false;
             if (beforeOptions != null && needsIdentityPanel(device, display)) {
@@ -696,7 +706,7 @@ final class Gpu {
         DriverMode mode = DriverMode.current(c);
         File file = new File(home, DRIVER);
         String prefix = "preference " + mode.name() + (o3() ? ", O3 fast=" + fast(c)
-                + " computePref=" + WatchSettings.flag(c, "o3_compute", true)
+                + " effectsMask=" + effects(c)
                 + " noAFBC=" + colorCompat(c) : "") + ", cached ";
         if (!file.isFile()) return prefix + "none";
         if (file.length() > 4096) return prefix + "invalid";
@@ -767,6 +777,14 @@ final class Gpu {
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
     private static Process launch(Context c, Attempt attempt, List<String> cmd, File dir, File log, boolean small,
                                   String cadenceFile) throws IOException {
+        if (o3()) {
+            try (FileOutputStream out = new FileOutputStream(log, true)) {
+                String line = "O3 R4 driver=" + attempt.driver + " fast=" + fast(c)
+                        + " effectsMask=" + (supportsRenderBoxGpu(attempt) && attempt.driver == Driver.SYSTEM ? effects(c) : 0)
+                        + " noAFBC=" + colorCompat(c) + "\n";
+                out.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException ignored) {}
+        }
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -848,10 +866,10 @@ final class Gpu {
 
     /** The rendering options shared with scripts/boot-gpu.sh. */
     static void addRenderingEnvironment(List<String> o, Device device, Attempt a) {
-        addRenderingEnvironment(o, device, a, false);
+        addRenderingEnvironment(o, device, a, 0);
     }
 
-    static void addRenderingEnvironment(List<String> o, Device device, Attempt a, boolean compute) {
+    static void addRenderingEnvironment(List<String> o, Device device, Attempt a, int effects) {
         if (device != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
@@ -862,23 +880,18 @@ final class Gpu {
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable);
-        if (compute && device.ios() && supportsRenderBoxGpu(a)) {
-            // O3 1536: backdrop_capture_compute_tile_lph fails translation (Format).
-            // Keep the render path for backdrop capture, independent of image compression.
-            Collections.addAll(o, "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-            return;
-        }
-        Collections.addAll(o,
-                "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
-                "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
-                "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
+        if (!device.ios() || !supportsRenderBoxGpu(a) || a.driver != Driver.SYSTEM) effects = 0;
+        // Backdrop capture stays on the render path in every combination.
+        if ((effects & BLUR) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_BLUR=1");
+        Collections.addAll(o, "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        if ((effects & COPY) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1");
+        if ((effects & DOWN) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
     }
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a,
                                         boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
-        addRenderingEnvironment(o, device, a, fast(c) && WatchSettings.flag(c, "o3_compute", true));
+        addRenderingEnvironment(o, device, a, effects(c));
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
