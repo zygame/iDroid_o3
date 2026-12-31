@@ -16,7 +16,9 @@ def methods(first, after):
 
 
 HARNESS = r'''
+#include "gpu/host/surface_idle_policy.hpp"
 #include "kernel/duo_cadence.h"
+namespace surface_idle = idroid::surface_idle;
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -119,10 +121,14 @@ struct Host {
   };
   static constexpr size_t kMaxIdlePresentedBlocks = 2;
   static constexpr uint64_t kMaxIdlePresentedBytes = 256ull << 20;
-  static constexpr auto kIdlePresentedTtl = std::chrono::seconds(3);
-  static constexpr size_t kMaxIdleOtherBlocks = 4;
-  static constexpr uint64_t kMaxIdleOtherBytes = 56ull << 20;
-  static constexpr auto kIdleOtherTtl = std::chrono::milliseconds(50);
+  static constexpr idroid::surface_idle::Config make_test_idle_policy() {
+    idroid::surface_idle::Config cfg{};
+    cfg.presented_blocks = kMaxIdlePresentedBlocks;
+    cfg.presented_bytes_floor = kMaxIdlePresentedBytes;
+    cfg.other_ttl = std::chrono::milliseconds(50);
+    return cfg;
+  }
+  idroid::surface_idle::Config kIdlePolicy = make_test_idle_policy();
   uint8_t region_buf_[40 * kSurfaceTotal]{};
   volatile uint8_t* region_ = region_buf_;
 
@@ -767,6 +773,61 @@ int main() {
       assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
     }
     h.surface_worker_.detach();
+  }
+
+  // 9. Production SurfaceIdlePolicy keeps Duo inner presented/other surfaces warm
+  //    without thrashing, expires them on their respective TTLs, and trims under tight=1.
+  {
+    Host h;
+    CdPage page{};
+    cd_page = &page;
+    h.kIdlePolicy = idroid::surface_idle::Config{};
+    constexpr uint64_t kDuoPresented = 28852224ull;
+    constexpr uint64_t kDuoOther = 23134208ull;
+    const auto now = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < 5; ++i) {
+      auto& b = h.surfaces_[501 + i];
+      b.surface = 501 + i;
+      b.offset = (i + 1) * kSurfaceTotal;
+      b.length = kDuoPresented;
+      b.presented = true;
+      h.enter_idle_locked(b, now);
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      auto& b = h.surfaces_[511 + i];
+      b.surface = 511 + i;
+      b.offset = (i + 6) * kSurfaceTotal;
+      b.length = kDuoOther;
+      b.presented = false;
+      h.enter_idle_locked(b, now);
+    }
+    assert(h.idle_surfaces_.load() == 9 && h.idle_short_surfaces_.load() == 4);
+
+    assert(h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::milliseconds(100), true).empty());
+    auto expired_other = h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::milliseconds(300), true);
+    assert(expired_other.size() == 4);
+    assert(h.idle_surfaces_.load() == 5 && h.idle_short_surfaces_.load() == 0);
+    assert(h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::seconds(10), true).empty());
+
+    page.tight = 1;
+    auto trimmed = h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::seconds(1), true);
+    assert(trimmed.size() == 2 && trimmed[0].surface == 501 && trimmed[1].surface == 502);
+    assert(h.idle_surfaces_.load() == 3);
+    auto tight_ttl = h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::seconds(4), true);
+    assert(tight_ttl.size() == 3 && h.idle_surfaces_.load() == 0);
+
+    page.tight = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+      auto& b = h.surfaces_[521 + i];
+      b.surface = 521 + i;
+      b.offset = (i + 10) * kSurfaceTotal;
+      b.length = kDuoPresented;
+      b.presented = true;
+      h.enter_idle_locked(b, now);
+    }
+    auto normal_ttl = h.collect_idle_evictions_locked(6, 80ull << 20, now + std::chrono::seconds(16), true);
+    assert(normal_ttl.size() == 5 && h.idle_surfaces_.load() == 0);
+    cd_page = nullptr;
   }
 
   return 0;
