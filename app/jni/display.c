@@ -1116,8 +1116,12 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
     else {
       if (atomic_load(&cadence_active)) {
+        const uint64_t acq_ns =
+            shown->timing.submitted
+                ? (shown->timing.acquire >= 0 ? (uint64_t)fence_time(shown->timing.acquire) : 1ULL)
+                : 0ULL;
         pthread_mutex_lock(&interval_lock);
-        cd_trace("noLatch", shown->seq, shown->generation, shown->timing.submitted, 0);
+        cd_trace("noLatch", shown->seq, shown->generation, shown->timing.submitted, acq_ns);
         pthread_mutex_unlock(&interval_lock);
       }
       if (fence >= 0) close(fence);
@@ -1235,11 +1239,12 @@ static int64_t inner_commit_period(int64_t live, int64_t guest) {
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
-static int superseded(int fd, int inner) {
+static int superseded(int fd, int64_t inner_period, int* outcome) {
+  if (outcome) *outcome = 0;
   pthread_mutex_lock(&g_pace);
   // A single untimed transaction can still be waiting for SurfaceFlinger
   // outside a gesture. Do not make a new panel/rate inherit that wait.
-  const int bridge = inner && g_inner_ticket && g_pending;
+  const int bridge = inner_period && g_inner_ticket && g_pending;
   if (!g_pace_end && !bridge) {
     pthread_mutex_unlock(&g_pace);
     return 0;
@@ -1253,12 +1258,37 @@ static int superseded(int fd, int inner) {
     // Charge time spent drawing the next frame against the wait. A slow page transition
     // must not start a fresh refresh-long timeout after the previous frame's deadline.
     int64_t limit = bridge || g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
-    if (now >= limit) g_pending = 0;
-    struct timespec until = {limit / 1000000000, limit % 1000000000};
-    while (g_pending) {
-      if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
-        g_pending = 0;  // one timeout per transaction, even when draining a burst
-        break;
+    int timed_out = 0;
+    if (now >= limit) {
+      timed_out = 1;
+    } else {
+      struct timespec until = {limit / 1000000000, limit % 1000000000};
+      while (g_pending) {
+        if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
+          timed_out = 1;  // check whether a brief grace avoids overwriting an unlatched frame
+          break;
+        }
+      }
+    }
+    if (timed_out && g_pending) {
+      const int64_t after = mono_ns();
+      int64_t grace = inner_period && !g_retouch && !next_is_frame(fd)
+                          ? g_commit_deadline + inner_period
+                          : 0;
+      if (grace && !bridge && grace > g_pace_end) grace = g_pace_end;
+      if (grace > after && (bridge || after < g_pace_end)) {
+        struct timespec until = {grace / 1000000000, grace % 1000000000};
+        while (g_pending) {
+          if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
+            g_pending = 0;
+            if (outcome) *outcome = 2;
+            break;
+          }
+        }
+        if (!g_pending && outcome && *outcome == 0) *outcome = 1;
+      } else {
+        g_pending = 0;
+        if (outcome) *outcome = 3;
       }
     }
   }
@@ -1646,10 +1676,11 @@ static void serve(int fd) {
         inner_period = inner_commit_period(live_period_ns, guest_period_ns);
         pthread_mutex_unlock(&interval_lock);
       }
+      int wait_outcome = 0;
       int skip = not_before_ns
                      ? display_should_skip_late_frame(not_before_ns, t0,
                                                       peek_next_frame(fd, &timed_seq, &timed_ns))
-                     : superseded(fd, inner_period != 0);
+                     : superseded(fd, inner_period, &wait_outcome);
       t0 = mono_ns();
       if (before_wait) {
         pthread_mutex_lock(&interval_lock);
@@ -1661,7 +1692,8 @@ static void serve(int fd) {
         if (!skip && !(p.d & kDisplayGlassTime))
           cd_trace("noTrack", p.c, 0, 0, 0);
         if (inner_period && t0 - before_wait > 500000)
-          cd_trace("innerGap", p.c, t0 - before_wait, inner_period, skip);
+          cd_trace("innerGap", p.c, t0 - before_wait, inner_period,
+                   (uint64_t)skip | ((uint64_t)wait_outcome << 8));
         if (skip) cd_trace("skip", not_before_ns != 0, before_wait, t0, 0);
         pthread_mutex_unlock(&interval_lock);
       }
