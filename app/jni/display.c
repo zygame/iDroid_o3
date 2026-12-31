@@ -43,6 +43,7 @@
 
 #include "../../kernel/display_link.h"
 #include "../../kernel/duo_cadence.h"
+#include "duo_warm_tap.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -956,12 +957,14 @@ static void* glass_main(void* arg) {
     --g_glass_count;
     pthread_mutex_unlock(&g_glass_lock);
     int64_t glass_ns = 0;
+    int fence_ready = 0;
     if (frame.fence >= 0) {
       struct pollfd p = {frame.fence, POLLIN, 0};
       int ready;
       do ready = poll(&p, 1, 100);
       while (ready < 0 && errno == EINTR);
-      if (ready > 0 && (p.revents & POLLIN)) glass_ns = fence_time(frame.fence);
+      fence_ready = ready > 0 && (p.revents & POLLIN);
+      if (fence_ready) glass_ns = fence_time(frame.fence);
       close(frame.fence);
     }
     int64_t ready = frame.timing.submitted;
@@ -970,6 +973,13 @@ static void* glass_main(void* arg) {
       close(frame.timing.acquire);
       if (!signal) ready = 0;
       else if (signal > ready) ready = signal;
+    }
+    // Separate absent fences, unsignaled fences and missing timestamps
+    // from duplicate presents and frames skipped before submission.
+    if (!glass_ns && atomic_load(&cadence_active)) {
+      pthread_mutex_lock(&interval_lock);
+      cd_trace("noFence", frame.seq, frame.fence >= 0, fence_ready, frame.generation);
+      pthread_mutex_unlock(&interval_lock);
     }
     if (atomic_load(&cadence_active) && glass_ns > 0 &&
         !cd_glass_time(glass_ns, last, frame.generation, generation)) {
@@ -1620,6 +1630,7 @@ static void serve(int fd) {
           cd_delay(CD_DESIRED, t0, not_before_ns > t0 ? not_before_ns : t0);
         struct CdBucket* sample = skip ? cd_at(before_wait, before_wait) : NULL;
         if (sample) cd_add(&sample->skips, 1);
+        if (skip) cd_trace("skip", not_before_ns != 0, before_wait, t0, 0);
         pthread_mutex_unlock(&interval_lock);
       }
       pthread_mutex_lock(&g_lock);
@@ -1956,6 +1967,21 @@ JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onPress(JNIEnv* env, jcla
   note_motion(mono_ns(), 0);
   send_display_boost(kDisplayBoostPress, 160);
   if (g_on_commit) press(period_ns);
+}
+
+// During a long warm resume there are no frames to drive ADPF reports.
+// Reissue the short performance hint once, without injecting input or
+// extending the original 600 ms tap window. Never nest the display locks.
+JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_checkWarmTapNative(
+    JNIEnv* env, jclass cls, jlong lift) {
+  (void)env;
+  (void)cls;
+  if (pthread_mutex_trylock(&interval_lock)) return;
+  const uint64_t now = mono_ns();
+  const uint64_t retry = cd_warm_tap_pending(now, lift);
+  if (retry) cd_panel("warmHint", lift, now - lift, retry, 0);
+  pthread_mutex_unlock(&interval_lock);
+  if (retry) send_display_boost(kDisplayBoostPress, CD_PRESS_MS);
 }
 
 JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_onTap(JNIEnv* env, jclass cls) {

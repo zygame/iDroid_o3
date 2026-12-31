@@ -87,6 +87,21 @@ final class DuoRecovery {
         return retry && interactive && inner && hz >= 115 ? 0 : best;
     }
 
+    // The panels have independent mode IDs. Retrying one must not suppress the
+    // other after a fold. Preserve the control boot's inner-only behavior.
+    static final class RateRetry {
+        private long innerAfter, coverAfter;
+
+        boolean allow(long now, boolean inner, boolean interactive, int request,
+                      float live, float ceiling, long min, long max) {
+            if ((!inner && !interactive) || now < (inner ? innerAfter : coverAfter)
+                    || !stableFallback(request, live, ceiling, min, max)) return false;
+            if (inner) innerAfter = now + 10_000;
+            else coverAfter = now + 10_000;
+            return true;
+        }
+    }
+
     static boolean stableFallback(int request, float live, float ceiling, long min, long max) {
         return request >= 115 && ceiling >= request - 1 && live >= 55 && live < 65
                 && min >= 15_500_000 && max >= min && max <= 17_800_000;

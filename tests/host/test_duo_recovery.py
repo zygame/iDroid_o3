@@ -45,6 +45,13 @@ class Check {
                     (flags&8)!=0, (flags&16)==0, (flags&32)!=0, (flags&64)==0 ? 1 : 2,
                     (flags&128)==0 ? 33 : 32) == (flags==0);
         }
+        DuoRecovery.RateRetry retry = new DuoRecovery.RateRetry();
+        assert !retry.allow(1, false, false, 120, 60, 120, 16631617, 16643691);
+        assert !retry.allow(1, false, true, 120, 60, 120, 8333333, 16643691);
+        assert retry.allow(1, false, true, 120, 60, 120, 16631617, 16643691);
+        assert retry.allow(2, true, true, 120, 60, 120, 16631617, 16643691);
+        assert !retry.allow(10000, false, true, 120, 60, 120, 16631617, 16643691);
+        assert retry.allow(10001, false, true, 120, 60, 120, 16631617, 16643691);
         DuoRecovery r = new DuoRecovery();
         for (int i=0; i<20; i++) assert !r.retryPending(i*200, 9, 0);
         assert !r.retryPending(5000, 9, 42);
@@ -80,6 +87,47 @@ class Check {
 """)
             subprocess.run(['javac', '-d', temp, source, java], check=True)
             subprocess.run(['java', '-ea', '-cp', temp, 'dev.foldora.o3.Check'], check=True)
+
+    def test_warm_tap_hint(self):
+        harness = r"""
+#include "app/jni/duo_warm_tap.h"
+#include <assert.h>
+int main(void) {
+    static struct CdPage page;
+    cd_page = &page;
+    page.trial = CD_COMBINED;
+    page.kernel_hz = 120;
+    page.inner = 1;
+    uint64_t lift = 1000000000, now = lift + 200000000;
+    cd_tap_lift(1, lift);
+    struct CdHistory* h = &page.history[0];
+    cd_record_row(h, lift - 1, "warmDone", 1, 0, 0, 0);
+    cd_record_row(h, lift + 1, "warmDone", 1, 1, 0, 0);
+    assert(!cd_warm_tap_pending(now, lift));
+    cd_record_row(h, lift + 31000000, "warmDone", 1, 0, 0, 0);
+    assert(cd_warm_tap_pending(now, lift) == lift + 31000000);
+    assert(!cd_warm_tap_pending(lift + 100000000, lift));
+    assert(!cd_warm_tap_pending(lift + 321000000, lift));
+    assert(!cd_warm_tap_pending(now, lift + 1));
+    page.capped = 1;
+    assert(!cd_warm_tap_pending(now, lift));
+    page.capped = 0;
+    page.inner = 0;
+    assert(!cd_warm_tap_pending(now, lift));
+    page.inner = 1;
+    page.dump_gen = 1;
+    assert(!cd_warm_tap_pending(now, lift));
+    cd_record_row(&page.history[1], now, "warmDone", 1, 0, 0, 0);
+    assert(cd_warm_tap_pending(now, lift));
+    cd_tap_begin(1, lift + 160000000);
+    assert(!cd_warm_tap_pending(now, lift));
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / 'tap'
+            subprocess.run(['cc', '-std=gnu11', '-I', ROOT, '-x', 'c', '-', '-o', exe],
+                           input=harness, text=True, check=True)
+            subprocess.run([exe], check=True)
 
     def test_camera_and_touch_wake(self):
         harness = """
