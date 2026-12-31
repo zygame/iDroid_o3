@@ -1,0 +1,28 @@
+name: O3 probe driver
+on:
+  push:
+    branches: [test/o3-vulkan-probe]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build patched PanVK
+        run: |
+          scripts/gpu-sources.sh panvk
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "build-tools;36.0.0"
+          sudo apt-get update -q
+          sudo apt-get install -y bison flex ninja-build glslang-tools pkg-config spirv-tools clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          export PATH="$HOME/.local/bin:/usr/lib/llvm-20/bin:$PATH"
+          GRALLOC=0 sh work/src/panvk/driver/build.sh "$ANDROID_HOME/ndk/29.0.14206865"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: probe-driver
+          path: work/src/panvk/driver/build-android/libvulkan_panfrost.so
