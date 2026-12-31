@@ -83,3 +83,19 @@ jobs:
           path: |
             build/apk/out/*.apk
             build/apk/out/SHA256SUMS
+      # Short-lived transport for clients with a 32 MiB attachment limit.
+      - run: split -n 2 build/apk/out/iDroid-1536-System.apk chunk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: system-part-a
+          retention-days: 1
+          compression-level: 0
+          path: |
+            chunkaa
+            build/apk/out/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: system-part-b
+          retention-days: 1
+          compression-level: 0
+          path: chunkab
