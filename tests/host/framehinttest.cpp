@@ -2719,6 +2719,78 @@ void test_notify_workload_failure_logged_once() {
         "notifyWorkloadIncrease failure logs once without dropping interaction report");
 }
 
+void test_m2v_memory_threads_in_kvgpu() {
+  check(FrameHint::classify_comm("m2v-blocks") == FrameHint::ThreadKind::kVgpu,
+        "m2v-blocks classifies as kVgpu");
+  check(FrameHint::classify_comm("m2v-reaper") == FrameHint::ThreadKind::kVgpu,
+        "m2v-reaper classifies as kVgpu");
+  check(FrameHint::classify_comm("m2v-blocks\n") == FrameHint::ThreadKind::kVgpu,
+        "m2v-blocks with newline classifies as kVgpu");
+  check(FrameHint::classify_comm("m2v-reaper\n") == FrameHint::ThreadKind::kVgpu,
+        "m2v-reaper with newline classifies as kVgpu");
+  check(FrameHint::classify_vgpu_role("m2v-blocks") == FrameHint::VgpuRole::kOther,
+        "m2v-blocks has VgpuRole::kOther");
+  check(FrameHint::classify_vgpu_role("m2v-reaper") == FrameHint::VgpuRole::kOther,
+        "m2v-reaper has VgpuRole::kOther");
+
+  auto contains = [](const std::vector<int32_t>& v, int32_t tid) {
+    return std::find(v.begin(), v.end(), tid) != v.end();
+  };
+  std::vector<FrameHint::Thread> snap = {
+      {10, "m2v-blocks", 0}, {11, "m2v-reaper", 0},  {100, "rvg-queue-0", 0},
+      {101, "rvg-queue-1", 0}, {200, "misc-host", 0}, {500, "m2v-submit", 0},
+      {501, "m2v-complete", 0}, {502, "gpu-service", 0}, {503, "display-link", 0},
+      {504, "reims-vgpu.wind", 0},
+  };
+  static const std::vector<FrameHint::Thread>* table = nullptr;
+  auto comm_seams = [] {
+    auto seams = test_seams();
+    seams.thread_kind = [](int32_t tid) {
+      for (const auto& t : *table)
+        if (t.tid == tid) return FrameHint::classify_comm(t.comm.c_str());
+      return FrameHint::ThreadKind::kHost;
+    };
+    seams.vgpu_role = [](int32_t tid) {
+      for (const auto& t : *table)
+        if (t.tid == tid) return FrameHint::classify_vgpu_role(t.comm.c_str());
+      return FrameHint::VgpuRole::kOther;
+    };
+    return seams;
+  };
+  Fake fake;
+  g = &fake;
+  table = &snap;
+  fake.self = 504;
+  fake.cap = fake.refuse_above = 6;
+  fake.threads.clear();
+  for (const auto& t : snap) fake.threads.push_back(t.tid);
+  FrameHint hint(seam_say, comm_seams(), &fake);
+  fake.now = 1000000000;
+  hint.report(5000000, 8333333);
+  const auto& cap6 = fake.made.back();
+  check(cap6.size() == 6 && contains(cap6, 504) && contains(cap6, 500) && contains(cap6, 501) &&
+            contains(cap6, 502) && contains(cap6, 503),
+        "under cap 6, m2v-blocks and m2v-reaper never displace core kFrame threads");
+  check(contains(cap6, 10) && !contains(cap6, 100) && !contains(cap6, 200),
+        "past kFrame, m2v-blocks (kOther) outranks sleeping rvg-queue and kHost");
+
+  Fake fake31;
+  g = &fake31;
+  fake31.self = 504;
+  fake31.cap = fake31.refuse_above = 31;
+  std::vector<FrameHint::Thread> snap31 = snap;
+  for (int i = 0; i < 28; ++i)
+    snap31.push_back({1000 + i, "rvg-queue-" + std::to_string(2 + i), 0});
+  table = &snap31;
+  for (const auto& t : snap31) fake31.threads.push_back(t.tid);
+  FrameHint hint31(seam_say, comm_seams(), &fake31);
+  fake31.now = 1000000000;
+  hint31.report(5000000, 8333333);
+  const auto& cap31 = fake31.made.back();
+  check(cap31.size() == 31 && contains(cap31, 10) && contains(cap31, 11) && !contains(cap31, 200),
+        "under cap 31, m2v-blocks and m2v-reaper stay in the session ahead of sleeping queues and kHost");
+}
+
 int main() {
   {
     setenv("O3_FAST", "1", 1);
@@ -2784,6 +2856,7 @@ int main() {
   test_notify_resume_sparse_idle();
   test_guest_warm_resume_boost();
   test_notify_workload_failure_logged_once();
+  test_m2v_memory_threads_in_kvgpu();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
