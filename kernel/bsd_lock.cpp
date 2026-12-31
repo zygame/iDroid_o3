@@ -16,6 +16,7 @@
 #include "darwin.h"
 #include "proc.h"
 #include "pthread_cancel.h"
+#include "signals.h"
 #include "threads.h"
 
 namespace idroid::trap {
@@ -53,6 +54,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     const auto timeout_ns = static_cast<__int128>(to.sec) * 1000000000 + to.nsec;
     int64_t start_ns = -1;
     lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
+    ThreadHost* th = current_thread();
     for (;;) {
       if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
       if (errno != EAGAIN && errno != EACCES) return Sys::fail(d::err(errno));
@@ -62,6 +64,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       if (start_ns < 0) start_ns = ns;
       const auto left = timeout_ns - (ns - start_ns);
       if (left <= 0) return Sys::fail(d::ETIMEDOUT_);
+      if (thread_ending() || (th && guest_signal_has_pending(th))) return Sys::fail(d::EINTR_);
       constexpr long kPollNs = 5000000;
       const timespec delay{0, left < kPollNs ? static_cast<long>(left) : kPollNs};
       int nr;
@@ -74,7 +77,8 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       }
       if (nr < 0) {
         if (errno != EINTR) return Sys::fail(d::err(errno));
-        if (pthread_cancel::should_cancel_active(pthread_cancel::t_active_cancel_flags))
+        if (pthread_cancel::should_cancel_active(pthread_cancel::t_active_cancel_flags) ||
+            thread_ending() || (th && guest_signal_has_pending(th)))
           return Sys::fail(d::EINTR_);
       }
     }
