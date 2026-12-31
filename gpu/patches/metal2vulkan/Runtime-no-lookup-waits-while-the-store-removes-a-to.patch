@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anees Iqbal <hello@aneesiqbal.ai>
+Date: Wed, 30 Dec 2026 01:30:22 -0800
+Subject: [PATCH] Runtime: no lookup waits while the store removes a torn file
+
+Store::take_left held the lock of the files lookups leave to the cache thread over its loop, and
+the loop removes files: a lookup that leaves one, a hit in old, then waited for the disk on the
+thread that makes a state, for one removal a torn file, of at most 4,096 left. The list is taken out
+under the lock and walked with it let go: no file is removed under it.
+
+Conformance: unchanged: no Metal program sees the order of two locks.
+
+No test of its own: the wait is the disk's, inside one call of remove_file (race). The tests of the
+store's moves and removals hold what the loop does.
+Verified: the four commits together on lavapipe: the runtime's whole suite with the validation
+layer, 2,543 passed, 16 skipped (211076); clippy of the crate under m2v_cpu_icd (211018).
+
+(cherry picked from commit c24964d8c7459d41328012d5518c6d9ebc89aa23)
+Signed-off-by: Zhao Ying <zygame@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index d7bcdd35b1f7c70950b3b0f7f9f48437c984f4c7..635fff5db0247edd97928bf6117651eafcc0ddc0 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -751,7 +751,11 @@ impl Store {
+     /// in `room` bytes; the torn ones are removed. None is left after.
+     fn take_left(&self, mut room: u64) -> Vec<(String, u64, u64)> {
+         let mut taken = Vec::new();
+-        for (file, (number, what)) in std::mem::take(&mut *lock(&self.left)) {
++        // Let go before the first file is removed: a lookup that leaves one takes this lock.
++        let mut held = lock(&self.left);
++        let left: Vec<_> = std::iter::from_fn(|| held.pop_first()).collect();
++        drop(held);
++        for (file, (number, what)) in left {
+             match what {
+                 Left::Move(len) if len <= room => {
+                     room -= len;

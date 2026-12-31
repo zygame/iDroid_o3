@@ -1,7 +1,7 @@
 name: O3 System 1536
 on:
   push:
-    branches: [perf/o3-1536-system]
+    branches: [perf/o3-g2-r3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,7 +38,7 @@ jobs:
       - name: Build Android UI and GPU host
         run: |
           scripts/build-gpu.sh host
-          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-r2 scripts/build-apk.sh
+          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r3 scripts/build-apk.sh
           strip="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$strip" -o build/apk/libgpuhost.so build/gpu/host/bin/gpu-host
           "$strip" -o build/apk/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
@@ -73,6 +73,7 @@ jobs:
           mkdir out
           apk=out/iDroid-1536-System.apk
           "$BT/apksigner" sign --ks "$RUNNER_TEMP/test.ks" --ks-pass pass:android --key-pass pass:android --out "$apk" aligned.apk
+          grep -aFq "O3 R3 single_form_requests=" libreims_vgpu.so
           "$BT/apksigner" verify --print-certs "$apk" > signed.txt
           "$BT/apksigner" verify --print-certs ../../original.apk > original.txt
           diff <(grep 'certificate SHA-256' original.txt) <(grep 'certificate SHA-256' signed.txt)
