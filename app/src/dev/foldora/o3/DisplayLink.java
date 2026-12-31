@@ -181,6 +181,7 @@ final class DisplayLink {
     static long[] cadenceCounts() {
         return LOADED ? cadenceCountsNative() : null;
     }
+    static native long pendingBegin();
     static native void stallDump(long frames);
     static native String duoTrace(String path, int bank);
 

@@ -38,7 +38,27 @@ final class DuoRecovery {
         return true;
     }
 
+    private long pending, pendingFrames, pendingSince, pendingLast, retried;
+
+    // Require repeated interaction on the same unfinished swap. Do not replay touches.
+    boolean retryPending(long now, long count, long begin) {
+        if (begin == 0 || count <= 0 || begin != pending || count != pendingFrames
+                || now < pendingLast || now - pendingLast > 4000) {
+            pending = begin;
+            pendingFrames = count;
+            pendingSince = now;
+        }
+        pendingLast = now;
+        if (begin == 0 || count <= 0 || begin == retried || now < cooldown
+                || now - pendingSince < 2000) return false;
+        retried = begin;
+        cooldown = now + 15000;
+        downs = 0;
+        return true;
+    }
+
     void reset() {
+        pending = retried = 0;
         samples = 0;
         downs = 0;
         cooldown = 0;

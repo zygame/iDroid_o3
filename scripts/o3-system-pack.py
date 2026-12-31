@@ -1,11 +1,11 @@
-"""Keep the verified 1536 guest, kernel, drivers and all non-GPU helpers."""
+"""Keep the verified 1536 guest, kernel, drivers and helpers except the panel and GPU runtime."""
 from pathlib import Path
 from zipfile import ZipFile
 import sys
 
 root = Path('build/apk')
 replace = {'lib/arm64-v8a/'+name: (root/name).read_bytes() for name in
-           ['libgpuhost.so', 'libreims_vgpu.so', 'libreims_vgpu_compile.so']}
+           ['libidroidpanel.so', 'libgpuhost.so', 'libreims_vgpu.so', 'libreims_vgpu_compile.so']}
 replace['assets/revision.txt'] = (sys.argv[1]+'\n').encode()
 with ZipFile('original.apk') as base, ZipFile(root/'base.apk', 'a') as out:
     assert 'classes.dex' in out.namelist()

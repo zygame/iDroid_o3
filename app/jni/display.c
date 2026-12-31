@@ -760,6 +760,25 @@ JNIEXPORT jboolean JNICALL Java_dev_foldora_o3_DisplayLink_beginCadence(
   return next != NULL;
 }
 
+// Sample only on interaction. A ready or already presented frame is not pending.
+JNIEXPORT jlong JNICALL Java_dev_foldora_o3_DisplayLink_pendingBegin(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  uint64_t pending = 0;
+  if (pthread_mutex_trylock(&interval_lock) != 0) return 0;
+  if (cd_page) {
+    const uint64_t begin = cd_read(&cd_page->last[CD_BEGIN]);
+    const uint64_t queue = cd_read(&cd_page->last[CD_QUEUE]);
+    const uint64_t glass = cd_read(&cd_page->last[CD_GLASS]);
+    if (begin > queue && begin > glass && (uint64_t)mono_ns() >= begin + 2000000000ULL) {
+      pending = begin;
+      cd_panel("pending", begin, queue, glass, cd_read(&cd_page->last[CD_ASK]));
+    }
+  }
+  pthread_mutex_unlock(&interval_lock);
+  return pending;
+}
+
 JNIEXPORT void JNICALL Java_dev_foldora_o3_DisplayLink_stallDump(JNIEnv* env, jclass cls, jlong frames) {
   (void)env;
   (void)cls;

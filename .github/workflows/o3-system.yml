@@ -1,7 +1,7 @@
 name: O3 System 1536
 on:
   push:
-    branches: [perf/o3-g2-r4]
+    branches: [perf/o3-g2-r5]
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,9 +37,11 @@ jobs:
           key: ${{ steps.runtime.outputs.cache-primary-key }}
       - name: Build Android UI and GPU host
         run: |
+          python3 -m unittest discover -s tests/host -p test_duo_recovery.py
           scripts/build-gpu.sh host
-          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r4 scripts/build-apk.sh
+          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r5 scripts/build-apk.sh
           strip="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -O2 -Wall -Wextra -shared -fPIC -o build/apk/libidroidpanel.so app/jni/display.c app/jni/video.c -landroid -lnativewindow -llog -ldl
           "$strip" -o build/apk/libgpuhost.so build/gpu/host/bin/gpu-host
           "$strip" -o build/apk/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
           "$strip" -o build/apk/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
