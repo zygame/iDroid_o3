@@ -104,8 +104,9 @@ with the logs.
 
 ## What a device needs
 
-The first-run guide checks these; a device with a red item cannot run iDroid for now, and needs
-no issue.
+The first-run guide checks these. A red item showing that a device lacks a documented requirement
+needs no issue. If a check itself fails unexpectedly on supported hardware, report that failure
+with its logs.
 
 | Requirement | Notes |
 | --- | --- |
