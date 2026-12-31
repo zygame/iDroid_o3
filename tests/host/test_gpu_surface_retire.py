@@ -27,6 +27,7 @@ def block(signature):
 
 PREAMBLE = r"""
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -44,8 +45,10 @@ PREAMBLE = r"""
 #include <vector>
 #include "gpu/host/queue_waiters.hpp"
 #include "gpu/host/surface_writes.hpp"
+#include "kernel/duo_cadence.h"
 using idroid::QueueWaiters;
 using idroid::SurfaceWrites;
+static inline uint64_t record_now_ns() { return cd_clock_ns(); }
 constexpr int32_t kIOReturnSuccess = 0, kIOReturnAborted = 1, kIOReturnBadArgument = 2;
 constexpr unsigned RGFX_CONTEXT_OBJ_ID_SHIFT = 40, RGFX_CMD_SURFACE_DOWNLOAD = 1, RGFX_EVT_COMPLETE = 2,
                    RGFX_STATUS_OK = 0, kRgfxAccelMethodSurfaceRetire = 3;
@@ -65,11 +68,23 @@ struct RgfxCbComplete { RgfxMsgHeader header; uint32_t status, error_code; uint6
 template <class... A> std::string format_log(const char*, A...) { return {}; }
 double trace_now_ms() { return 0; }
 struct Queue {
+  struct CbMark {
+    uint64_t seqno = 0;
+    uint64_t commit_ns = 0;
+    uint8_t source = 0;
+  };
+  static constexpr size_t kCbMarks = 64;
   struct { uint64_t obj_id = 0, complete_offset = 0, complete_data_size = 0; } create;
   uint64_t last_producer = 0, completed = 0;
   std::set<uint64_t> ahead;
+  std::array<CbMark, kCbMarks> cb_marks{};
+  void record_cb_commit(uint64_t seqno, uint64_t now_ns, uint8_t source) {
+    auto& slot = cb_marks[seqno & (kCbMarks - 1)];
+    if (slot.seqno == seqno && slot.commit_ns != 0 && slot.source == 1 && source != 1) return;
+    slot = {seqno, now_ns, source};
+  }
 };
-struct Client { uint64_t context = 1; std::string name; std::vector<Queue> queues; };
+struct Client { uint64_t id = 1, context = 1; bool is_backboard = false; std::string name; std::vector<Queue> queues; };
 struct SurfaceBlock {
   uint64_t offset = 0, serial = 1, cpu_gen = 0;
   bool making = false, releasing = false, syncing = false, written = false;
@@ -192,6 +207,46 @@ int main() {
   c.queues[0].ahead.insert(next + 1);
   store64(h.region_ + 16, next + 2);
   assert(h.retire(c, kQueue, next + 2) == kIOReturnSuccess && c.queues[0].ahead.empty());
+
+  // Delayed CB_SCHEDULED and CB_COMPLETE emit cbSched and cbWall to trace and panel rings.
+  {
+    CdPage page{};
+    cd_page = &page;
+    c.is_backboard = true;
+    const uint64_t now_ns = cd_clock_ns();
+    const uint64_t commit_ns = now_ns - 60000000ULL;
+    alignas(8) static uint8_t cb_ring[RGFX_RING_HEADER_SIZE + 128];
+    memset(cb_ring, 0, sizeof cb_ring);
+    const RgfxMsgHeader sched{RGFX_EVT_CB_SCHEDULED, sizeof(RgfxMsgHeader), 20};
+    const RgfxCbComplete done{
+        {RGFX_EVT_CB_COMPLETE, sizeof(RgfxCbComplete), 20}, RGFX_CB_OK, 0, now_ns - 5000000ULL, now_ns};
+    memcpy(cb_ring + RGFX_RING_HEADER_SIZE, &sched, sizeof sched);
+    memcpy(cb_ring + RGFX_RING_HEADER_SIZE + sizeof sched, &done, sizeof done);
+    {
+      std::lock_guard<std::mutex> hold(h.lock_);
+      Queue& q = c.queues[0];
+      q.record_cb_commit(20, commit_ns, 1);
+      q.create.complete_data_size = 128;
+      q.last_producer = 0;
+      (void)h.note_completed(c, q, cb_ring, sizeof sched + sizeof done, nullptr);
+    }
+    auto has_tag = [](const CdHistory& hist, const char* tag) {
+      uint64_t want = 0;
+      memcpy(&want, tag, strlen(tag) < 8 ? strlen(tag) : 8);
+      const uint64_t end = cd_read(&hist.next);
+      for (uint64_t i = end > CD_ROWS ? end - CD_ROWS : 0; i < end; ++i) {
+        const CdRow& r = hist.rows[(i + 1) % CD_ROWS];
+        if (cd_read(&r.seq) == i + 1 && cd_read(&r.tag) == want) return true;
+      }
+      return false;
+    };
+    assert(has_tag(page.history[0], "cbSched"));
+    assert(has_tag(page.history[2], "cbSched"));
+    assert(has_tag(page.history[0], "cbWall"));
+    assert(has_tag(page.history[2], "cbWall"));
+    c.is_backboard = false;
+    cd_page = nullptr;
+  }
 }
 """
 
