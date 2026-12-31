@@ -708,6 +708,16 @@ void test_cache_warm_and_visibility() {
 }  // namespace
 
 int main() {
+  check(MemWarm::resume_divisor(15729464, 2691988, 16777212, 12015936) == 2,
+        "Duo: concurrent swap and available-memory pressure halves resume budgets");
+  check(MemWarm::resume_divisor(15729464, 4204864, 16777212, 12015936) == 1,
+        "Duo: residual swap alone does not throttle");
+  check(MemWarm::resume_divisor(100, 11, 0, 0) == 4 &&
+        MemWarm::resume_divisor(100, 12, 0, 0) == 1 &&
+        MemWarm::resume_divisor(100, 25, 100, 50) == 1 &&
+        MemWarm::resume_divisor(100, 20, 100, 76) == 1 &&
+        MemWarm::resume_divisor(100, 20, 100, -1) == 1 &&
+        MemWarm::resume_divisor(100, -1, 100, 0) == 1, "Duo: pressure thresholds and incomplete data");
   test_parse_smaps();
   test_collect_swap_runs();
   test_pagemap_and_fallback();

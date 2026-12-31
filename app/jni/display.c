@@ -1115,6 +1115,11 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
     if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
     else {
+      if (atomic_load(&cadence_active)) {
+        pthread_mutex_lock(&interval_lock);
+        cd_trace("noLatch", shown->seq, shown->generation, shown->timing.submitted, 0);
+        pthread_mutex_unlock(&interval_lock);
+      }
       if (fence >= 0) close(fence);
       if (shown->timing.submitted && shown->timing.acquire >= 0) close(shown->timing.acquire);
     }
@@ -1138,7 +1143,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
 static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
 static int64_t g_pace_end, g_wait_ns, g_commit_deadline, g_retouch_end;
-static int g_drag, g_matched, g_retouch;
+static int g_drag, g_matched, g_retouch, g_inner_ticket;
 static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
 static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
 
@@ -1153,6 +1158,7 @@ static void pace_locked(int64_t now, int64_t period_ns, int64_t duration_ns, int
     g_pending = 0;
     pthread_cond_signal(&g_committed);
   }
+  g_inner_ticket = 0;
   g_drag = drag && period_ns;
   g_matched = matched;
   g_wait_ns = wait_ns;
@@ -1220,22 +1226,33 @@ static int peek_next_frame(int fd, uint32_t* timed_seq, int64_t* timed_ns) {
   return 0;
 }
 
+// Trial I omits desired present times. Limit the fallback to the visible
+// inner panel with both clocks at 120 Hz and no active thermal/power cap.
+// Called under interval_lock, never while waiting on the commit callback.
+static int64_t inner_commit_period(int64_t live, int64_t guest) {
+  if (live < 8250000 || live > 8420000 || guest < 8250000 || guest > 8420000) return 0;
+  return cd_inner_fast(1) && cd_no_target() ? live : 0;
+}
+
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
-static int superseded(int fd) {
+static int superseded(int fd, int inner) {
   pthread_mutex_lock(&g_pace);
-  if (!g_pace_end) {
+  // A single untimed transaction can still be waiting for SurfaceFlinger
+  // outside a gesture. Do not make a new panel/rate inherit that wait.
+  const int bridge = inner && g_inner_ticket && g_pending;
+  if (!g_pace_end && !bridge) {
     pthread_mutex_unlock(&g_pace);
     return 0;
   }
   const int64_t now = mono_ns();
   // At matching rates a frame that arrives during the wait is the next tick,
   // not backlog. Coalesce only frames already queued before the wait.
-  const int matched = g_matched;
+  const int matched = !bridge && g_matched;
   const int queued = matched && next_is_frame(fd);
-  if (g_pending && now < g_pace_end) {
+  if (g_pending && (bridge || now < g_pace_end)) {
     // Charge time spent drawing the next frame against the wait. A slow page transition
     // must not start a fresh refresh-long timeout after the previous frame's deadline.
-    int64_t limit = g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
+    int64_t limit = bridge || g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
     if (now >= limit) g_pending = 0;
     struct timespec until = {limit / 1000000000, limit % 1000000000};
     while (g_pending) {
@@ -1246,7 +1263,7 @@ static int superseded(int fd) {
     }
   }
   if (mono_ns() >= g_pace_end || (g_retouch && !g_pending)) g_pace_end = 0;
-  int pacing = g_pace_end != 0;
+  int pacing = !bridge && g_pace_end != 0;
   pthread_mutex_unlock(&g_pace);
   return pacing && (matched ? queued : next_is_frame(fd));
 }
@@ -1401,7 +1418,7 @@ static void set_look(ASurfaceTransaction* t) {
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it, which
 // the screen is not to show before its refresh at `not_before_ns` (0: as soon as it can).
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
-                  uint32_t flags, int64_t not_before_ns) {
+                  uint32_t flags, int64_t not_before_ns, int64_t inner_period) {
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
@@ -1411,10 +1428,15 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     // paced here, by the commit of the frame before.
     if (not_before_ns) ASurfaceTransaction_setDesiredPresentTime(t, not_before_ns);
     pthread_mutex_lock(&g_pace);
-    const int64_t now = g_pace_end && !not_before_ns ? mono_ns() : 0;
-    uintptr_t ticket = !g_retouch && now && now < g_pace_end ? ++g_ticket : 0;
+    const int64_t now = (g_pace_end || inner_period) && !not_before_ns ? mono_ns() : 0;
+    // A drag or flick already has its own ticket and cancellation rules.
+    // Outside motion, only bridge one burst. No FIFO or extra skip policy.
+    const int inner = inner_period && now && now >= g_pace_end;
+    uintptr_t ticket = !g_retouch && now && (inner || now < g_pace_end) ? ++g_ticket : 0;
     if (!g_retouch) {
-      if (ticket) g_commit_deadline = now + g_wait_ns;
+      g_inner_ticket = inner;
+      if (inner) g_pace_end = 0;
+      if (ticket) g_commit_deadline = now + (inner ? inner_period : g_wait_ns);
       g_pending = ticket;
     }
     pthread_mutex_unlock(&g_pace);
@@ -1592,7 +1614,7 @@ static void serve(int fd) {
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
         g_layer_shown = 0;
-        apply(NULL, 0, 0, -1, 0, 0, 0);
+        apply(NULL, 0, 0, -1, 0, 0, 0, 0);
         pthread_mutex_unlock(&g_lock);
         continue;
       }
@@ -1618,10 +1640,16 @@ static void serve(int fd) {
       pthread_mutex_unlock(&g_lock);
       if (not_before_ns && display_rate_is_throttled(guest_period_ns, live_period_ns)) not_before_ns = 0;
       const int64_t before_wait = atomic_load(&cadence_active) ? mono_ns() : 0;
+      int64_t inner_period = 0;
+      if (before_wait && !not_before_ns && g_on_commit && (p.d & kDisplayGlassTime)) {
+        pthread_mutex_lock(&interval_lock);
+        inner_period = inner_commit_period(live_period_ns, guest_period_ns);
+        pthread_mutex_unlock(&interval_lock);
+      }
       int skip = not_before_ns
                      ? display_should_skip_late_frame(not_before_ns, t0,
                                                       peek_next_frame(fd, &timed_seq, &timed_ns))
-                     : superseded(fd);
+                     : superseded(fd, inner_period != 0);
       t0 = mono_ns();
       if (before_wait) {
         pthread_mutex_lock(&interval_lock);
@@ -1630,6 +1658,10 @@ static void serve(int fd) {
           cd_delay(CD_DESIRED, t0, not_before_ns > t0 ? not_before_ns : t0);
         struct CdBucket* sample = skip ? cd_at(before_wait, before_wait) : NULL;
         if (sample) cd_add(&sample->skips, 1);
+        if (!skip && !(p.d & kDisplayGlassTime))
+          cd_trace("noTrack", p.c, 0, 0, 0);
+        if (inner_period && t0 - before_wait > 500000)
+          cd_trace("innerGap", p.c, t0 - before_wait, inner_period, skip);
         if (skip) cd_trace("skip", not_before_ns != 0, before_wait, t0, 0);
         pthread_mutex_unlock(&interval_lock);
       }
@@ -1646,7 +1678,7 @@ static void serve(int fd) {
       if (had_frame) atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
       if (had_frame && !skip) {
         interval(&applied, g_generation, t0);
-        apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
+        apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns, inner_period);
         resized = g_size_changed;
         g_size_changed = 0;
         pthread_mutex_unlock(&g_lock);
@@ -1717,7 +1749,7 @@ static void serve(int fd) {
   // news either way.
   g_size_changed = 1;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0, 0, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0, 0, 0, 0);  // the layer hides: what is under it shows
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");

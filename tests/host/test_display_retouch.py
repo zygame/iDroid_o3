@@ -31,7 +31,11 @@ typedef void ASurfaceTransactionStats;
 static pthread_mutex_t g_pace=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_committed=PTHREAD_COND_INITIALIZER;
 static int64_t g_pace_end,g_wait_ns,g_commit_deadline,g_retouch_end;
-static int g_drag,g_matched,g_retouch;
+static int g_drag,g_matched,g_retouch,g_inner_ticket;
+static int64_t inner_period;
+static int inner_enabled, untimed;
+static int cd_inner_fast(int display){return display==1 && inner_enabled;}
+static int cd_no_target(void){return untimed;}
 static uintptr_t g_ticket,g_pending;
 static int64_t now=1000000000, waited_until, not_before_ns;
 static int wait_calls, queued;
@@ -74,12 +78,12 @@ int main(void){
  check(!issue() && !g_pending && g_ticket==serial && g_commit_deadline==deadline,
        "frame after the retained callback issued a fresh ticket");
  queued=1;
- check(!superseded(0) && !g_pace_end,"completed retouch kept coalescing new frames");
+ check(!superseded(0,0) && !g_pace_end,"completed retouch kept coalescing new frames");
  // The listener must use the original deadline and spend that wait only once.
  lift();deadline=g_commit_deadline;press(8333333);queued=0;wait_calls=0;
- check(!superseded(0) && wait_calls==1 && waited_until==deadline && !g_pending && !g_pace_end,
+ check(!superseded(0,0) && wait_calls==1 && waited_until==deadline && !g_pending && !g_pace_end,
        "retouch listener did not consume only the original deadline");
- check(!superseded(0) && wait_calls==1,"retouch listener waited twice");
+ check(!superseded(0,0) && wait_calls==1,"retouch listener waited twice");
  // A slop-crossing MOVE renews the ordinary drag and permits future tickets.
  lift();deadline=g_commit_deadline;press(8333333);now+=1000000;
  pace(8333333,40000000,1);
@@ -97,6 +101,28 @@ int main(void){
  lift();now+=300000001;press(8333333);check(!g_pending && !g_pace_end,"old lift");
  lift();now=g_pace_end+1;press(8333333);check(!g_pending && !g_pace_end,"expired pace");
  lift();press(10000000);check(!g_pending && !g_pace_end,"mismatched rate");
+ inner_enabled=1;
+ check(!inner_commit_period(8333333,8333333),"timed trial");
+ untimed=1;inner_enabled=0;
+ check(!inner_commit_period(8333333,8333333),"cover or capped");
+ inner_enabled=1;
+ check(!inner_commit_period(16666667,8333333) && !inner_commit_period(8333333,11111111),"mismatched clocks");
+ inner_period=inner_commit_period(8333333,8333333);
+ check(inner_period==8333333 && issue() && g_inner_ticket,"inner ticket");
+ queued=1;wait_calls=0;deadline=g_commit_deadline;now+=2000000;
+ check(!superseded(0,1) && wait_calls==1 && waited_until==deadline,"bounded inner wait without skip");
+ check(!superseded(0,1) && wait_calls==1,"no second wait");
+ uintptr_t prior=issue();on_commit((void*)prior,0);
+ check(!superseded(0,1) && wait_calls==1,"early commit");
+ check(issue() && !superseded(0,0) && wait_calls==1,"cover transition");
+ check(issue()!=0,"new inner ticket");on_commit((void*)prior,0);
+ check(g_pending && g_pending!=prior,"stale callback");
+ press(8333333);
+ check(!g_pending && !g_inner_ticket,"new press cancels inner wait");
+ pace(8333333,40000000,1);
+ check(issue() && !g_inner_ticket && g_matched,"drag takes priority");
+ pace(0,0,0);not_before_ns=now+100;
+ check(!issue() && !g_inner_ticket,"explicit time wins");
  puts("retouch: one live ticket, production issuance/listener, deadline, callback, drag and cancellation: OK");
 }
 '''
@@ -108,7 +134,7 @@ class DisplayRetouchTest(unittest.TestCase):
         source = (ROOT / "app/jni/display.c").read_text()
         methods = "\n".join(block(source, signature) for signature in (
             "static void pace_locked(", "static void pace(", "static void press(",
-            "static void on_commit(", "static int superseded("))
+            "static void on_commit(", "static int64_t inner_commit_period(", "static int superseded("))
         apply = block(source, "static void apply(")
         start = apply.index("    pthread_mutex_lock(&g_pace);")
         end = apply.index("    if (ticket) g_on_commit", start)

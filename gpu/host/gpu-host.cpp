@@ -5529,7 +5529,11 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
-  MemWarm warm_{say};
+  MemWarm warm_{say, [] {
+    MemWarm::Policy p;
+    p.adaptive_resume = cd_page && getenv("O3_MEASURE") != nullptr;
+    return p;
+  }()};
   const int placement_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   PeerWatcher peers_;
 };
