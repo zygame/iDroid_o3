@@ -862,7 +862,12 @@ final class Gpu {
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable);
-        if (compute && device.ios() && supportsRenderBoxGpu(a)) return;
+        if (compute && device.ios() && supportsRenderBoxGpu(a)) {
+            // O3 1536: backdrop_capture_compute_tile_lph fails translation (Format).
+            // Keep the render path for backdrop capture, independent of image compression.
+            Collections.addAll(o, "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+            return;
+        }
         Collections.addAll(o,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
