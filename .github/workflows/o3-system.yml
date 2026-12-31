@@ -1,0 +1,37 @@
+name: O3 System 1536
+on:
+  push:
+    branches: [perf/o3-1536-system]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: SDK
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;29.0.14206865"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v6
+        id: runtime
+        with:
+          path: build/gpu/dist
+          key: o3-system-v1-${{ hashFiles('gpu/sources.lock','gpu/patches/metal2vulkan/**','gpu/patches/reims-vgpu/**','scripts/build-gpu.sh','gpu/env.sh') }}
+      - name: Build Metal runtime
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android)
+          scripts/build-gpu.sh lib
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+      - uses: actions/cache/save@v6
+        if: steps.runtime.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.runtime.outputs.cache-primary-key }}

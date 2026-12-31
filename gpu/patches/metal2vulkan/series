@@ -115,3 +115,4 @@ Runtime-keep-hot-cache-filesystem-tests-in-the-test-.patch
 Runtime-compare-the-32-MiB-private-pool-on-O3-with-h.patch
 Runtime-reuse-retired-large-images-during-allocator-.patch
 Runtime-hold-freed-large-image-blocks-briefly-for-re.patch
+Runtime-allow-opting-out-of-O3-color-compression-on-.patch
