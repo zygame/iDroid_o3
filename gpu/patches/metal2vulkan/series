@@ -120,3 +120,4 @@ Runtime-no-lookup-waits-while-the-store-removes-a-to.patch
 Runtime-defer-alternate-pass-compilation-on-O3-stock.patch
 Runtime-double-resident-cache-entry-limits-on-fast-O.patch
 Runtime-adapt-steelbrain-metal2vulkan-895fec3e-for-A.patch
+Runtime-scale-loose-large-image-reuse-bounds-with-de.patch
