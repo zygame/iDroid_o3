@@ -315,7 +315,7 @@ class FrameHint {
     if (unsupported_ || threads_at_ < 0 || (!session_ && !guest_session_) || (kind != 1 && kind != 2))
       return;
     const int64_t now = seams_.now();
-    const int64_t cooldown = (kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs;
+    const int64_t cooldown = ((kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs) / (fast_ ? 2 : 1);
     int64_t& last = (kind == 1) ? last_press_boost_at_ : last_tap_boost_at_;
     if (last >= 0 && now >= last && now - last < cooldown) return;
     last = now;
@@ -347,7 +347,8 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
-    const int64_t effective_target = (period_ns * 3) / 4;
+    // Reserve 40% for composition and scheduling in the O3 foreground profile.
+    const int64_t effective_target = (period_ns * 3) / (fast_ ? 5 : 4);
     // Record the panel-derived target before session creation so APerformanceHint_createSession
     // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
     // on Android PowerHAL implementations that anchor session target on create.
@@ -514,6 +515,7 @@ class FrameHint {
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
+  const bool fast_ = getenv("O3_FAST") != nullptr;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr int64_t kLaunchBoostCooldownNs = 100000000;

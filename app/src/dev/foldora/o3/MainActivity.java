@@ -143,7 +143,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPowerState() {
-        powerSave = powerManager != null && powerManager.isPowerSaveMode();
+        powerSave = !Gpu.fast(this) && powerManager != null && powerManager.isPowerSaveMode();
         thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
     }
 
@@ -218,6 +218,10 @@ public class MainActivity extends Activity {
         lastRefreshModeHz = modeHz;
         lastRefreshLiveHz = liveHz;
         lastRefreshCapped = capped;
+        if (!unchanged && Gpu.o3())
+            android.util.Log.i("iDroidDisplay", "O3 fast=" + Gpu.fast(this) + " modeHz=" + modeHz
+                    + " panelHz=" + reportedHz + " effectiveHz=" + liveHz + " observedHz=" + observedHz
+                    + " thermal=" + thermalStatus + " capped=" + capped);
         DisplayLink.displayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
@@ -1955,7 +1959,7 @@ public class MainActivity extends Activity {
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
-            powerSave = powerManager != null && powerManager.isPowerSaveMode();
+            powerSave = !Gpu.fast(MainActivity.this) && powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
         }
     };

@@ -500,6 +500,16 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        for (boolean fast : new boolean[]{false, true}) {
+            for (boolean reduced : new boolean[]{false, true}) {
+                Gpu.Attempt a = new Gpu.Attempt(Gpu.Driver.SYSTEM, reduced, false, Gpu.Probe.YES);
+                List<String> argsList = new java.util.ArrayList<>();
+                Gpu.addRenderingEnvironment(argsList, Device.DUO, a, fast);
+                if (argsList.contains("CA_DISABLE_COMPUTE_BLUR=1") != (!fast || reduced)
+                        || !argsList.contains("CA_VIBRANT_CLAMP_LIMIT=1"))
+                    throw new AssertionError("O3 compute selection");
+            }
+        }
         checkDriverPolicy();
         checkProbeMessages();
         checkAttempts();

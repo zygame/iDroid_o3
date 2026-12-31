@@ -2127,6 +2127,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Whether battery saver is on now. */
     private boolean saverOnNow() {
+        if (Gpu.fast(getContext())) return false;
         PowerManager pm = getContext().getSystemService(PowerManager.class);
         return pm != null && pm.isPowerSaveMode();
     }

@@ -4930,6 +4930,8 @@ class Host {
       }
     }
     const uint64_t notified = entering ? record_now_ns() : 0;
+    const auto reply_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
     const CopyState state = pending->second.state;
     if (rebuilding || state == CopyState::kPending)
       cd_panel("drawWait", swap, drawn_ms, state == CopyState::kDrawn, notified - posted);
@@ -4967,6 +4969,26 @@ class Host {
     // Placement also needs the measured work when performance hints are disabled.
     const uint64_t now = since_ns ? record_now_ns() : 0;
     const int64_t actual_ns = now > since_ns ? static_cast<int64_t>(now - since_ns) : 0;
+    // CPU wall times, including scheduling. These are not Vulkan timestamps.
+    if (actual_ns > 0 && period_ns && getenv("O3_MEASURE")) {
+      struct Sample {
+        unsigned frames = 0, missed = 0, late = 0;
+        long long total = 0, wait = 0, worst = 0;
+      };
+      static thread_local Sample block;
+      ++block.frames;
+      if (!drawn) ++block.missed;
+      if (static_cast<uint64_t>(actual_ns) > period_ns) ++block.late;
+      block.total += actual_ns / 1000;
+      block.wait += reply_us;
+      block.worst = std::max(block.worst, static_cast<long long>(actual_ns / 1000));
+      if (block.frames == 120) {
+        say("O3 fast=%d presents=120 swap_us=%lld reply_us=%lld worst_us=%lld over_period=%u no_draw=%u",
+            getenv("O3_FAST") != nullptr, block.total / 120, block.wait / 120, block.worst,
+            block.late, block.missed);
+        block = {};
+      }
+    }
     if (perf_.refresh_due(actual_ns)) {
       if (placement_fd_ < 0) {
         apply_placement();

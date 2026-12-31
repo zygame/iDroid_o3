@@ -343,7 +343,9 @@ class GpuPerf {
         if (is_compile_thread(t.comm)) {
           auto it = background_.find(t.tid);
           if (it != background_.end() && it->second == t.comm) continue;
-          if (seams_.set_nice(t.tid, kCompileNice) == 0) {
+          // Keep on-demand compiles below UI priority. Fall back if the OS refuses.
+          if ((getenv("O3_FAST") && seams_.set_nice(t.tid, -2) == 0) ||
+              seams_.set_nice(t.tid, kCompileNice) == 0) {
             background_[t.tid] = t.comm;
             bg_refused_.erase(t.tid);
           } else {

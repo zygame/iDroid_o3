@@ -84,6 +84,7 @@ for dex in "$O"/dex/classes*.dex; do
   fi
 done
 (cd "$O/dex" && zip -q -j ../base.apk classes*.dex)
+if [ "${O3_SHELL_ONLY:-0}" = 1 ]; then exit 0; fi
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # The display link's two native pieces: the app's library and the relay a host of another user

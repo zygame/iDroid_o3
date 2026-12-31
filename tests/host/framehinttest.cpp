@@ -2720,6 +2720,19 @@ void test_notify_workload_failure_logged_once() {
 }
 
 int main() {
+  {
+    setenv("O3_FAST", "1", 1);
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests[500] = "App";
+    FrameHint hint(seam_say, test_seams(), &fake);
+    unsetenv("O3_FAST");
+    hint.add_guest(500);
+    hint.report(4000000, 8333333);
+    check(fake.made_targets == std::vector<int64_t>({4999999, 4999999}),
+          "O3 starts host and guest sessions at 60% of a refresh");
+  }
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();
