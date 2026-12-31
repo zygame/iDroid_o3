@@ -74,6 +74,7 @@ jobs:
           apk=out/iDroid-1536-System.apk
           "$BT/apksigner" sign --ks "$RUNNER_TEMP/test.ks" --ks-pass pass:android --key-pass pass:android --out "$apk" aligned.apk
           grep -aFq "O3 R3 single_form_requests=" libreims_vgpu.so
+          grep -aFq "O3 R3 hot_translations=" libreims_vgpu.so
           "$BT/apksigner" verify --print-certs "$apk" > signed.txt
           "$BT/apksigner" verify --print-certs ../../original.apk > original.txt
           diff <(grep 'certificate SHA-256' original.txt) <(grep 'certificate SHA-256' signed.txt)
