@@ -173,3 +173,17 @@ operations (G2) do not change; its framing and memory do (G12).
 `gpu/tests` and `scripts/test-gpu.sh` are the checks today and run on an Android device.
 **Planned:** the tests that draw and read back (`metalfetch` and the regression set) run
 against any translator, so that a new one is judged by the same pictures.
+
+### O3 optional frame pacing experiments
+
+Both ikernel flags default to off. For Duo place each flag on its own line in
+`files/duo/ikernel.args` and restart. Remove the lines and restart to restore the default.
+
+- `--bound-swaps` lets two evented pictures per display remain outstanding through the
+  caller's ticket. On a stable panel shown by the GPU host, a third waits for worker
+  progress for at most one second. Completion here means the display worker finished
+  processing the swap. It does not prove a physical presentation. Blanks and eventless
+  swaps do not take tickets. A later producer cannot extend the wait.
+- `--split-deadlines` evaluates CPU submission and GPU readiness separately when a
+  presentation target is used. Untimed commits bypass that calculation. Compare on
+  the same timed mode with each flag alone before combining them.

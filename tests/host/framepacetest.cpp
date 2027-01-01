@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "../../kernel/frame_pace.h"
+#include "../../kernel/swap_window.h"
 #include "../../kernel/frame_phase.h"
 #include "../../kernel/gpu_link.h"
 
@@ -58,6 +59,19 @@ using Stream = TestStream<FramePace>;
 }  // namespace
 
 int main() {
+  {
+    idroid::SwapWindow inner, cover;
+    const auto first = inner.issue(), second = inner.issue(), third = inner.issue();
+    check(!inner.full_through(second) && inner.full_through(third), "only the third evented swap waits");
+    check(!cover.full_through(cover.issue()), "a different panel has its own capacity");
+    const auto fourth = inner.issue();
+    inner.finish(first);
+    check(!inner.full_through(third) && inner.full_through(fourth), "later producers cannot prolong a wait");
+    inner.finish(second);
+    check(!inner.full_through(fourth) && !inner.full_through(first), "retired tickets never underflow");
+    inner = {};
+    check(inner.issue() == 1, "a new display worker starts with an empty window");
+  }
   // Keep the 1537 deadline and recovery checks on the default path.
   for (const auto p : {k60, k120}) {
     TestStream<idroid::FramePace> s(p);

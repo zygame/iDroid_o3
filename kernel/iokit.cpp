@@ -42,6 +42,7 @@
 #include "commpage.h"
 #include "device_id.h"
 #include "frame_pace.h"
+#include "swap_window.h"
 #include "frame_phase.h"
 #include "gen/island_phones.inc"
 #include "gpu.h"
@@ -76,6 +77,7 @@ int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
 bool g_split_deadlines = false;
+bool g_bound_swaps = false;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
@@ -3004,6 +3006,7 @@ struct SwapLayer {
   bool presentable = false;  // valid_picture_layout() held when the layer was pinned
 };
 struct Swap {
+  uint64_t ticket = 0;  // zero for blanks, eventless pictures and the default policy
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapLayer> layers;  // bottom first
@@ -3371,6 +3374,21 @@ Composer g_composer;
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
+SwapWindow g_windows[kDisplays];
+
+// The worker has early exits for stale and superseded pictures. All must
+// release the producer after handling the picture's events, even on error.
+struct FinishSwap {
+  const Swap& swap;
+  ~FinishSwap() {
+    if (!swap.ticket) return;
+    {
+      std::lock_guard<std::mutex> hold(g_swaps_lock);
+      g_windows[swap.display].finish(swap.ticket);
+    }
+    g_swaps_changed.notify_all();
+  }
+};
 int g_swaps_pid = 0;  // the process whose thread shows them
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
@@ -3514,6 +3532,7 @@ void* show_swaps(void*) {
           !g_swaps.front().blank && !is_eventless_swap(g_swaps.front()) &&
           swap_replaces_frame(g_swaps.front());
     }
+    FinishSwap finish{swap};
     std::vector<SwapEvent>& shown = on_glass[swap.display];
     if (swap.blank) {
       // The display is off: the GPU's host shows its surface no longer where it was the one
@@ -3679,7 +3698,7 @@ void swaps_blank(int display) {
       pushed = true;
     }
   }
-  if (pushed) g_swaps_changed.notify_one();
+  if (pushed) g_swaps_changed.notify_all();
   release_swaps(dropped);
 }
 
@@ -3753,6 +3772,7 @@ void swap_end(Swap swap) {
       return;
     }
     g_swaps.clear();
+    for (auto& w : g_windows) w = {};
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
@@ -3822,6 +3842,12 @@ void swap_end(Swap swap) {
     }
   }
   g_displays->queued[swap.display].fetch_add(1, std::memory_order_relaxed);
+  const int display = swap.display;
+  if (g_bound_swaps && !swap.blank && !is_eventless_swap(swap))
+    swap.ticket = g_windows[display].issue();
+  const uint64_t ticket = swap.ticket;
+  const bool wait = ticket && g_windows[display].full_through(ticket) &&
+                    g_front_on_host.load() && stable_panel(display);
   g_swaps.push_back(std::move(swap));
   const auto& queued = g_swaps.back();
   if (cd_page && queued.display == 1 && queued.presentable && queued.surface)
@@ -3829,6 +3855,15 @@ void swap_end(Swap swap) {
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
+  if (wait) {
+    hold.lock();
+    const bool ready = g_swaps_changed.wait_for(hold, std::chrono::milliseconds(kSwapWaitMs), [&] {
+      return !g_windows[display].full_through(ticket) || !g_front_on_host.load() || !stable_panel(display);
+    });
+    hold.unlock();
+    if (!ready && log_on(Log::kFrames))
+      logf("frame window: timeout display %d ticket %llu", display, (unsigned long long)ticket);
+  }
 }
 
 extern std::mutex g_hid_lock;  // (input, below)
@@ -3931,6 +3966,7 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
+  for (auto& w : g_windows) w = {};
   g_swaps_pid = 0;
   new (&g_cursor_image) CursorImage();
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)

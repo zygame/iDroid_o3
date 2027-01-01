@@ -34,6 +34,7 @@ extern int g_glass_lead_us;
 // the swap asks for (kernel/frame_pace.h).
 extern bool g_frame_pace;
 extern bool g_split_deadlines;
+extern bool g_bound_swaps;
 extern bool g_adaptive_phase;
 // --dynamic-island: the phone's device tree says it has a Dynamic Island (MobileGestalt's
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
