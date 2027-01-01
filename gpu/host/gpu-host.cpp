@@ -1176,6 +1176,13 @@ class Host {
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
+    uint64_t raised = 0;
+    {
+      std::lock_guard<std::mutex> irq(irq_lock_);
+      raised = raised_;
+    }
+    // Keep each lock scoped independently: post_present() and surface_block() take
+    // present_lock_ / surface_lock_ before post_lock_ and lock_.
     {
       std::lock_guard<std::mutex> hold(lock_);
       say("display: context %u, queue %#llx, %zu event ports", display_context_,
@@ -1185,16 +1192,15 @@ class Host {
           say("  event port %llu:%s display event %#llx value %llu", (unsigned long long)name,
               e.exported ? "" : " not exported,", (unsigned long long)e.display_obj,
               (unsigned long long)e.value);
+      say("control ring: posted %llu taken by the host %llu (idle %u); answers %llu taken %llu (armed %u); raised %llu",
+          (unsigned long long)load64(ring0_submit() + kProducer), (unsigned long long)load64(ring0_submit() + kConsumer),
+          load32(ring0_submit() + kConsumerIdle), (unsigned long long)load64(ring0_complete() + kProducer),
+          (unsigned long long)load64(ring0_complete() + kConsumer), load32(ring0_complete() + kArmed),
+          (unsigned long long)raised);
+      for (const auto& [seqno, w] : waiters_)
+        say("  control message %llu (type %u) waits for its answer (type %u)", (unsigned long long)seqno,
+            w.sent_type, w.type);
     }
-    std::lock_guard<std::mutex> hold(lock_);
-    say("control ring: posted %llu taken by the host %llu (idle %u); answers %llu taken %llu (armed %u); raised %llu",
-        (unsigned long long)load64(ring0_submit() + kProducer), (unsigned long long)load64(ring0_submit() + kConsumer),
-        load32(ring0_submit() + kConsumerIdle), (unsigned long long)load64(ring0_complete() + kProducer),
-        (unsigned long long)load64(ring0_complete() + kConsumer), load32(ring0_complete() + kArmed),
-        (unsigned long long)raised_);
-    for (const auto& [seqno, w] : waiters_)
-      say("  control message %llu (type %u) waits for its answer (type %u)", (unsigned long long)seqno,
-          w.sent_type, w.type);
     {
       std::lock_guard<std::mutex> presents(present_lock_);
       for (const auto& [seqno, surface] : presents_)
@@ -1223,6 +1229,7 @@ class Host {
       say("pool: %zu pieces (%llu MiB mapped of %llu MiB range)", pool_pieces_.size(),
           (unsigned long long)(total_pool >> 20), (unsigned long long)(pool_len_ >> 20));
     }
+    std::lock_guard<std::mutex> hold(lock_);
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
           c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls,
@@ -4322,6 +4329,7 @@ class Host {
     }
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
+    const uint64_t size = b.size;
     const uint32_t context = c.context;
     b.last_context = context;
     if (allow_defer && surface_worker_.joinable() && !b.unheld) {
@@ -4329,7 +4337,7 @@ class Host {
       unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
       unshare.context = context;
       unshare.offset = offset;
-      unshare.size = b.size;
+      unshare.size = size;
       post(bytes_of(unshare));
       store32(region_ + offset + kSurfaceClientsAt, 0);
       const auto now = std::chrono::steady_clock::now();
@@ -4338,7 +4346,7 @@ class Host {
       auto evict = collect_idle_evictions_locked(kMaxIdlePresentedBlocks, kMaxIdlePresentedBytes, now, true);
       hold.unlock();
       if (!evict.empty()) {
-        enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/true);
+        enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/false);
       } else if (prev_idle == 0 || prev_short == 0) {
         std::lock_guard<std::mutex> client_lock(lock_);
         surface_returns_changed_.notify_one();
@@ -4353,10 +4361,12 @@ class Host {
       // keeps `b` alive and serialized against re-open, lock, and close_context().
       hold.unlock();
       bool queued = false;
+      bool client_closed = false;
       {
         std::lock_guard<std::mutex> blocks(blocks_lock_);
         std::lock_guard<std::mutex> client_lock(lock_);
-        if (!c.closed && surface_returns_.size() < kMaxSurfaceReturns) {
+        client_closed = c.closed.load();
+        if (!client_closed && surface_returns_.size() < kMaxSurfaceReturns) {
           const uint64_t seqno = ++surface_return_seqno_;
           pending_surface_blocks_.push_back({&c, seqno, offset, kSurfaceTaken});
           ++c.calls;  // Pin this context through the async release, including across detach().
@@ -4365,6 +4375,35 @@ class Host {
         }
       }
       if (queued) {
+        surface_returns_changed_.notify_one();
+        return;
+      }
+      if (!client_closed) {
+        // Queue is full while the client is still live: never block selector 8 (called from
+        // RgfxCompletionThread on a pooled connection) synchronously on surface_release() /
+        // RGFX_EVT_COMPLETE, which stalls completion handling and can deadlock against pending
+        // work. Unshare and park as idle so gpu-surf-rel drains it as soon as space frees up.
+        hold.lock();
+        auto it = surfaces_.find(surface);
+        if (it == surfaces_.end() || it->second.offset != offset || !it->second.releasing) {
+          hold.unlock();
+          return;
+        }
+        RgfxBlockGrant unshare = {};
+        unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
+        unshare.context = context;
+        unshare.offset = offset;
+        unshare.size = size;
+        post(bytes_of(unshare));
+        store32(region_ + offset + kSurfaceClientsAt, 0);
+        it->second.releasing = false;
+        enter_idle_locked(it->second, std::chrono::steady_clock::now());
+        hold.unlock();
+        surface_changed_.notify_all();
+        {
+          std::lock_guard<std::mutex> client_lock(lock_);
+          idle_evict_pending_.store(true, std::memory_order_release);
+        }
         surface_returns_changed_.notify_one();
         return;
       }
