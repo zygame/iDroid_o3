@@ -16,6 +16,7 @@ Verified: the four commits together on lavapipe: the runtime's whole suite with 
 layer, 2,543 passed, 16 skipped (211076); clippy of the crate under m2v_cpu_icd (211018).
 
 (cherry picked from commit c24964d8c7459d41328012d5518c6d9ebc89aa23)
+Upstream-Status: Pending
 Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/cache.rs | 6 +++++-

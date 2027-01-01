@@ -34,7 +34,14 @@ PREAMBLE = r"""
 using idroid::SurfaceWrites;
 #define VERBOSE(...) ((void)0)
 constexpr unsigned RGFX_CONTEXT_OBJ_ID_SHIFT = 8;
-struct Client { unsigned context = 1; uint64_t id = 7; std::atomic<bool> closed{false}; };
+constexpr bool cd_page = true;
+uint64_t record_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void cd_trace(const char*, uint32_t, uint64_t, uint64_t, uint64_t) {}
+void cd_panel(const char*, uint32_t, uint64_t, uint64_t, uint64_t) {}
+struct Client { bool is_backboard = false; unsigned context = 1; uint64_t id = 7; std::atomic<bool> closed{false}; };
 struct TrackedMutex {
   std::mutex mutex;
   bool held = false;

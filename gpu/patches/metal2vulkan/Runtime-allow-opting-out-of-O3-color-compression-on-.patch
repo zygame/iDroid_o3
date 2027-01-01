@@ -6,6 +6,7 @@ Subject: [PATCH] Runtime: allow opting out of O3 color compression on the
 
 Restore the exact tiann/iDroid #4580 workaround only when the O3 compatibility switch is enabled.
 
+Upstream-Status: Pending
 Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/driver_bugs.rs | 12 +++++++++++-

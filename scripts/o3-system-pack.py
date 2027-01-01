@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Keep the verified 1536 guest, kernel, drivers and helpers except the panel and GPU runtime."""
 from pathlib import Path
 from zipfile import ZipFile

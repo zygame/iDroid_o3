@@ -5,6 +5,7 @@ Subject: [PATCH] Runtime: defer alternate pass compilation on O3 stock G2
 
 Adapt the lazy form idea of steelbrain/metal2vulkan PR 164 to the existing cells. Keep mesh and indirect eager.
 
+Upstream-Status: Pending
 Signed-off-by: Zhao Ying <zygame@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs | 10 ++++++++++
