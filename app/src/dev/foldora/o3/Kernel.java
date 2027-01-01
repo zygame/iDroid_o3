@@ -173,7 +173,7 @@ final class Kernel {
         boolean hadArgs = !extra.isEmpty();
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra, device == Device.PHONE);
         // On Duo, the CarPlay opt-in alone is compatible with normal display and camera setup.
-        boolean customArgs = device == Device.DUO ? !extra.isEmpty() : hadArgs;
+        boolean customArgs = device == Device.DUO ? BootStats.customDuoArgs(extra) : hadArgs;
         if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);

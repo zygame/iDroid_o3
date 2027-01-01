@@ -90,6 +90,10 @@ public class BootStatsTest {
                 java.util.Arrays.asList("--panel", "1920x1080@160"));
         if (!Boolean.FALSE.equals(BootStats.macPanelPortrait(portraitBoot)))
             throw new AssertionError("effective panel override wins over portrait preference");
+        if (BootStats.customDuoArgs(java.util.Collections.emptyList())
+                || BootStats.customDuoArgs(java.util.Arrays.asList("--bound-swaps", "--split-deadlines"))
+                || !BootStats.customDuoArgs(java.util.Arrays.asList("--bound-swaps", "--panel")))
+            throw new AssertionError("Duo pacing switches must preserve cadence sampling");
         slowBoot();
         carPlay(BootStats.CarPlayMode.DISPLAY, "", "");
         carPlay(false, BootStats.CarPlayMode.OFF, "", "");

@@ -3856,11 +3856,13 @@ void swap_end(Swap swap) {
   g_swaps_changed.notify_all();
   release_swaps(dropped);
   if (wait) {
+    const auto started = frames_now_ns();
     hold.lock();
     const bool ready = g_swaps_changed.wait_for(hold, std::chrono::milliseconds(kSwapWaitMs), [&] {
       return !g_windows[display].full_through(ticket) || !g_front_on_host.load() || !stable_panel(display);
     });
     hold.unlock();
+    if (cd_page) cd_trace("winWait", display, ticket, frames_now_ns() - started, ready);
     if (!ready && log_on(Log::kFrames))
       logf("frame window: timeout display %d ticket %llu", display, (unsigned long long)ticket);
   }
