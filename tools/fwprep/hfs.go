@@ -525,17 +525,13 @@ func hfsWalkLeaves(t *hfsFork, fn func(key, data []byte) error) error {
 // HFS+ dates: seconds since 1904 (UTC).
 func hfsTime(t uint32) time.Time { return time.Unix(int64(t)-2082844800, 0) }
 
-func hfsUTF16(b []byte) string {
+func hfsName(b []byte) string {
 	u := make([]uint16, len(b)/2)
 	for i := range u {
 		u[i] = binary.BigEndian.Uint16(b[2*i:])
 	}
-	return string(utf16.Decode(u))
-}
-
-func hfsName(b []byte) string {
 	// A "/" in a Finder name is ":" in a path (and the other way around).
-	return strings.ReplaceAll(hfsUTF16(b), "/", ":")
+	return strings.ReplaceAll(string(utf16.Decode(u)), "/", ":")
 }
 
 type hfsEntry struct {
@@ -585,8 +581,7 @@ func (v *hfsVolume) readAttributes() (map[uint32][]*hfsAttr, error) {
 		if 14+2*n > len(key) {
 			return nil
 		}
-		// HFS+ attribute names are stored verbatim; "/" <-> ":" applies only to catalog names.
-		name := hfsUTF16(key[14 : 14+2*n])
+		name := hfsName(key[14 : 14+2*n])
 		switch be.Uint32(data) {
 		case 0x10: // kHFSPlusAttrInlineData: reserved[2], size, data
 			if len(data) < 16 {
@@ -1092,7 +1087,7 @@ func (u *hfsUnpack) finish(e *hfsEntry, path string) error {
 			continue
 		}
 		if v, err := a.attrValue(); err == nil {
-			u.setAttr(path, a.name, v)
+			u.setAttr(path, strings.ReplaceAll(a.name, ":", "/"), v)
 		}
 	}
 	if !folder && !compressed && len(e.rsrc) == 80 {
@@ -1293,7 +1288,11 @@ func (v *appHFSVolume) readCatalog(cat *hfsFork) error {
 				return errHFS
 			}
 			ids[id] = true
-			item := apfs.Entry{ID: uint64(id), Name: hfsName(rec[8 : 8+chars*2]), Type: uint16(types.DT_DIR)}
+			units := make([]uint16, chars)
+			for j := range units {
+				units[j] = be.Uint16(rec[8+2*j:])
+			}
+			item := apfs.Entry{ID: uint64(id), Name: string(utf16.Decode(units)), Type: uint16(types.DT_DIR)}
 			if kind == 2 {
 				// The high nibble of fileMode uses BSD's directory entry types.
 				item.Type = be.Uint16(entry[42:]) >> 12

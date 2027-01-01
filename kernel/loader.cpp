@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
-#include "loaderbounds.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -1568,10 +1567,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
-    // LC_UUID (mach-o/loader.h): the selected slice's uuid_command is a
-    // load_command followed by 16 opaque bytes, independent of the slide.
-    if (cmd == 0x1b && size == 8 + sizeof out->uuid)
-      memcpy(out->uuid, cmds + off + 8, sizeof out->uuid);
     if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
       uint32_t at = 0, len = 0;
       if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
@@ -1680,7 +1675,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
         uint64_t mapped = 0;
         if (filesize) {
-          if (!segment_in_file(fileoff, filesize, limit)) { close(fd); return 8; }
+          if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,

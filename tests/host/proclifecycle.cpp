@@ -48,7 +48,6 @@ bool test_signal_pending;
 bool guest_sigchld_autoreap() { return test_autoreap; }
 bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
 bool guest_signal_is_caught(int) { return false; }
-bool guest_signal_for_host(int) { return false; }
 namespace iokit {
 std::atomic<int32_t> last_released;
 void release_process(int32_t pid) { last_released = pid; }
@@ -71,7 +70,6 @@ void note_region(uint64_t, uint64_t) { fatal("unexpected memory region"); }
 // The dyld test calls task_info directly and never queries audit or VM statistics.
 namespace trap {
 AuditIdentity audit_identity_of_pid(int32_t) { fatal("unexpected audit query"); }
-uint32_t received_persona(uint32_t sent) { return sent; }
 void task_counters(int, uint8_t (&)[96], bool) { fatal("unexpected task statistics"); }
 }
 namespace vm { uint64_t mapped_bytes() { fatal("unexpected VM query"); } }
@@ -1720,28 +1718,6 @@ void q1_stray_waitid_errors() {
 }
 }  // namespace
 
-// A thread that waits for the end of its process keeps its signals blocked: a SIGTERM that comes
-// meanwhile does not take the place of the exit status.
-void parked_mask() {
-  const pid_t pid = fork();
-  if (pid == 0) {
-    sigset_t term;
-    sigemptyset(&term);
-    sigaddset(&term, SIGTERM);
-    pthread_sigmask(SIG_BLOCK, &term, nullptr);
-    p::g_ending.store(gettid());
-    pthread_t t;
-    pthread_create(&t, nullptr, [](void*) -> void* { p::stay_if_ending(); return nullptr; }, nullptr);
-    usleep(200000);
-    kill(getpid(), SIGTERM);
-    usleep(100000);
-    _exit(57);
-  }
-  int status = 0;
-  check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 57,
-        "a parked thread keeps its signals blocked");
-}
-
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   alarm(30);
@@ -1762,7 +1738,6 @@ int main(int argc, char** argv) {
     puts("ok blocking wildcard and specific waits across publication");
   }
   if (!strcmp(group, "all") || !strcmp(group, "exit")) {
-    parked_mask();
     initial_exit(Interrupted::Neither);
     initial_exit(Interrupted::Parent);
     initial_exit(Interrupted::Child);

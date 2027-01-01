@@ -31,12 +31,10 @@ def records(path):
         return None
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
-        for number, line in enumerate(f, 1):
+        for line in f:
             line = line.rstrip("\n")
             if line:
-                key, separator, value = line.partition(": ")
-                if not separator or not key.strip():
-                    raise ValueError(f"{path}:{number}: expected 'key: value', got {line!r}")
+                key, _, value = line.partition(": ")
                 out.append((key, value))
     return out
 
@@ -110,7 +108,7 @@ def main():
         path = ap.parse_args().check_record
         try:
             error = record_error(records(path))
-        except (OSError, ValueError) as e:
+        except OSError as e:
             sys.exit(str(e))
         if error:
             sys.exit(f"{path} {error}")
@@ -125,11 +123,8 @@ def main():
     listed = deviations(args.deviations) if args.deviations else {}
     failed = False
     for test in args.tests:
-        try:
-            wrong, used = compare(test, records(os.path.join(args.expected_dir, test + ".txt")),
-                                  records(os.path.join(args.got_dir, test + ".txt")), listed.get(test, {}))
-        except ValueError as e:
-            wrong, used = [str(e)], []
+        wrong, used = compare(test, records(os.path.join(args.expected_dir, test + ".txt")),
+                              records(os.path.join(args.got_dir, test + ".txt")), listed.get(test, {}))
         print(f"{'FAILED ' if wrong else 'ok     '} abi {test}" + (f"  ({len(used)} listed deviations)" if used and not wrong else ""))
         for line in wrong:
             print(f"    {line}")

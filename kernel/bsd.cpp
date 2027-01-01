@@ -494,12 +494,8 @@ Sys open_camera(int flags, uint8_t stream) {
 }
 
 Sys open_camera_zoom(int flags) {
-  // The system Camera itself, not any executable whose path ends the same way: an app can
-  // create a directory of that shape inside a bundle it can write and reach the zoom stream
-  // from there. An installed app's bundle lives under
-  // /private/var/containers/Bundle/Application/<UUID>/, so the system path is the whole check.
   bool allowed = !strcmp(g_exe_path, "/usr/libexec/cameracaptured") ||
-                 !strcmp(g_exe_path, "/Applications/Camera.app/Camera");
+                 std::string_view(g_exe_path).ends_with("/Camera.app/Camera");
   if (!allowed || (flags & O_ACCMODE) == O_RDONLY) return Sys::fail(d::EACCES_);
   return open_bridge(flags, "camera.sock", 10);
 }
@@ -1897,11 +1893,6 @@ Sys do_fcntl(const uint64_t* a) {
       const bool on = static_cast<int>(arg) != 0;
       return host(fcntl(fd, F_SETFL, on ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    case 58: {  // F_CHECK_OPENEVT: report opens of this file to the Mac's AV hooks, which do not exist
-      struct stat st;  // here. The answer is the mark it had: none.
-      if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
-      return fd_of_a_file(fd, st) ? Sys::ok() : Sys::fail(d::EBADF_);
-    }
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     case 67: {
       int copy;
@@ -2037,28 +2028,25 @@ Sys do_fcntl(const uint64_t* a) {
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
     case 101: { // F_SPECULATIVE_READ
-      // Hints about a file's own reading and writing: of a file only. XNU answers EBADF
-      // for a descriptor that is not open and for one that is no file's (a pipe, a socket).
-      // Regular-file read/cache hints translate to posix_fadvise; sync barriers are no-ops.
+      // Hints about a file's own reading and writing: accepted and not acted on, but of a
+      // file only. XNU answers EBADF for a descriptor that is not open and for one that is
+      // no file's (a pipe, a socket).
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
       // The two that name a range to read ahead are EINVAL of a directory, which has none.
       if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
       if (S_ISREG(st.st_mode)) {
-        auto fadvise_willneed = [fd](uint64_t off, uint64_t n) {
-          (void)posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n),
-                              POSIX_FADV_WILLNEED);
-        };
         if (cmd == 44 && arg) {
           struct {
             int64_t ra_offset;
             int32_t ra_count;
           } ra{};
-          if (copy_in(&ra, arg, sizeof ra)) {
-            readahead::advise_file_willneed_chunked(
-                ra.ra_offset, ra.ra_count, static_cast<int64_t>(st.st_size),
-                readahead::kMaxGuestMadvWillneed, fadvise_willneed);
+          if (copy_in(&ra, arg, sizeof ra) && ra.ra_offset >= 0 && ra.ra_count > 0) {
+            const off_t count =
+                static_cast<off_t>(std::min<uint64_t>(static_cast<uint64_t>(ra.ra_count),
+                                                      readahead::kMaxGuestMadvWillneed));
+            (void)posix_fadvise(fd, static_cast<off_t>(ra.ra_offset), count, POSIX_FADV_WILLNEED);
           }
         } else if (cmd == 101 && arg) {
           struct {
@@ -2067,10 +2055,11 @@ Sys do_fcntl(const uint64_t* a) {
             int64_t fsr_offset;
             int64_t fsr_length;
           } sr{};
-          if (copy_in(&sr, arg, sizeof sr)) {
-            readahead::advise_file_willneed_chunked(
-                sr.fsr_offset, sr.fsr_length, static_cast<int64_t>(st.st_size),
-                readahead::kMaxGuestMadvWillneed, fadvise_willneed);
+          if (copy_in(&sr, arg, sizeof sr) && sr.fsr_offset >= 0 && sr.fsr_length > 0) {
+            const off_t count =
+                static_cast<off_t>(std::min<uint64_t>(static_cast<uint64_t>(sr.fsr_length),
+                                                      readahead::kMaxGuestMadvWillneed));
+            (void)posix_fadvise(fd, static_cast<off_t>(sr.fsr_offset), count, POSIX_FADV_WILLNEED);
           }
         } else if (cmd == 45) {
           (void)posix_fadvise(fd, 0, 0, arg ? POSIX_FADV_NORMAL : POSIX_FADV_RANDOM);
@@ -3265,39 +3254,9 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
-namespace {
-
-bool parse_uuid_36(const std::string& s, uint8_t out[16]) {
-  if (s.size() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
-  auto hex = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  };
-  size_t si = 0;
-  for (size_t i = 0; i < 16; ++i) {
-    if (s[si] == '-') ++si;
-    int hi = hex(s[si++]), lo = hex(s[si++]);
-    if (hi < 0 || lo < 0) return false;
-    out[i] = static_cast<uint8_t>((hi << 4) | lo);
-  }
-  return true;
-}
-
-bool resolve_apfs_volume_uuid(const char* bsd, uint8_t out[16]) {
-  if (!bsd || !bsd[0]) return false;
-  std::string uuid_str;
-  if (!iokit::apfs_volume(bsd, nullptr, &uuid_str)) return false;
-  return parse_uuid_36(uuid_str, out);
-}
-
-}  // namespace
-
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
-  set_volume_uuid_resolver(resolve_apfs_volume_uuid);
 }
 
 Sys set_fd_nosigpipe(int fd, bool on) {
@@ -3317,7 +3276,6 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  reset_volume_uuid_cache_after_fork();
   for (auto& s : g_ulock_stripes) {
     new (&s.lock) Lock();
     s.total.store(0, std::memory_order_relaxed);
@@ -3773,58 +3731,6 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
   return false;
 }
 
-// Darwin backpatches a file even when opened for append. Linux pwrite and
-// pwritev append instead. Never clear O_APPEND on a shared description, even
-// briefly: a concurrent write through a dup must still go to EOF.
-static ssize_t positioned_writev(int fd, const iovec* vec, int count, off_t offset) {
-  // pwritev2 assigns a special meaning to -1 (use and advance the cursor).
-  if (offset < 0) return pwritev(fd, vec, count, offset);
-  constexpr int no_append = 0x20;  // RWF_NOAPPEND, Linux uapi linux/fs.h
-  ssize_t n = syscall(SYS_pwritev2, fd, vec, count, offset, 0, no_append);
-  if (n >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS)) return n;
-
-  // Older Android kernels lack RWF_NOAPPEND. Only reopen writable regular
-  // files, in a private fd table so closing the temporary descriptor cannot
-  // release the guest's POSIX locks. Like map_reopened, keep the source stable.
-  Hold slot(fd_slot(fd));
-  int flags = fcntl(fd, F_GETFL);
-  struct stat st;
-  if (flags < 0 || !(flags & O_APPEND) || (flags & O_ACCMODE) == O_RDONLY ||
-      (flags & O_PATH) || fstat(fd, &st) || !S_ISREG(st.st_mode))
-    return pwritev(fd, vec, count, offset);
-
-  struct Request {
-    int source, mode;
-    const iovec* vec;
-    int count;
-    off_t offset;
-    ssize_t result;
-    char path[64];
-  } request{fd, O_WRONLY | (flags & (O_SYNC | O_DIRECT)), vec, count, offset, -1, {}};
-  path::format_proc_self_fd(request.path, sizeof request.path, fd);
-  auto run = [](void* arg) -> int {
-    auto& r = *static_cast<Request*>(arg);
-    close(r.source == 0 ? 1 : 0);
-    int tmp = open(r.path, r.mode | O_CLOEXEC);
-    if (tmp < 0) return errno;
-    r.result = pwritev(tmp, r.vec, r.count, r.offset);
-    return r.result < 0 ? errno : 0;
-  };
-  alignas(16) char stack[16384];
-  int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
-  if (pid < 0) return -1;
-  int status, waited;
-  do waited = proc::wait_helper(pid, &status); while (waited < 0 && errno == EINTR);
-  if (waited < 0) return -1;
-  if (request.result < 0) errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
-  return request.result;
-}
-
-static ssize_t positioned_write(int fd, void* buf, size_t len, off_t offset) {
-  const iovec vec{buf, len};
-  return positioned_writev(fd, &vec, 1, offset);
-}
-
 // Count successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers,
 // excluding pipes, Mach traffic and host-side bookkeeping. TCP packet counts are
 // estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
@@ -4050,7 +3956,6 @@ static bool takes_fd(int n) {
     case B_bind: case B_listen: case B_connect: case B_connect_nocancel:
     case B_accept: case B_accept_nocancel: case B_flock:
     case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
-    case B_freadlink:
     case B_close: case B_close_nocancel: case B_guarded_close_np:
     case B_guarded_write_np: case B_guarded_writev_np:
       return true;
@@ -4226,7 +4131,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pwrite: case B_pwrite_nocancel:
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(positioned_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
+      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel: {
       const int fd = static_cast<int>(a[0]);
       const off_t offset = static_cast<off_t>(a[3]);
@@ -4256,12 +4161,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      return transfer(a[0], true, host(positioned_writev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
+      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
     }
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_pwrite_np:
       if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(positioned_write(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
+      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
       int cnt = static_cast<int>(a[2]);
@@ -4714,8 +4619,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case B_freadlink:
-      return freadlink(static_cast<int>(a[0]), a[1], static_cast<size_t>(a[2]));
     case B_readlink: case B_readlinkat: {
       char hp[path::kMax];
       int e;
@@ -5361,25 +5264,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             }
           }
         }
-        if (args[2]) {
-          // sandbox_query_approval_policy_for_path passes SYSCALL_CHECK_POLICY (call 2) with
-          // bit 28 set in args[5], an output buffer in args[8], and an in/out length pointer in
-          // args[9]. Report no approval category (*len = 0) so libsystem_sandbox yields NULL
-          // instead of strdup("") (which makes QuickLookSupport deny Finder thumbnails/previews).
-          uint64_t ext[5] = {};  // args[5..9]: {flags, ..., approval_buf, &approval_len}
-          if (copy_in(ext, a[2] + 5 * sizeof(uint64_t), sizeof ext) &&
-              (ext[0] & sandbox::kSandboxCheckApprovalPolicyFlag) != 0 && ext[3] && ext[4]) {
-            uint64_t cap = 0;
-            if (copy_in(&cap, ext[4], sizeof cap) &&
-                sandbox::is_approval_policy_query(ext[0], ext[3], ext[4], cap) &&
-                vm::range_in_guest(ext[3], cap)) {
-              uint8_t nul = 0;
-              uint64_t zero = 0;
-              if (!copy_out(ext[3], &nul, sizeof nul) || !copy_out(ext[4], &zero, sizeof zero))
-                return Sys::fail(d::EFAULT_);
-            }
-          }
-        }
         if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
@@ -5618,10 +5502,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (voucher_err) return Sys::fail(voucher_err);
           return Sys::ok();
         }
-        case 0x4000: {  // WORKQ_ALLOW_SIGMASK: (signals)
-          const int err = threads::allow_worker_signals(static_cast<uint32_t>(a[1]));
-          return err ? Sys::fail(err) : Sys::ok();
-        }
         default:
           return Sys::ok();
       }
@@ -5735,7 +5615,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!copy_in(fsid_pair, a[0], sizeof fsid_pair) || !copy_in(&ino, a[1], sizeof ino))
         return Sys::fail(d::EFAULT_);
       const int32_t fsid = fsid_pair[0];
-      const int dflags = static_cast<int>(a[2]);
+      int dflags = static_cast<int>(a[2]);
+      // O_EVTONLY opens a descriptor to be told of changes to; only its number is used
+      // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
+      dflags &= ~d::O_EVTONLY_;
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
       const int lflags = d::open_flags_to_linux(dflags);
       // The descriptor is the call's result, and it is answered only if it is the file that was
@@ -5757,7 +5640,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
-        if (int e = path::resolve(guest, !(lflags & O_NOFOLLOW), host)) {
+        if (int e = path::resolve(guest, true, host)) {
           *err_out = e;
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
@@ -5787,10 +5670,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = false;
           return -1;
         }
-        // O_SYMLINK needs the resolved path: only a link (or a special
-        // file) needs O_PATH. A regular file or directory must be readable.
-        const int flags = d::open_flags_to_linux(dflags, host);
-        int fd = checked_write_open(host, flags & ~(O_CREAT | O_TRUNC), 0, created);
+        int fd = checked_write_open(host, lflags & ~(O_CREAT | O_TRUNC), 0, created);
         if (fd < 0) {
           const int e = errno;
           *err_out = d::err(e);
@@ -5922,7 +5802,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           copy_in,
           vm::range_in_guest,
           memobj::prepare_write,
-          proc::signal_self,
+          [](int dsig) {
+            int lsig = proc::darwin_signal_to_linux(dsig);
+            if (lsig <= 0) return;
+            proc::post_signal(proc::self_pid(), dsig);
+            if (!guest_signal_is_caught(dsig)) {
+              ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
+              return;
+            }
+            ::kill(getpid(), lsig);
+          },
           kLogFd,
       };
       if (bsd_aio::call(n, a, &r, kAioOps, c.th)) return r;

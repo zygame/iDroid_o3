@@ -15,7 +15,6 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/epoll.h>
@@ -191,22 +190,12 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   abort();
 }
-// This test exercises the socket calls, not the path policy itself (tests/host/sandboxtest.cpp
-// and owncontainertest.cpp do): it refuses the one name the test below binds to, so that a
-// Unix address is shown to reach the policy, and allows every other.
-namespace sandbox {
-bool host_path_denied(const char* path, bool) {
-  return path && strstr(path, "denied-by-policy") != nullptr;
-}
-}  // namespace sandbox
-
 namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
-size_t root_len() { return test_root.size(); }
-int resolve(const char* guest, bool, char* host_out, char* guest_out, const char*, bool) {
-  snprintf(host_out, kMax, "%s%s", test_root.c_str(), guest);
-  if (guest_out) snprintf(guest_out, kMax, "%s", guest);
+size_t root_len() { return 1; }
+int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
+  snprintf(host_out, kMax, "%s", guest);
   return 0;
 }
 }  // namespace path
@@ -1471,58 +1460,6 @@ static void necp_monitor() {
     check("NECP COPY_AGENT returns ENOENT while offline",
           copy_agent(first, dns_uuid, 2048, nullptr, nullptr).err == darwin::ENOENT_);
   }
-  {
-    // Loopback and listeners do not need Android's network (XNU's necp_is_loopback and
-    // necp_update_client_result). Parameters: TLVs of a type and a 32-bit length; an address
-    // is a prefix length and a Darwin sockaddr_in or sockaddr_in6, in 28 bytes either way.
-    auto address = [](uint8_t type, std::vector<uint8_t> ip) {
-      const bool six = ip.size() == 16;
-      std::vector<uint8_t> v(6 + 28);
-      v[0] = type, v[1] = uint8_t(v.size() - 5), v[6] = six ? 28 : 16, v[7] = six ? 30 : 2;
-      memcpy(&v[six ? 14 : 10], ip.data(), ip.size());
-      return v;
-    };
-    // The result's flags, and its interface index (0: none).
-    auto path = [](int fd, const std::vector<uint8_t>& params, uint32_t* index) {
-      memcpy(gmem + kData, params.data(), params.size());
-      *index = 0;
-      if (call(B_necp_client_action, {uint64_t(fd), 1, G(kAddr), 16, G(kData), params.size()}).err) return ~0u;
-      auto r = call(B_necp_client_action, {uint64_t(fd), 4, G(kAddr), 16, G(2048), 256});
-      uint32_t flags = ~0u, length;
-      for (size_t at = 0; !r.err && at + 5 <= r.v0; at += 5 + length) {
-        memcpy(&length, gmem + 2048 + at + 1, 4);
-        if (gmem[2048 + at] == 7) memcpy(&flags, gmem + 2048 + at + 5, 4);
-        if (gmem[2048 + at] == 5) memcpy(index, gmem + 2048 + at + 5, 4);
-      }
-      if (call(B_necp_client_action, {uint64_t(fd), 2, G(kAddr), 16, 0, 0}).err) return ~0u;
-      return flags;
-    };
-    std::vector<uint8_t> v6(16), mapped(16);
-    v6[15] = 1;
-    mapped[10] = mapped[11] = 0xff, mapped[12] = 127, mapped[15] = 1;
-    uint32_t index;
-    for (bool up : {false, true}) {
-      if (up && !publish_route(true)) check("NECP route for the loopback clients", false);
-      for (auto& ip : {std::vector<uint8_t>{127, 0, 0, 1}, v6, mapped})
-        check("NECP a loopback destination routes through lo0",
-              path(second, address(13, ip), &index) == 0x23 && index == 1);
-      check("NECP a loopback source routes through lo0",
-            path(second, address(12, {127, 0, 0, 1}), &index) == 0x23 && index == 1);
-      check("NECP lo0 by name", path(second, {9, 4, 0, 0, 0, 'l', 'o', '0', 0}, &index) == 0x23 && index == 1);
-      for (auto& ip : {std::vector<uint8_t>{10, 0, 0, 9}, {0, 0, 0, 0}})
-        check("NECP another destination follows the network",
-              path(second, address(13, ip), &index) == (up ? 0x100024u : 0u) && index == (up ? 4u : 0u));
-      check("NECP a listener needs no network", path(second, {250, 4, 0, 0, 0, 8, 0, 0, 0}, &index) ==
-            (up ? 0x100024u : 0x20u) && index == (up ? 4u : 0u));
-    }
-    route_addr = 0;
-    mock_time += 60 * commpage::kFrequency;
-    check("NECP offline again", publish_route(false));
-    trap::necp_route_tick();
-    while (readable(first)) consume(first, false);
-    while (readable(second)) consume(second, false);
-    memcpy(gmem + kData, params, sizeof params);
-  }
   check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
   check("NECP legacy record has a route but no transport", details(first, 0, 0x1400));
   uint8_t dns_uuid[16] = {};
@@ -2016,98 +1953,6 @@ static void socket_buffer_sizes() {
         phantom == 0);
 }
 
-// A connect that gets no answer fails with ETIMEDOUT near the TCP_CONNECTIONTIMEOUT the guest
-// set, not after Linux's two minutes. A listener whose queue is full lets every SYN drop.
-static void connection_timeout() {
-  constexpr uint64_t kTcp = 6, kTimeout = 0x20;
-  auto set = [](int fd, int32_t v) {
-    *P<int32_t>(kData) = v;
-    return call(B_setsockopt, {static_cast<uint64_t>(fd), kTcp, kTimeout, G(kData), 4}).err;
-  };
-  auto get = [](int fd) {
-    *P<uint32_t>(kLen) = 4;
-    *P<int32_t>(kData) = -1;
-    call(B_getsockopt, {static_cast<uint64_t>(fd), kTcp, kTimeout, G(kData), G(kLen)});
-    return *P<int32_t>(kData);
-  };
-  auto retries = [](int fd) {
-    int count = 0;
-    socklen_t size = sizeof count;
-    getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &count, &size);
-    return count;
-  };
-  int listener = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in to{};
-  to.sin_family = AF_INET;
-  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  socklen_t n = sizeof to;
-  bind(listener, reinterpret_cast<sockaddr*>(&to), n);
-  listen(listener, 1);
-  getsockname(listener, reinterpret_cast<sockaddr*>(&to), &n);
-  int fill[8], filled = 0;
-  bool full = false;
-  while (filled < 8 && !full) {
-    int fd = fill[filled++] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof to);
-    pollfd p{fd, POLLOUT, 0};
-    full = poll(&p, 1, 300) == 0;
-  }
-  check("a listener's queue fills up", full);
-
-  int fd = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
-  check("TCP_CONNECTIONTIMEOUT is 0 until set", get(fd) == 0);
-  // A count of its own stands for a host whose net.ipv4.tcp_syn_retries is not 6.
-  const int own = 4;
-  setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &own, sizeof own);
-  check("TCP_CONNECTIONTIMEOUT 0 leaves a new socket alone", set(fd, 0) == 0 && retries(fd) == own);
-  check("TCP_CONNECTIONTIMEOUT below 0 is EINVAL", set(fd, -1) == darwin::EINVAL_ && get(fd) == 0);
-  check("TCP_CONNECTIONTIMEOUT reads back", set(fd, 30) == 0 && get(fd) == 30);
-  // The longest wait of n SYNs sent again: 1 + 2 + 4... seconds, each at most 120.
-  bool enough = true, tight = true;
-  for (int32_t asked : {1, 3, 4, 7, 8, 30, 31, 32, 60, 127, 128, 247, 248, 300, 500, 3600}) {
-    set(fd, asked);
-    const int count = retries(fd);
-    int limit = 0, before = 0;
-    for (int i = 0; i <= count; ++i) {
-      before = limit;
-      limit += std::min(1 << std::min(i, 7), 120);
-    }
-    if (limit < asked) enough = false;
-    if (before >= asked && count > 1) tight = false;
-  }
-  check("TCP_CONNECTIONTIMEOUT is never cut short", enough);
-  check("TCP_CONNECTIONTIMEOUT takes the next step up", tight);
-  // The end of Linux's range: 127 SYNs sent again, 14,647 seconds.
-  check("TCP_CONNECTIONTIMEOUT within Linux's range", set(fd, 14527) == 0 && retries(fd) == 126);
-  check("TCP_CONNECTIONTIMEOUT at the end of it", set(fd, 14647) == 0 && retries(fd) == 127);
-  check("TCP_CONNECTIONTIMEOUT of weeks takes the most Linux has",
-        set(fd, 4294967) == 0 && get(fd) == 4294967 && retries(fd) == 127);
-  check("TCP_CONNECTIONTIMEOUT past XNU's milliseconds is EINVAL",
-        set(fd, 4294968) == darwin::EINVAL_ && get(fd) == 4294967);
-  check("TCP_CONNECTIONTIMEOUT 0 is the host's own count again",
-        set(fd, 0) == 0 && get(fd) == 0 && retries(fd) == own);
-  check("TCP_CONNECTIONTIMEOUT 2", set(fd, 2) == 0 && get(fd) == 2);
-  fcntl(fd, F_SETFL, O_NONBLOCK);
-  darwin_in(kAddr, to.sin_port, htonl(INADDR_LOOPBACK));
-  timespec from{}, till{};
-  clock_gettime(CLOCK_MONOTONIC, &from);
-  call(B_connect, {static_cast<uint64_t>(fd), G(kAddr), 16});
-  pollfd p{fd, POLLOUT, 0};
-  int ready = poll(&p, 1, 15000);
-  clock_gettime(CLOCK_MONOTONIC, &till);
-  double took = (till.tv_sec - from.tv_sec) + (till.tv_nsec - from.tv_nsec) / 1e9;
-  int error = 0;
-  n = sizeof error;
-  getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &n);
-  printf("  (asked for 2 s: ready %d, errno %d after %.1f s)\n", ready, error, took);
-  check("an unanswered connect fails with ETIMEDOUT, not before its limit",
-        ready == 1 && error == ETIMEDOUT && took >= 1.9);
-  close(fd);
-  trap::net_fd_closed(fd);
-  for (int i = 0; i < filled; ++i) close(fill[i]);
-  close(listener);
-}
-
 static thread_local unsigned route_opens;
 extern "C" FILE* __real_fopen(const char*, const char*);
 extern "C" FILE* __wrap_fopen(const char* path, const char* mode) {
@@ -2133,149 +1978,9 @@ static void route_fallback() {
   check("route table fallback outside the Android app sandbox", route_opens > 0);
 }
 
-// A Unix socket's address is a path, and the policy every other path-taking call asks about it:
-// the one name it refuses answers EPERM on bind, and the name beside it is bound.
-static void unix_path_policy() {
-  const char* tmp = getenv("TMPDIR");
-  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
-  char dir[4096];
-  snprintf(dir, sizeof dir, "%s/idroid-policy-XXXXXX", tmp);
-  if (!mkdtemp(dir)) {
-    check("policy temporary directory", false);
-    return;
-  }
-  const std::string saved = test_root;
-  test_root = std::string(dir) + "/root";
-  // One cleanup for every exit below, partial setup included: the listener's pathname goes
-  // whether or not listen was reached, so the folders can be removed.
-  auto cleanup = [&](int listener_fd) {
-    if (listener_fd >= 0) close(listener_fd);
-    unlink((test_root + "/policy/listened.sock").c_str());
-    unlink((test_root + "/policy/allowed.sock").c_str());
-    unlink((test_root + "/policy/denied-by-policy.sock").c_str());
-    rmdir((test_root + "/policy").c_str());
-    rmdir(test_root.c_str());
-    test_root = saved;
-    rmdir(dir);
-  };
-  if (mkdir(test_root.c_str(), 0700) != 0 ||
-      mkdir((test_root + "/policy").c_str(), 0700) != 0) {
-    check("the policy root's folders", false);
-    cleanup(-1);
-    return;
-  }
-  auto bind_at = [&](const char* leaf) {
-    char guest_path[108];
-    const int n = snprintf(guest_path, sizeof guest_path, "/policy/%s", leaf);
-    if (n < 0 || static_cast<size_t>(n) >= sizeof guest_path) return -ENAMETOOLONG;
-    // Darwin's sockaddr: sa_len, then sa_family (AF_UNIX), then the path.
-    uint8_t raw[2 + sizeof guest_path] = {};
-    raw[0] = static_cast<uint8_t>(2 + n + 1);
-    raw[1] = 1;
-    memcpy(raw + 2, guest_path, static_cast<size_t>(n) + 1);
-    memcpy(P<void>(kAddr), raw, sizeof raw);
-    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
-    if (made.err) return -made.err;
-    const int fd = static_cast<int>(made.v0);
-    const int err = call(B_bind, {uint64_t(fd), G(kAddr), uint64_t(2 + n + 1)}).err;
-    close(fd);
-    if (!err) unlink((test_root + guest_path).c_str());
-    return err;
-  };
-  // Whether the host itself can bind a pathname socket at all. Some Android hosts forbid it,
-  // and then a refusal here says nothing about the policy; a host that allows it means the
-  // refusal came from the implementation under test, which must fail the test, not skip it.
-  auto host_takes_pathname_socket = [&] {
-    const std::string probe = std::string(dir) + "/probe.sock";
-    struct sockaddr_un a {};
-    a.sun_family = AF_UNIX;
-    snprintf(a.sun_path, sizeof a.sun_path, "%s", probe.c_str());
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-      // Not a restriction of the pathname but this test's own setup: say so and let the
-      // assertions run, so a resource failure is a failure and not a skip.
-      printf("  unix policy: the native probe could not make a socket (%d)\n", errno);
-      return true;
-    }
-    const int bound = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    const int err = bound == 0 ? 0 : errno;  // before the cleanup below can change it
-    close(fd);
-    unlink(probe.c_str());
-    // Only a refusal of the pathname itself says the host forbids one; any other failure is
-    // this test's own setup, and skipping on it would hide a real regression.
-    if (err == 0) return true;
-    if (err == EACCES || err == EPERM) return false;
-    printf("  unix policy: the native probe failed with %d\n", err);
-    return true;
-  };
-  const int allowed = bind_at("allowed.sock");
-  if (allowed == darwin::EPERM_ || allowed == darwin::EACCES_) {
-    if (host_takes_pathname_socket()) {
-      check("a Unix address the policy allows", false);
-      check("a Unix address the policy refuses", false);
-    } else {
-      printf("  unix policy: this host does not allow a pathname socket, skipped\n");
-    }
-    cleanup(-1);
-    return;
-  }
-  // connect asks the same policy as a read: the refused name is refused before any address
-  // reaches the host, and a name the policy allows is reached.
-  auto address_for = [&](const char* leaf, uint8_t* raw, int* n_out) {
-    char guest_path[108];
-    const int n = snprintf(guest_path, sizeof guest_path, "/policy/%s", leaf);
-    if (n < 0 || static_cast<size_t>(n) >= sizeof guest_path) return false;
-    memset(raw, 0, 2 + sizeof guest_path);
-    raw[0] = static_cast<uint8_t>(2 + n + 1);
-    raw[1] = 1;
-    memcpy(raw + 2, guest_path, static_cast<size_t>(n) + 1);
-    *n_out = 2 + n + 1;
-    return true;
-  };
-  auto connect_at = [&](const char* leaf) {
-    uint8_t raw[2 + 108];
-    int size = 0;
-    if (!address_for(leaf, raw, &size)) return -ENAMETOOLONG;
-    memcpy(P<void>(kAddr), raw, sizeof raw);
-    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
-    if (made.err) return -made.err;
-    const int fd = static_cast<int>(made.v0);
-    const int err = call(B_connect, {uint64_t(fd), G(kAddr), uint64_t(size)}).err;
-    close(fd);
-    return err;
-  };
-  uint8_t raw[2 + 108];
-  int size = 0;
-  int listener = -1;
-  if (address_for("listened.sock", raw, &size)) {
-    memcpy(P<void>(kAddr), raw, sizeof raw);
-    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
-    if (!made.err) {
-      const int fd = static_cast<int>(made.v0);
-      if (!call(B_bind, {uint64_t(fd), G(kAddr), uint64_t(size)}).err &&
-          !call(B_listen, {uint64_t(fd), 1}).err)
-        listener = fd;
-      else
-        close(fd);
-    }
-  }
-  check("a listener on a name the policy allows", listener >= 0);
-  if (listener >= 0) {
-    check("connect to a name the policy allows", connect_at("listened.sock") == 0);
-    check("connect to a name the policy refuses",
-          connect_at("denied-by-policy.sock") == darwin::EPERM_);
-  }
-  const int refused = bind_at("denied-by-policy.sock");
-  printf("  unix policy: refused %d, allowed %d\n", refused, allowed);
-  check("a Unix address the policy refuses", refused == darwin::EPERM_);
-  check("a Unix address the policy allows", allowed == 0);
-  cleanup(listener);
-}
-
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
-  unix_path_policy();
   route_fallback();
   loopback_handoff();
   check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
@@ -2288,7 +1993,6 @@ int main() {
   ipv4_control_prefix();
   rights_control_truncation();
   socket_buffer_sizes();
-  connection_timeout();
 
   carplay_callbacks();
   carplay_unfiltered();
@@ -3699,24 +3403,6 @@ int main() {
             qok && out_bytes == 8 &&
             memcmp(out_ips, &sa4_1.sin_addr, 4) == 0 &&
             memcmp(out_ips + 4, &sa4_2.sin_addr, 4) == 0);
-    }
-
-    // A Bonjour host's name has the root's dot; Android tells an mDNS name by its end, ".local".
-    for (auto [name, asked] : {std::pair{"box.local.", "getaddrinfo box.local ^ 0 2 1 6 0"},
-                               {"box.local", "getaddrinfo box.local ^ 0 2 1 6 0"},
-                               {"www.corp.local.", "getaddrinfo www.corp.local. ^ 0 2 1 6 0"},
-                               {"local.", "getaddrinfo local. ^ 0 2 1 6 0"},
-                               {"idroid.run.", "getaddrinfo idroid.run. ^ 0 2 1 6 0"}}) {
-      int pair[2];
-      char got[64] = {};
-      uint8_t none[4];
-      size_t found = 0;
-      bool ok = socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && send(pair[1], "401", 4, 0) == 4 &&
-                !trap::query_dnsproxyd_stream(pair[0], name, strlen(name), none, sizeof none, &found) &&
-                recv(pair[1], got, sizeof got - 1, 0) > 0;
-      check("only a Bonjour host's name is asked of Android without its last dot", ok && !strcmp(got, asked));
-      close(pair[0]);
-      close(pair[1]);
     }
 
     // Verify global IPv6 reachability probe never masks EBADF, ENOTSOCK, or EAFNOSUPPORT.

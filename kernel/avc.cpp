@@ -20,7 +20,7 @@ struct Dimensions {
 };
 struct Table;
 struct Video;
-constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911, kEintr = 4;  // Darwin EINTR
+constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911;
 constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
@@ -74,7 +74,6 @@ struct Api {
   // Darwin arm64 passes the variadic ioctl argument on the stack. Place
   // it there as well as in x2 for the non-variadic syscall entry point.
   int (*ioctl)(int, Size, Ref, Ref, Ref, Ref, Ref, Ref, Ref);
-  int* (*error)();  // Darwin libSystem __error()
 
   bool load(unsigned codec) {
 #define RESOLVE(fn) \
@@ -125,7 +124,6 @@ struct Api {
       IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
       ioctl = symbol<decltype(ioctl)>("ioctl");
     }
-    error = symbol<decltype(error)>("__error");
 #undef RESOLVE
     return true;
   }
@@ -154,17 +152,11 @@ struct Video {
   Size capacity, primingBytes;
   Pending pending[kCapacity];
 
-  bool interrupted() const {
-    if (!api.error || cancelled()) return false;
-    int* err = api.error();
-    return err && *err == kEintr;
-  }
   bool writeAll(const void* data, Size left) {
     auto p = static_cast<const uint8_t*>(data);
     while (left) {
       // ikernel's send path suppresses SIGPIPE on a disconnected session.
       long n = api.send(fd, p, left, 0);
-      if (n < 0 && interrupted()) continue;
       if (n <= 0) return false;
       left -= n;
       p += n;
@@ -175,7 +167,6 @@ struct Video {
     auto p = static_cast<uint8_t*>(data);
     while (left) {
       long n = api.read(fd, p, left);
-      if (n < 0 && interrupted()) continue;
       if (n <= 0) return false;
       left -= n;
       p += n;

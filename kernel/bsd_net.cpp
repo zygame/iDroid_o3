@@ -55,7 +55,6 @@
 #include "memobj.h"
 #include "network_route.h"
 #include "path.h"
-#include "sandbox.h"
 #include "shm.h"
 #include "tcp_endpoints.h"
 #include "trap.h"
@@ -286,10 +285,6 @@ struct SocketMeta {
   std::atomic<int32_t> buf_size[2]{};
   // SO_SNDLOWAT, SO_RCVLOWAT as XNU keeps them (0: never set; socket_lowat).
   std::atomic<int32_t> lowat[2]{};
-  // TCP_CONNECTIONTIMEOUT in seconds as the guest set it (0: the default; connection_timeout).
-  std::atomic<int32_t> connection_timeout{0};
-  // The host's TCP_SYNCNT from before the first such limit (0: none was set).
-  std::atomic<int32_t> host_syn_retries{0};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -1824,7 +1819,6 @@ bool inet_udp(int fd) {
 
 // A stale probe describes the name only until the next bind. Keep the probe
 // and unlink together with respect to binders and other closers across fork.
-// Address::bind_host holds it as well, for names of its own.
 shm::Lock& lo_lock() {
   return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
 }
@@ -1949,95 +1943,13 @@ bool is_ipv6_link_scoped(const uint8_t a6[16]) {
          (a6[0] == 0xff && ((a6[1] & 0x0f) == 0x01 || (a6[1] & 0x0f) == 0x02));
 }
 
-// Local sockets with long names. The host keeps the name a socket was bound by and tells it
-// to every process that asks (getsockname, getpeername, the sender of a datagram), but has
-// 108 bytes for it, of which the root takes its share. Where the host path does not fit, the
-// socket is bound as
-//   /proc/self/fd/N/un-<id>/<last component>
-// with N the shm dir and un-<id> there a symbolic link to the socket's directory. The link
-// beside it, un-<id>.name, leads nowhere: it holds the path as the guest wrote it, which is
-// what Darwin answers. N is the binder's own number, so a name is looked up by its id alone.
-// A path has the same id each time it is bound. A boot empties the shm dir.
-//
-// A last component too long for that as well is bound by a short name beside it and renamed:
-// the host tells the name of the bind, not the file's.
-constexpr char kLongPrefix[] = "/un-";
-constexpr char kLongName[] = ".name";
-constexpr size_t kLongId = 16;  // hex digits
-
-// Makes a symbolic link, or finds the same one there. errno is EEXIST where another is.
-bool long_link(const std::string& target, const std::string& at) {
-  if (symlink(target.c_str(), at.c_str()) == 0) return true;
-  if (errno != EEXIST) return false;
-  char there[path::kMax];
-  ssize_t n = readlink(at.c_str(), there, sizeof there);
-  if (n >= 0 && std::string_view(there, static_cast<size_t>(n)) == target) return true;
-  errno = EEXIST;
-  return false;
-}
-
-// The address to bind `last` in the host directory `parent` by, for the path `guest`, and in
-// `rename_to` the name to give the file afterwards, where it is another. Returns the shm
-// dir's descriptor, to be held until then, or -1.
-int long_bind_name(const std::string& parent, const std::string& guest, const char* last,
-                   sockaddr_un* un, socklen_t* len, std::string* rename_to) {
-  if (mkdir(path::shm_dir(), 0777) != 0 && errno != EEXIST) return -1;
-  int shm = open(path::shm_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-  if (shm < 0) return -1;
-  uint64_t id = 0xcbf29ce484222325;  // FNV-1a of both paths
-  for (const std::string* s : {&parent, &guest}) {
-    for (size_t i = 0; i <= s->size(); ++i) id = (id ^ static_cast<uint8_t>(s->c_str()[i])) * 0x100000001b3;
-  }
-  for (int attempt = 0; attempt < 8; ++attempt, ++id) {
-    char record[sizeof kLongPrefix + kLongId];
-    snprintf(record, sizeof record, "%s%016llx", kLongPrefix, static_cast<unsigned long long>(id));
-    int n = snprintf(un->sun_path, sizeof un->sun_path, "/proc/self/fd/%d%s/%s", shm, record, last);
-    if (n >= 0 && static_cast<size_t>(n) >= sizeof un->sun_path) {
-      uint32_t r = 0;
-      if (getrandom(&r, sizeof r, 0) != sizeof r) break;
-      *rename_to = "/proc/self/fd/" + std::to_string(shm) + record + "/" + last;
-      n = snprintf(un->sun_path, sizeof un->sun_path, "/proc/self/fd/%d%s/.%08x", shm, record, r);
-    }
-    if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) break;
-    std::string at = std::string(path::shm_dir()) + record;
-    if (long_link(guest, at + kLongName) && long_link(parent, at)) {
-      *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
-      return shm;
-    }
-    if (errno != EEXIST) break;
-  }
-  close(shm);
-  rename_to->clear();
-  return -1;
-}
-
-// The guest's path for a name long_bind_name made, or empty where it is not one of these.
-std::string long_guest_name(std::string_view host) {
-  constexpr std::string_view fds = "/proc/self/fd/", prefix(kLongPrefix);
-  if (!host.starts_with(fds)) return {};
-  host.remove_prefix(fds.size());
-  size_t digits = host.find_first_not_of("0123456789");
-  if (!digits || digits == host.npos) return {};
-  host.remove_prefix(digits);
-  const size_t record = prefix.size() + kLongId;
-  if (!host.starts_with(prefix) || host.size() <= record || host[record] != '/') return {};
-  if (host.substr(prefix.size(), kLongId).find_first_not_of("0123456789abcdef") != host.npos) return {};
-  std::string at(path::shm_dir());
-  at.append(host.data(), record);
-  at += kLongName;
-  char guest[kDarwinUnixPath];
-  ssize_t n = readlink(at.c_str(), guest, sizeof guest);
-  return n > 0 ? std::string(guest, static_cast<size_t>(n)) : std::string();
-}
-
 // IPv4 and IPv6 have the same layout after Darwin's length and family bytes. A local
 // (AF_UNIX) address names a guest path, which is the host path under the root.
 struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
-  int dir = -1;  // a local address's directory or file, where its host path is too long (read_local)
+  int dir = -1;  // a local address's directory, where its host path is too long (read_local)
   std::string daemon_host_path;  // host-side socket path outside guest root for idroid-daemon
-  std::string rename_to;  // the file's own name, where it is bound by another (long_bind_name)
 
   LoDir lo_dir;
   Address() = default;
@@ -2048,37 +1960,6 @@ struct Address {
   }
 
   sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
-
-  // Binds a host socket to this address, as bind(2).
-  int bind_host(int fd) {
-    if (dir < 0) return ::bind(fd, ptr(), len);
-    // One at a time, in all processes: a socket that is bound cannot be let go again, so one
-    // that is to be renamed has to find the name taken before its own bind. All with a long
-    // path, as whether one is renamed depends on the digits of its descriptor too. The file
-    // gets its name only when it is bound and never over another, so whoever removes the name
-    // to bind it anew keeps what it bound. (Another kind of file made there in between is
-    // kept too, and the bind fails with the socket bound.)
-    int e = 0;
-    {
-      shm::Hold hold(lo_lock());
-      const char* from = reinterpret_cast<const sockaddr_un&>(storage).sun_path;
-      struct stat st{};
-      if (rename_to.empty()) {
-        if (::bind(fd, ptr(), len) != 0) e = errno;
-      } else if (lstat(rename_to.c_str(), &st) == 0) {
-        e = EADDRINUSE;
-      } else if (::bind(fd, ptr(), len) != 0) {
-        e = errno;
-      } else if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, rename_to.c_str(),
-                         1u /*RENAME_NOREPLACE*/) != 0) {
-        e = errno == EEXIST ? EADDRINUSE : errno;
-        unlink(from);
-      }
-    }
-    if (!e) return 0;
-    errno = e;
-    return -1;
-  }
 
   // for_bind: the address a socket is bound to (a last symbolic link is not followed).
   int read(uint64_t addr, uint32_t size, bool for_bind = false) {
@@ -2118,10 +1999,7 @@ struct Address {
   // never to one of the host's device nodes): connect and send follow a last link to the
   // socket, bind does not, as Darwin's. Where the host path does not fit Linux's sun_path
   // (108 bytes, of which the root takes its share), the address names the socket through
-  // its directory, held open while the address lives: /proc/self/fd/N/name. A socket is
-  // bound by a name that says the guest's path as well (long_bind_name), if one can be made.
-  // A last component too long for that is reached through the socket's file, held open:
-  // /proc/self/fd/N.
+  // its directory, held open while the address lives: /proc/self/fd/N/name.
   int read_local(const char* guest, uint32_t room, bool for_bind) {
     auto& un = reinterpret_cast<sockaddr_un&>(storage);
     un.sun_family = AF_UNIX;
@@ -2155,9 +2033,6 @@ struct Address {
     } else {
       host.assign(path::root(), path::root_len());
       host += resolved;
-      // A socket address names a file the caller creates (bind) or opens (connect), so the
-      // policy every other path-taking call asks applies to it too.
-      if (sandbox::host_path_denied(host.c_str(), for_bind)) return d::EPERM_;
     }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
@@ -2168,24 +2043,8 @@ struct Address {
     std::string parent = host.substr(0, slash ? slash : 1);
     dir = open(parent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return d::err(errno);
-    if (for_bind) {
-      if (int shm = long_bind_name(parent, name, host.c_str() + slash + 1, &un, &len,
-                                   &rename_to);
-          shm >= 0) {
-        close(dir);
-        dir = shm;
-        return 0;
-      }
-    }
     int m = snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d/%s", dir,
                      host.c_str() + slash + 1);
-    if (m >= 0 && static_cast<size_t>(m) >= sizeof un.sun_path && !for_bind) {
-      int node = open(host.c_str(), O_PATH | O_CLOEXEC);
-      if (node < 0) return d::err(errno);
-      close(dir);
-      dir = node;
-      m = snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d", dir);
-    }
     if (m < 0 || static_cast<size_t>(m) >= sizeof un.sun_path) return d::ENAMETOOLONG_;
     len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + m + 1);
     return 0;
@@ -2231,9 +2090,8 @@ struct Address {
     return copy_out(len_addr, &cap, sizeof cap);
   }
 
-  // The guest's name for a host path under the root, or the one it was bound by where that
-  // did not fit (long_bind_name); outside the root, unnamed, or named through its directory
-  // alone (read_local), no path.
+  // The guest's name for a host path under the root; outside it, unnamed, or named through
+  // its directory (read_local), no path.
   bool write_local(uint64_t dst, uint32_t* size) {
     const auto& un = reinterpret_cast<const sockaddr_un&>(storage);
     uint8_t out[kDarwinUnixSize] = {};
@@ -2253,9 +2111,6 @@ struct Address {
       static constexpr std::string_view kDaemonGuest = "/private/var/idroid/daemon.sock";
       memcpy(out + 2, kDaemonGuest.data(), kDaemonGuest.size());
       n = static_cast<uint32_t>(2 + kDaemonGuest.size() + 1);
-    } else if (std::string given = long_guest_name(host); !given.empty()) {
-      memcpy(out + 2, given.data(), given.size());
-      n = static_cast<uint32_t>(std::min(2 + given.size() + 1, sizeof out));
     } else if (!host.empty() && host.starts_with(root) &&
         (host.size() == root.size() || host[root.size()] == '/')) {
       std::string_view guest = host.substr(root.size());
@@ -3240,7 +3095,7 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
   auto ordinary = [&] {
-    Sys res = host(addr.bind_host(fd));
+    Sys res = host(bind(fd, addr.ptr(), addr.len));
     if (!res.err && !addr.daemon_host_path.empty()) chmod(addr.daemon_host_path.c_str(), 0600);
     return res;
   };
@@ -4030,45 +3885,6 @@ Sys socket_lowat(int fd, const uint64_t* a, bool get, int which) {
   return Sys::ok();
 }
 
-// TCP_CONNECTIONTIMEOUT: the seconds a connect may go unanswered before it fails (ETIMEDOUT),
-// 0 for the system's own limit. XNU keeps it apart from the limits of a made connection
-// (tcp_usrreq.c, t_keepinit); Network.framework sets an app's connectionTimeout with it.
-// Linux can only limit the SYNs it sends again (TCP_SYNCNT): the first after 1 second, each
-// next one after twice the time, at most 120 s. Take the first count whose time is not below the
-// guest's: 3, 7, 15, 31, 63, 127, 247... seconds (up to 4 more from Linux 6.5 on, which sends
-// some more at first). Linux allows 127 at most, so a limit above 14,647 seconds (four hours)
-// ends there. TCP_USER_TIMEOUT is exact, but goes on to limit the made connection.
-Sys connection_timeout(int fd, const uint64_t* a, bool get) {
-  constexpr int32_t kMax = UINT32_MAX / 1000;  // XNU keeps it in milliseconds
-  constexpr int kMaxRetries = 127;             // MAX_TCP_SYNCNT
-  int32_t value = 0;
-  if (get) {
-    if (auto m = socket_meta(fd, false)) value = m->connection_timeout.load(std::memory_order_relaxed);
-    return option_result(a, value);
-  }
-  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
-  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
-  if (value < 0 || value > kMax) return Sys::fail(d::EINVAL_);
-  int retries = 1;
-  for (int limit = 3, wait = 2; limit < value && retries < kMaxRetries; ++retries) {
-    wait = std::min(2 * wait, 120);
-    limit += wait;
-  }
-  auto m = socket_meta(fd, true);
-  int host = m ? m->host_syn_retries.load(std::memory_order_relaxed) : 0;
-  if (!value) {
-    if (!host) return Sys::ok();  // never limited: the host's own count is still there
-    retries = host;
-  } else if (m && !host) {
-    socklen_t size = sizeof host;
-    if (getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &host, &size)) return Sys::fail(d::err(errno));
-    m->host_syn_retries.store(host, std::memory_order_relaxed);
-  }
-  if (setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &retries, sizeof retries)) return Sys::fail(d::err(errno));
-  if (m && socket_meta(fd, false) == m) m->connection_timeout.store(value, std::memory_order_relaxed);
-  return Sys::ok();
-}
-
 // Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
 // describe the same connection, but even their first four bytes differ. Layouts:
 // XNU bsd/netinet/{tcp.h,tcp_private.h} (Darwin 27). Leave unavailable counters
@@ -4659,12 +4475,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x10: opt = TCP_KEEPIDLE; break;  // TCP_KEEPALIVE: idle seconds before probes
       case 0x101: opt = TCP_KEEPINTVL; break;
       case 0x102: opt = TCP_KEEPCNT; break;
-      case 0x20: case 0x106: case 0x200: case 0x201: {
+      case 0x106: case 0x200: case 0x201: {
         int type;
         socklen_t size = sizeof type;
         if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
         if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
-        if (opt == 0x20) return connection_timeout(fd, a, get);
         if (opt != 0x201) {
           if (!get) return Sys::fail(d::ENOPROTOOPT_);
           return tcp_info_option(fd, a, opt == 0x106);
@@ -4681,9 +4496,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
         return option_result(a, value);
       }
-      // TCP_NOPUSH, TCP_NOOPT, TCP_RXT_CONNDROPTIME, TCP_KEEPALIVE_OFFLOAD,
+      // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_KEEPALIVE_OFFLOAD,
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
-      case 4: case 8: case 0x80: case 0x81: case 0x100:
+      case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
       case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
         if (!get) return Sys::ok();
         policy = true;
@@ -5347,45 +5162,11 @@ size_t format_dns_agent_plist(char* out, size_t cap) {
   return pos;
 }
 
-// What a client's parameters say about its route. A loopback address at either end, or lo0
-// asked for by name, goes through lo0; a listener needs no route.
-struct NecpDestination { bool loopback, listener; };
-NecpDestination necp_destination(const uint8_t* params, size_t size) {
-  // NECP_CLIENT_PARAMETER_* (bsd/net/necp.h): a name with its NUL; an address after its prefix length.
-  constexpr uint8_t kBoundInterface = 9, kLocalAddress = 12, kRemoteAddress = 13, kFlags = 250;
-  constexpr uint32_t kFlagListener = 8;
-  NecpDestination to{};
-  uint32_t length;
-  for (size_t at = 0; at + 5 <= size; at += 5 + length) {
-    memcpy(&length, params + at + 1, 4);
-    if (length > size - at - 5) break;
-    const uint8_t type = params[at], *value = params + at + 5;
-    if (type == kFlags && length >= 4) {
-      uint32_t flags;
-      memcpy(&flags, value, 4);
-      to.listener = flags & kFlagListener;
-    } else if (type == kBoundInterface) {
-      to.loopback |= length >= 4 && !memcmp(value, "lo0", 4);
-    } else if ((type == kLocalAddress || type == kRemoteAddress) && length >= 1 + 28) {
-      // Darwin's sockaddr_in or sockaddr_in6, always in room for the larger one: length, family,
-      // port, then sin_addr at 4 or sin6_addr at 8.
-      constexpr uint8_t kLoopback6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-      constexpr uint8_t kMapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
-      const uint8_t* sa = value + 1;
-      if (sa[1] == 2 /*AF_INET*/) to.loopback |= sa[4] == 127;
-      else if (sa[1] == 30 /*AF_INET6*/)
-        to.loopback |= !memcmp(sa + 8, kLoopback6, 16) || !memcmp(sa + 8, kMapped, 16);
-    }
-  }
-  return to;
-}
-
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU,
 // en0's DNS config netagent, and that interface again, as its generation and index.
 // TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* out) {
-  const NecpDestination to = necp_destination(c.params, c.nparams);
+size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -5394,15 +5175,10 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
-  put32(7, to.loopback ? 0x23u : up ? 0x100024u : to.listener ? 0x20u : 0u);
-  put(1, c.id, 16);           // CLIENT_ID
+  put32(7, up ? 0x100024u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET
+  put(1, id, 16);             // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
-  if (to.loopback) {          // whatever Android's network does
-    put32(5, 1);                        // INTERFACE_INDEX: lo0
-    const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
-    put(8, iface, sizeof iface);
-  } else if (up) {
+  if (up) {
     put32(5, kInterfaceIndex);  // INTERFACE_INDEX
     put32(10, 1500);            // EFFECTIVE_MTU
     struct {
@@ -5654,7 +5430,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(*c, state.route.routed(), state.generation, out);
+      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -6206,12 +5982,6 @@ Sys dns4(const uint64_t* a) {
 // the sockaddr payload itself is native. Drains ai_canonname and non-IPv4 records cleanly.
 bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
                             size_t stage_cap, size_t* out_len) {
-  // Android asks the local network (mDNS) only for names that end in ".local" (setMdnsFlag in its
-  // DnsResolver), so not for a Bonjour host's, which has the root's dot: "box.local.". A longer
-  // one, "www.corp.local.", keeps its dot: that is a company's DNS server's as a rule.
-  constexpr std::string_view kLocal = ".local.";
-  const std::string_view asked(name, name_len);
-  if (asked.ends_with(kLocal) && asked.find('.') == name_len - kLocal.size()) --name_len;
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", static_cast<int>(name_len), name) + 1;
   if (n <= 0 || static_cast<size_t>(n) > sizeof query) return false;
@@ -6411,7 +6181,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
-        if (!e && !done && src.bind_host(fd) < 0) e = d::err(errno);
+        if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);

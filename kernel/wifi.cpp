@@ -69,7 +69,6 @@ constexpr uint32_t kEvtBssidChanged = 3;
 constexpr uint32_t kEvtLinkChanged = 4;
 constexpr uint32_t kEvtAssocDone = 9;
 constexpr uint32_t kEvtScanDone = 10;
-constexpr uint32_t kEvtRssiChanged = 39;
 
 // Apple80211 channel flags.
 constexpr uint32_t kChanFlag20MHz = 0x0002;
@@ -126,28 +125,6 @@ struct LinkChangedData {
 };
 static_assert(sizeof(LinkChangedData) == 32);
 
-// RSSI_CHANGED (event 39). IO80211 drops a shorter payload, and leaves out of the dictionary it
-// makes for wifid each value whose flag is 0 (per-core RSSI, CCA, beacons, QBSS, roaming, MLO).
-struct RssiChangedData {
-  uint8_t has_rssi;
-  uint8_t pad0[3];
-  int32_t rssi;
-  uint8_t has_core_rssi;
-  int8_t core_rssi[2];
-  uint8_t has_snr;
-  int16_t snr;
-  uint8_t has_noise;
-  uint8_t pad1;
-  int16_t noise;
-  uint8_t pad2[0x90 - 0x12];
-  uint32_t tx_rate;
-  uint32_t tx_fallback_rate;
-  uint32_t rx_rate;
-  uint8_t pad3[0x250 - 0x9c];
-};
-static_assert(offsetof(RssiChangedData, snr) == 0x0c && offsetof(RssiChangedData, noise) == 0x10 &&
-              offsetof(RssiChangedData, tx_rate) == 0x90 && sizeof(RssiChangedData) == 0x250);
-
 struct A80211Req {
   char if_name[16];
   int32_t req_type;
@@ -165,8 +142,8 @@ struct A80211Channel {
 static_assert(sizeof(A80211Channel) == 12);
 
 // Shared arena state across all guest processes.
-// Sized to hold 16-byte interface name + 0x250-byte RSSI_CHANGED payload.
-constexpr size_t kMaxEventData = 608;
+// Sized to hold 16-byte interface name + 0x21c-byte ASSOC_DONE payload (556 bytes).
+constexpr size_t kMaxEventData = 600;
 constexpr size_t kEventRingSize = 32;
 constexpr size_t kCmdRingSize = 16;
 constexpr size_t kMaxScanChannels = 64;
@@ -408,23 +385,6 @@ void push_assoc_done_locked(int32_t result) {
   memcpy(b + 0x214, &result, 4);
   memcpy(b + 0x218, &given, 4);
   push_80211_event_locked(kEvtAssocDone, b, sizeof b);
-}
-
-// wifid reads the signal for the status bar's bars on link events and on this one: without it
-// they keep what they were at the join, also none at all where wifid was not ready for it.
-RssiChangedData rssi_changed(const Report& r) {
-  RssiChangedData d{};
-  d.has_rssi = d.has_snr = d.has_noise = 1;
-  d.rssi = std::clamp(r.rssi, -100, -20);
-  d.noise = -95;
-  d.snr = static_cast<int16_t>(std::max(0, d.rssi + 95));
-  d.tx_rate = r.link_speed;  // Android's transmit speed; the receive speed is not known here
-  return d;
-}
-
-void push_rssi_changed_locked(const Report& r) {
-  const RssiChangedData d = rssi_changed(r);
-  push_80211_event_locked(kEvtRssiChanged, &d, sizeof d);
 }
 
 void push_dl_event_locked(uint32_t code) {
@@ -752,14 +712,10 @@ static constexpr uint16_t kSupportedFreqs[] = {
 };
 constexpr size_t kNumSupportedFreqs = sizeof(kSupportedFreqs) / sizeof(kSupportedFreqs[0]);
 
-void snapshot_scans_locked(const uint32_t* channels = nullptr, uint32_t count = 0) {
+void snapshot_scans_locked() {
   g_shared->has_active_scans = g_shared->has_latest_scans;
   g_shared->active_scan_count = g_shared->latest_scan_count;
   g_shared->scan_index = 0;
-  // Only the snapshot taken for SCAN_REQ is restricted to its channels.
-  // Android announces subsequent tables separately, even when deferred until EIO.
-  g_shared->scan_channel_count = count;
-  if (count) std::copy_n(channels, count, g_shared->scan_channels);
   g_shared->deferred_scan_pending = false;
   std::copy_n(g_shared->latest_scans, g_shared->active_scan_count, g_shared->active_scans);
 }
@@ -1000,15 +956,6 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
   }
 }
 
-bool link_differs(const Report& prev, const Report& now) {
-  const bool prev_assoc = prev.powered && prev.associated;
-  const bool now_assoc = now.powered && now.associated;
-  return prev_assoc != now_assoc ||
-         (now_assoc && (prev.ssid_len != now.ssid_len ||
-                        memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0 ||
-                        memcmp(prev.bssid, now.bssid, 6) != 0 || prev.security != now.security));
-}
-
 // Pushes the events of the guest's view of Wi-Fi going from `prev` to `now`, and of en0's
 // default-route and CarPlay IPv4 addresses. Says whether there were any.
 bool push_transition_locked(const Report& prev, const Report& now,
@@ -1023,7 +970,12 @@ bool push_transition_locked(const Report& prev, const Report& now,
     push_80211_event_locked(kEvtPowerChanged);
     pushed = true;
   }
-  const bool link_changed = link_differs(prev, now);
+  bool link_changed = (prev_assoc != now_assoc) ||
+                      (now_assoc &&
+                       ((prev.ssid_len != now.ssid_len) ||
+                        (memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0) ||
+                        (memcmp(prev.bssid, now.bssid, 6) != 0) ||
+                        (prev.security != now.security)));
   if (link_changed) {
     LinkChangedData lc{};
     lc.down = now_assoc ? 0 : 1;
@@ -1034,7 +986,6 @@ bool push_transition_locked(const Report& prev, const Report& now,
     push_80211_event_locked(kEvtBssidChanged);
     if (now_assoc) push_assoc_done_locked(1);
     push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
-    if (now_assoc) push_rssi_changed_locked(now);
     pushed = true;
   }
   const bool prev_dl_up = prev_assoc || prev_def != 0;
@@ -1078,8 +1029,10 @@ Sys handle_set_a80211(const A80211Req& req) {
           shm::Hold hold(g_shared->lock);
           // Snapshot latest Android scan cache at scan-request boundary and keep it pinned until
           // the guest drains SCAN_RESULT through the terminating EIO.
-          snapshot_scans_locked(ch_list, ch_count);
+          snapshot_scans_locked();
           g_shared->scan_enumerating = true;
+          g_shared->scan_channel_count = ch_count;
+          if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
           // Always emit SCAN_DONE so guest scan requests complete even when Android denies scan
           // access (falling back to the associated network), and debounce kCmdScan uniformly.
           push_80211_event_locked(kEvtScanDone);
@@ -1335,15 +1288,6 @@ void set_bind_socket_path(const char* wifi_path) {
   memcpy(g_shared->bind_path + n, ".bind", sizeof ".bind");
 }
 
-bool set_remaining_timeout(int fd, int opt, std::chrono::steady_clock::time_point deadline) {
-  const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
-      deadline - std::chrono::steady_clock::now());
-  if (left.count() <= 0) return false;
-  timeval tv{static_cast<time_t>(left.count() / 1000000),
-             static_cast<suseconds_t>(left.count() % 1000000)};
-  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0;
-}
-
 // Network.bindSocket belongs to the Android panel. Transfer one descriptor
 // on its private Unix socket, with the session checked on both sides. Never
 // hold the arena lock while waiting for Android.
@@ -1388,25 +1332,13 @@ BindResult bind_carplay_socket(int fd, const CarPlayLink& link) {
     c->cmsg_len = CMSG_LEN(sizeof fd);
     memcpy(CMSG_DATA(c), &fd, sizeof fd);
     // Unix streams deliver SCM_RIGHTS with the first byte. Even a short
-    // write may have handed the socket to the panel; only retry EINTR,
-    // when nothing was transferred, under one shared 500 ms deadline.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    ssize_t sent;
-    do {
-      sent = sendmsg(ctrl, &msg, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR && set_remaining_timeout(ctrl, SO_SNDTIMEO, deadline));
+    // write may have handed the socket to the panel.
+    ssize_t sent = sendmsg(ctrl, &msg, MSG_NOSIGNAL);
     if (sent > 0) {
       result = BindResult::kUnconfirmed;
       char answer;
-      if (sent == sizeof bytes) {
-        if (set_remaining_timeout(ctrl, SO_RCVTIMEO, deadline)) {
-          ssize_t got;
-          do {
-            got = recv(ctrl, &answer, 1, 0);
-          } while (got < 0 && errno == EINTR && set_remaining_timeout(ctrl, SO_RCVTIMEO, deadline));
-          if (got == 1 && answer == '1') result = BindResult::kConfirmed;
-        }
-      }
+      if (sent == sizeof bytes && recv(ctrl, &answer, 1, 0) == 1 && answer == '1')
+        result = BindResult::kConfirmed;
     }
   }
   close(ctrl);
@@ -1493,7 +1425,6 @@ void report(const Report& r) {
   bool reply = false;
   bool first = false;
   bool notify_events = false;
-  bool notify_signal = false;
   {
     shm::Hold hold(g_shared->lock);
     first = !g_shared->has_report;
@@ -1542,17 +1473,10 @@ void report(const Report& r) {
       notify_events = push_transition_locked(prev, now_eff, prev_eff_addr, prev_eff_mask,
                                              eff_addr, eff_mask, prev_cp_addr, prev_cp_mask,
                                              cp_addr, cp_mask);
-      // On its own a new signal strength is no transition: it comes every few seconds. A
-      // changed link has been told of it above.
-      if (now_eff.powered && now_eff.associated && prev.rssi != now_eff.rssi &&
-          !link_differs(prev, now_eff)) {
-        push_rssi_changed_locked(now_eff);
-        notify_signal = true;
-      }
     }
   }
   shm::futex_wake_all(&g_shared->generation);
-  if (notify_events || notify_signal) shm::futex_wake_all(&g_shared->event_seq);
+  if (notify_events) shm::futex_wake_all(&g_shared->event_seq);
 
   if (reply) shm::futex_wake_all(&g_shared->cmd_wake_gen);
   if (first || notify_events) {

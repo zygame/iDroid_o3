@@ -95,11 +95,6 @@ void codesign_after_fork(bool child);
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
 Sys set_fd_nosigpipe(int fd, bool on);
-// Hook registered by bsd.cpp so bsd_fs.cpp resolves fixed APFS volume UUIDs from IOKit
-// without pulling iokit.cpp into standalone host tests.
-using VolumeUuidFn = bool (*)(const char* bsd, uint8_t out[16]);
-void set_volume_uuid_resolver(VolumeUuidFn fn);
-void reset_volume_uuid_cache_after_fork();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
@@ -261,10 +256,6 @@ void event_created(const char* host);
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
 
-// The persona a voucher received in a message has for this process (bsd_misc.cpp), given
-// the one it was sent with.
-uint32_t received_persona(uint32_t sent);
-
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
 struct AuditIdentity { int32_t asid, auid; };
@@ -277,7 +268,6 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
-Sys freadlink(int fd, uint64_t buf, size_t cap);
 Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).

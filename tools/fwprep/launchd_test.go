@@ -2191,7 +2191,7 @@ func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent and axassetsd), keeps the host Wi-Fi bridge's
+// (including daemon-side PowerUIAgent, replayd, and axassetsd), keeps the host Wi-Fi bridge's
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
@@ -2285,7 +2285,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	// mac-8 retained airportd. Development roots stamped mac-9 retained
 	// softwareupdated but predated the airportd change. mac-7 kept neither.
-	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd, and replayd.
+	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd.
 	jobs := origCache["LaunchDaemons"].(map[string]any)
 	if previous != "mac-8" && previous != "mac-13" {
 		delete(jobs, airportPath)
@@ -2293,11 +2293,9 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	if previous != "mac-9" && previous != "mac-13" {
 		delete(jobs, updateKey)
 	}
-	cutAgents := map[string]bool{
-		"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true, "com.apple.replayd.plist": true,
-	}
+	shortcutsAgents := map[string]bool{"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true}
 	if previous == "mac-13" {
-		for name := range cutAgents {
+		for name := range shortcutsAgents {
 			delete(jobs, "/System/Library/LaunchAgents/"+name)
 		}
 	}
@@ -2316,10 +2314,8 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		}
 	}
 	for name, job := range map[string]map[string]any{
-		"com.apple.Finder.plist": {"Label": "com.apple.Finder", "RunAtLoad": true},
-		"com.apple.replayd.plist": {
-			"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
-		},
+		"com.apple.Finder.plist":  {"Label": "com.apple.Finder", "RunAtLoad": true},
+		"com.apple.replayd.plist": {"Label": "com.apple.replayd"},
 		"com.apple.siriactionsd.plist": {
 			"Label": "com.apple.siriactionsd", "KeepAlive": true, "MachServices": map[string]any{"com.apple.siri.VoiceShortcuts.xpc": true},
 		},
@@ -2337,7 +2333,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 			if err := os.WriteFile(filepath.Join(agentsDir+".orig", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if cutAgents[name] {
+			if shortcutsAgents[name] {
 				continue
 			}
 		}
@@ -2447,7 +2443,6 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	for label, endpoint := range map[string]string{
 		"com.apple.siriactionsd": "com.apple.siri.VoiceShortcuts.xpc",
 		"com.apple.linkd":        "com.apple.linkd.autoShortcut",
-		"com.apple.replayd":      "com.apple.replayd",
 	} {
 		job, _ := lds["/System/Library/LaunchAgents/"+label+".plist"].(map[string]any)
 		services, _ := job["MachServices"].(map[string]any)
@@ -2467,6 +2462,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
+		"/System/Library/LaunchAgents/com.apple.replayd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
@@ -2506,6 +2502,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Application Support/iDroid/desktop-init.rb",
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
+		"System/Library/LaunchAgents/com.apple.replayd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
@@ -4736,219 +4733,6 @@ func TestWatchHealthliteMigration(t *testing.T) {
 		d := read(path)
 		if _, disabled := d[label]; disabled == watch || d["unrelated"] != true {
 			t.Errorf("watch=%t disabled=%t unrelated=%v", watch, disabled, d["unrelated"])
-		}
-	}
-}
-
-func TestMacAppCryptexLinksAndDockDefaults(t *testing.T) {
-	root := t.TempDir()
-	for _, d := range []string{
-		"System/Volumes/Data",
-		"System/Library/Templates/Data",
-		"System/Library/xpc",
-		"System/Library/CoreServices",
-		"System/Applications/Apps.app",
-		"System/Applications/Utilities/Terminal.app",
-	} {
-		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writePlist(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), map[string]any{"ProductName": "macOS"}); err != nil {
-		t.Fatal(err)
-	}
-	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	initialJobs := map[string]any{
-		"LaunchDaemons": map[string]any{
-			"/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist": map[string]any{
-				"Label":   "com.apple.SafariLaunchAgent",
-				"Program": "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/SafariLaunchAgent",
-			},
-		},
-	}
-	if err := writePlist(cachePath, initialJobs); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Without App Cryptex: /Applications/Utilities/Terminal.app is linked,
-	// SafariLaunchAgent is omitted.
-	if err := ensureMacApplicationsLinks(root); err != nil {
-		t.Fatal(err)
-	}
-	if err := refreshMacLaunchd(root); err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	raw, _ := os.ReadFile(cachePath)
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] != nil {
-		t.Fatal("SafariLaunchAgent should be omitted while App Cryptex is absent")
-	}
-	if _, err := os.Lstat(filepath.Join(root, "Applications/Utilities/Terminal.app")); err != nil {
-		t.Fatalf("Terminal.app link missing in /Applications/Utilities: %v", err)
-	}
-
-	// 2. Simulate App Cryptex backfill: ensureMacApplicationsLinks + refreshMacLaunchd
-	// creates /Applications/Safari.app and restores SafariLaunchAgent from .orig.
-	safariDir := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS")
-	if err := os.MkdirAll(safariDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(safariDir, "../Info.plist"), []byte("<plist/>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(safariDir, "SafariLaunchAgent"), []byte("bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	wantStamp := strings.TrimSuffix(macLaunchdPruneVersion, "\n") + "+app\n"
-	if got := macLaunchdPruneStamp(root); got != wantStamp {
-		t.Fatalf("macLaunchdPruneStamp = %q, want %q", got, wantStamp)
-	}
-	_ = os.MkdirAll(filepath.Join(root, "System/Cryptexes"), 0o700)
-	_ = os.Chmod(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App"), 0o700)
-	if err := ensureMacApplicationsLinks(root); err != nil {
-		t.Fatal(err)
-	}
-	for _, rel := range []string{"System/Cryptexes", "System/Volumes/Preboot/Cryptexes/App", "Applications"} {
-		st, err := os.Stat(filepath.Join(root, rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Mode().Perm()&0o755 != 0o755 {
-			t.Fatalf("%s mode = %04o, want at least 0755", rel, st.Mode().Perm())
-		}
-	}
-	if err := refreshMacLaunchd(root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "Applications/Safari.app/Contents/Info.plist")); err != nil {
-		t.Fatalf("/Applications/Safari.app did not resolve to Safari Info.plist: %v", err)
-	}
-	raw, _ = os.ReadFile(cachePath)
-	doc = nil
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchAgents/com.apple.SafariLaunchAgent.plist"] == nil {
-		t.Fatal("SafariLaunchAgent was not restored after App Cryptex backfill")
-	}
-
-	// 3. Existing Safari Dock tile pointing to the /Applications/Safari.app symlink
-	// is rewritten to the real bundle URL even when macDockSafariStamp already exists.
-	dockPath := filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist")
-	if err := os.MkdirAll(filepath.Dir(dockPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(macDockSafariStamp)), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, macDockSafariStamp), []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	initialDock := map[string]any{
-		"mod-count": 5,
-		"persistent-apps": []any{
-			map[string]any{
-				"GUID":      1902,
-				"tile-type": "file-tile",
-				"tile-data": map[string]any{
-					"file-label":      "Safari",
-					"file-type":       12,
-					"book":            []byte("stale-bookmark"),
-					"file-mod-date":   123,
-					"parent-mod-date": 456,
-					"file-data": map[string]any{
-						"_CFURLString":     "file:///Applications/Safari.app",
-						"_CFURLStringType": 15,
-					},
-				},
-			},
-		},
-	}
-	if err := writePlist(dockPath, initialDock); err != nil {
-		t.Fatal(err)
-	}
-	if err := refreshMacDockDefaults(root); err != nil {
-		t.Fatal(err)
-	}
-	rawDock, err := os.ReadFile(dockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var updatedDock map[string]any
-	if _, err := plist.Unmarshal(rawDock, &updatedDock); err != nil {
-		t.Fatal(err)
-	}
-	var safariTD map[string]any
-	for _, rawTile := range updatedDock["persistent-apps"].([]any) {
-		td := rawTile.(map[string]any)["tile-data"].(map[string]any)
-		if label, _ := td["file-label"].(string); label == "Safari" {
-			safariTD = td
-			break
-		}
-	}
-	if safariTD == nil {
-		t.Fatalf("Safari tile missing from persistent-apps: %#v", updatedDock["persistent-apps"])
-	}
-	safariURL := safariTD["file-data"].(map[string]any)["_CFURLString"].(string)
-	if safariURL != macSafariAppURL {
-		t.Fatalf("Safari Dock URL = %q, want %q", safariURL, macSafariAppURL)
-	}
-	if ft, ok := plistInt(safariTD["file-type"]); !ok || ft != 41 {
-		t.Fatalf("Safari Dock file-type = %#v, want 41", safariTD["file-type"])
-	}
-	for _, k := range []string{"book", "file-mod-date", "parent-mod-date"} {
-		if _, exists := safariTD[k]; exists {
-			t.Fatalf("stale Safari Dock key %q was not removed", k)
-		}
-	}
-
-	// 4. Valid user-managed Safari symlinks (relative or guest-absolute) survive repeated
-	// repair, while broken or obsolete iDroid targets are replaced.
-	customDir := filepath.Join(root, "Custom/Safari.app")
-	if err := os.MkdirAll(customDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	safariLink := filepath.Join(root, "Applications/Safari.app")
-	for _, customTarget := range []string{"../Custom/Safari.app", "/Custom/Safari.app"} {
-		if err := os.Remove(safariLink); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(customTarget, safariLink); err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; i < 2; i++ {
-			if err := ensureMacApplicationsLinks(root); err != nil {
-				t.Fatal(err)
-			}
-		}
-		got, err := os.Readlink(safariLink)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != customTarget {
-			t.Fatalf("valid custom Safari link = %q after repair, want %q", got, customTarget)
-		}
-	}
-	for _, badTarget := range []string{"../Missing/Safari.app", "../System/Applications/Safari.app"} {
-		if err := os.Remove(safariLink); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(badTarget, safariLink); err != nil {
-			t.Fatal(err)
-		}
-		if err := ensureMacApplicationsLinks(root); err != nil {
-			t.Fatal(err)
-		}
-		got, err := os.Readlink(safariLink)
-		if err != nil {
-			t.Fatal(err)
-		}
-		const wantSafari = "../System/Cryptexes/App/System/Applications/Safari.app"
-		if got != wantSafari {
-			t.Fatalf("bad Safari link %q became %q, want %q", badTarget, got, wantSafari)
 		}
 	}
 }

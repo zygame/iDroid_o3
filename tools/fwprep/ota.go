@@ -344,9 +344,9 @@ func (w *otaWriter) wait() error {
 }
 
 // otaLink creates a hardlink from -> to without deleting from on self/aliased links
-// and without following a symlink source into copyFileMeta.
+// and without following a symlink source into copyFile.
 func otaLink(from, to string) error {
-	return otaLinkWith(from, to, os.Link, copyFileMeta)
+	return otaLinkWith(from, to, os.Link, copyFile)
 }
 
 func otaLinkWith(from, to string, linkFn func(string, string) error, copyFn func(string, string) error) error {

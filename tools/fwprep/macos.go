@@ -249,10 +249,6 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		nextMinor++
 		var unit uint64
 		fmt.Sscanf(bsd, "disk%d", &unit)
-		size := uint64(64 << 30)
-		if unit == 2 {
-			size = 512 << 20 // the iSC container's
-		}
 		sealedStr := "No"
 		if sealed {
 			sealedStr = "Yes"
@@ -264,7 +260,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"Content", vStr(apfsContent)}, {"Content Hint", vStr(apfsContent)}, {"Writable", vBool(writable)},
 			{"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
-			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(size)},
+			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
 		}
 		if role == "System" || role == "Data" {
@@ -343,11 +339,6 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			}},
 		}
 	}
-	// DiskManagement takes a disk's IOMedia for partitions only if they say where they start
-	// (Base) and which entry of the map they are (Partition ID): without, disk0 had none, and
-	// Settings' Storage found no volume and loaded for ever. The iSC partition is the first.
-	// ikernel sizes all but the iSC partition, its disk and volumes (size_disk).
-	const partitionsBase = 24576
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
@@ -370,7 +361,6 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content Hint", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
 					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
-					{"Base", vNum(partitionsBase + (512 << 20))}, {"Partition ID", vNum(1)},
 					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
 				children: []*regNode{apfsDisk(1, 128<<30, container)},
@@ -383,7 +373,6 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content Hint", vStr(iscGUID)},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
 					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
-					{"Base", vNum(partitionsBase)}, {"Partition ID", vNum(2)},
 					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
 				children: []*regNode{apfsDisk(2, 512<<20, iscContainer)},
@@ -632,17 +621,6 @@ func copyTreeIfMissing(src, dst string) error {
 	})
 }
 
-// The log of system updates, which macOS here never installs itself. At every boot
-// CleanupPreparePathService adds some 25 KB to it and runs its redaction's regular
-// expressions over the whole of it: 9 s of CPU after 66 boots, 0.3 s on a new one.
-func removeMacRestoreLog(root string) error {
-	err := os.Remove(filepath.Join(root, "System/Volumes/Data/MobileSoftwareUpdate/restore.log"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
-}
-
 // "Click wallpaper to reveal desktop": a click on the wallpaper slides every window off the
 // bottom of the screen. On a touch screen a tap beside a window does it, and the windows look
 // gone (Safari "opening below the screen"). Off unless the user has chosen (Desktop & Dock).
@@ -725,18 +703,16 @@ var macCoreDaemons = map[string]bool{
 // Keep softwareupdated on demand as well. With only mobile.softwareupdated,
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
-// Telemetry (analyticsd, SubmitDiagInfo) stays cut: the pane does not wait for it.
+// Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 // com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
 // for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
-// With the job cut, that lookup answers error 3 (No such process). The password itself is
-// checked by the kernel's credential manager (kernel/acm_password.h, issue #3317).
+// With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
+// a context, so the password it is given is never verified and the sheet only shakes
+// (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line
 // Tools that xcode-select and Homebrew install) fails as "could not be verified".
-// The agent com.apple.replayd is kept on demand too: it serves ScreenCaptureKit, and
-// screencapture goes through it. With the job cut its lookup answers error 3 (No such
-// process) and a capture ends with "could not create image from display" (issue #5266).
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -932,6 +908,7 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":             true,
 	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
+	"com.apple.replayd":                                      true,
 	"com.apple.syncdefaultsd":                                true,
 	"com.apple.sociallayerd":                                 true,
 	"com.apple.SecureBackupDaemon":                           true,
@@ -960,19 +937,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-18\n"
-
-func hasMacAppCryptex(root string) bool {
-	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
-	return err == nil
-}
-
-func macLaunchdPruneStamp(root string) string {
-	if hasMacAppCryptex(root) {
-		return strings.TrimSuffix(macLaunchdPruneVersion, "\n") + "+app\n"
-	}
-	return macLaunchdPruneVersion
-}
+const macLaunchdPruneVersion = "mac-17\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1042,7 +1007,7 @@ func applyMacLaunchdPruning(root string) error {
 	// restarts on its own right after leaves them zero-filled under a current stamp, and
 	// launchd starts nothing past the boot tasks.
 	syscall.Sync()
-	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneStamp(root))); err != nil {
+	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneVersion)); err != nil {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
@@ -1186,7 +1151,7 @@ func refreshMacLaunchd(root string) error {
 		return err
 	}
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
-	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneStamp(root) &&
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion &&
 		!macLaunchJobLost(root) {
 		return nil
 	}
@@ -1711,9 +1676,6 @@ const (
 	macAdminGroupVersion = "1\n"
 	macSetuidStamp       = "System/Library/Caches/idroid/setuid-modes.version"
 	macSetuidVersion     = "1\n"
-	macDockAppsStamp     = "System/Library/Caches/idroid/dock-apps.version"
-	macDockSafariStamp   = "System/Library/Caches/idroid/dock-safari.version"
-	macSafariAppURL      = "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
 )
 
 func plistInt(v any) (int, bool) {
@@ -1827,234 +1789,6 @@ func ensureMacAdminGroup(root string) error {
 		return err
 	}
 	return writeFileAtomic(stampPath, []byte(macAdminGroupVersion))
-}
-
-// ensureMacApplicationsLinks maintains System/Cryptexes/{OS,App} symlinks,
-// /Applications/Safari.app, and links in /Applications and /Applications/Utilities to the
-// apps in /System/Applications. A Mac has no such links on disk: its Finder shows the two
-// folders as one. They are here so that Finder lists the bundled apps in Applications.
-func ensureMacApplicationsLinks(root string) error {
-	oldMask := syscall.Umask(0)
-	defer syscall.Umask(oldMask)
-
-	ensureTraversableDir := func(p string) error {
-		if err := os.MkdirAll(p, 0o755); err != nil {
-			return err
-		}
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			if want := st.Mode().Perm() | 0o755; want != st.Mode().Perm() {
-				_ = os.Chmod(p, want)
-			}
-		}
-		return nil
-	}
-	for _, d := range []string{
-		"System/Volumes",
-		"System/Volumes/Preboot",
-		"System/Volumes/Preboot/Cryptexes",
-		"System/Volumes/Preboot/Cryptexes/OS",
-		"System/Volumes/Preboot/Cryptexes/App",
-	} {
-		p := filepath.Join(root, d)
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			_ = os.Chmod(p, 0o755)
-		}
-	}
-	cryptexLinkDir := filepath.Join(root, "System/Cryptexes")
-	if _, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/OS")); err == nil {
-		if err := ensureTraversableDir(cryptexLinkDir); err != nil {
-			return err
-		}
-		osLink := filepath.Join(cryptexLinkDir, "OS")
-		if _, err := os.Lstat(osLink); os.IsNotExist(err) {
-			if err := os.Symlink("../Volumes/Preboot/Cryptexes/OS", osLink); err != nil {
-				return err
-			}
-		}
-	}
-	if hasMacAppCryptex(root) {
-		if err := ensureTraversableDir(cryptexLinkDir); err != nil {
-			return err
-		}
-		appLink := filepath.Join(cryptexLinkDir, "App")
-		if target, err := os.Readlink(appLink); err != nil || target != "../Volumes/Preboot/Cryptexes/App" {
-			if _, lerr := os.Lstat(appLink); lerr == nil {
-				_ = os.RemoveAll(appLink)
-			}
-			if err := os.Symlink("../Volumes/Preboot/Cryptexes/App", appLink); err != nil {
-				return err
-			}
-		}
-		appsDir := filepath.Join(root, "Applications")
-		if err := ensureTraversableDir(appsDir); err != nil {
-			return err
-		}
-		safariLink := filepath.Join(appsDir, "Safari.app")
-		const wantSafari = "../System/Cryptexes/App/System/Applications/Safari.app"
-		if st, err := os.Lstat(safariLink); os.IsNotExist(err) {
-			if err := os.Symlink(wantSafari, safariLink); err != nil {
-				return err
-			}
-		} else if err == nil && st.Mode()&os.ModeSymlink != 0 {
-			target, rerr := os.Readlink(safariLink)
-			replace := rerr != nil ||
-				target == "../System/Applications/Safari.app" ||
-				target == "/System/Applications/Safari.app"
-			if !replace && target != wantSafari {
-				var resolved string
-				if filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
-					resolved = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(target, "/")))
-				} else {
-					resolved = filepath.Join(appsDir, filepath.FromSlash(target))
-				}
-				if _, serr := os.Stat(resolved); serr != nil {
-					replace = true
-				}
-			}
-			if replace {
-				_ = os.Remove(safariLink)
-				if err := os.Symlink(wantSafari, safariLink); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
-	linkBundledApps := func(srcRel, dstRel, relPrefix string) error {
-		srcDir := filepath.Join(root, srcRel)
-		entries, err := os.ReadDir(srcDir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		dstDir := filepath.Join(root, dstRel)
-		if err := os.MkdirAll(dstDir, 0o755); err != nil {
-			return err
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".app") {
-				continue
-			}
-			dst := filepath.Join(dstDir, name)
-			if _, err := os.Lstat(dst); os.IsNotExist(err) {
-				_ = os.Symlink(relPrefix+"/"+name, dst)
-			}
-		}
-		return nil
-	}
-	if err := linkBundledApps("System/Applications", "Applications", "../System/Applications"); err != nil {
-		return err
-	}
-	return linkBundledApps("System/Applications/Utilities", "Applications/Utilities", "../../System/Applications/Utilities")
-}
-
-// refreshMacDockDefaults upgrades older macOS roots' com.apple.dock.plist once to
-// expose Apps.app and (once App Cryptex is present) Safari.app without overwriting
-// user-customized Dock tiles.
-func refreshMacDockDefaults(root string) error {
-	if !isMac(root) {
-		return nil
-	}
-	dockPlist := filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist")
-	raw, err := os.ReadFile(dockPlist)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	var dock map[string]any
-	if _, err := plist.Unmarshal(raw, &dock); err != nil || dock == nil {
-		return nil
-	}
-	tiles, _ := dock["persistent-apps"].([]any)
-	hasURL := func(want string) bool {
-		for _, item := range tiles {
-			m, _ := item.(map[string]any)
-			td, _ := m["tile-data"].(map[string]any)
-			fd, _ := td["file-data"].(map[string]any)
-			u, _ := fd["_CFURLString"].(string)
-			if strings.TrimSuffix(u, "/") == strings.TrimSuffix(want, "/") {
-				return true
-			}
-		}
-		return false
-	}
-	makeTile := func(guid int, label, url string) map[string]any {
-		return map[string]any{
-			"GUID":      guid,
-			"tile-type": "file-tile",
-			"tile-data": map[string]any{
-				"file-label": label,
-				"file-type":  41,
-				"file-data":  map[string]any{"_CFURLString": url, "_CFURLStringType": 15},
-			},
-		}
-	}
-
-	changed := false
-	appsStamp := filepath.Join(root, macDockAppsStamp)
-	if _, err := os.Stat(filepath.Join(root, "System/Applications/Apps.app")); err == nil {
-		if _, serr := os.Stat(appsStamp); os.IsNotExist(serr) {
-			if !hasURL("file:///System/Applications/Apps.app") {
-				tiles = append([]any{makeTile(1901, "Apps", "file:///System/Applications/Apps.app")}, tiles...)
-				changed = true
-			}
-			_ = os.MkdirAll(filepath.Dir(appsStamp), 0o755)
-			_ = writeFileAtomic(appsStamp, []byte("1\n"))
-		}
-	}
-	safariStamp := filepath.Join(root, macDockSafariStamp)
-	if hasMacAppCryptex(root) {
-		for _, item := range tiles {
-			m, _ := item.(map[string]any)
-			td, _ := m["tile-data"].(map[string]any)
-			fd, _ := td["file-data"].(map[string]any)
-			u, _ := fd["_CFURLString"].(string)
-			trimmed := strings.TrimSuffix(u, "/")
-			if trimmed == "file:///Applications/Safari.app" ||
-				trimmed == "file:///System/Cryptexes/App/System/Applications/Safari.app" {
-				fd["_CFURLString"] = macSafariAppURL
-				td["file-type"] = 41
-				delete(td, "book")
-				delete(td, "file-mod-date")
-				delete(td, "parent-mod-date")
-				changed = true
-			}
-		}
-		if _, serr := os.Stat(safariStamp); os.IsNotExist(serr) {
-			if !hasURL(macSafariAppURL) {
-				insertAt := 0
-				if len(tiles) > 0 && hasURL("file:///System/Applications/Apps.app") {
-					insertAt = 1
-				}
-				safariTile := makeTile(1902, "Safari", macSafariAppURL)
-				next := make([]any, 0, len(tiles)+1)
-				next = append(next, tiles[:insertAt]...)
-				next = append(next, safariTile)
-				next = append(next, tiles[insertAt:]...)
-				tiles = next
-				changed = true
-			}
-			_ = os.MkdirAll(filepath.Dir(safariStamp), 0o755)
-			_ = writeFileAtomic(safariStamp, []byte("1\n"))
-		}
-	}
-	if !changed {
-		return nil
-	}
-	dock["persistent-apps"] = tiles
-	if mc, ok := plistInt(dock["mod-count"]); ok {
-		dock["mod-count"] = mc + 1
-	}
-	out, err := plist.Marshal(dock, plist.BinaryFormat)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicMode(dockPlist, out, 0o600)
 }
 
 // ensureMacSetuidModes restores set-id bits that older fwprep extraction and system
@@ -2980,9 +2714,6 @@ func prepareMacOSData(root string) error {
 	if err := applyMacLoginHint(root); err != nil {
 		return err
 	}
-	if err := ensureMacApplicationsLinks(root); err != nil {
-		return err
-	}
 
 	// 4. First-login preferences (seeded only when absent so re-running fwprep data preserves
 	// user password, login settings, and Dock customizations), plus repeatable system flags.
@@ -3221,9 +2952,6 @@ func repairMacOSData(root string) error {
 	}
 	_ = os.Chmod(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600)
 	if err := ensureMacAdminGroup(root); err != nil {
-		return err
-	}
-	if err := ensureMacApplicationsLinks(root); err != nil {
 		return err
 	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)

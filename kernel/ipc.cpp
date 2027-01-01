@@ -1982,24 +1982,11 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
   m->reply.port = 0;
   m->reply.gen = 0;
   note_inserted_right(meta, reply_port, reply_right, meta.reply_name);
-  uint32_t voucher_port = m->voucher_port;
+  const uint32_t voucher_port = m->voucher_port;
   m->voucher_port = 0;
   if (voucher_port) {
     if (options & 0x800u /*MACH_RCV_VOUCHER*/) {
-      const uint32_t sent = static_cast<uint32_t>(g->ports[voucher_port].kobj_data);
-      const uint32_t persona = trap::received_persona(sent);
-      if (persona != sent) {  // not one this task may take on: its own, in a voucher of its own
-        drop_send(voucher_port);
-        // With no port left it gets no voucher, and so stays in its own persona too.
-        voucher_port = try_alloc_port(Kind::kKobj);
-        if (voucher_port) {
-          Port& v = g->ports[voucher_port];
-          v.kobj = mig::Kobj::kVoucher;
-          v.kobj_data = persona;
-          v.srights = 1;
-        }
-      }
-      if (voucher_port) meta.voucher_name = insert_live(voucher_port, R_SEND);
+      meta.voucher_name = insert_live(voucher_port, R_SEND);
       note_inserted_right(meta, voucher_port, R_SEND, meta.voucher_name);
     } else {
       drop_send(voucher_port);
@@ -3777,32 +3764,17 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->recv) return 17;
-  uint32_t id = e->port;
-  uint32_t id_gen = e->port_gen;
-  NotifyRef deferred_ns{};
-  uint32_t deferred_mscount = 0;
   if (srdelta < 0) {
-    uint32_t dlt = 0u - static_cast<uint32_t>(srdelta);
+    uint32_t dlt = static_cast<uint32_t>(-srdelta);
     if (e->send_urefs >= dlt) {
-      if (port_alive(id, id_gen)) {
-        Port& p = g->ports[id];
-        // Match port_destroy / XNU ipc_right_destruct: emit NO_SENDERS after
-        // kill_port hands off any rescued receive right via PORT_DESTROYED.
-        if (p.ns_notify && static_cast<int64_t>(p.srights) <= static_cast<int64_t>(dlt)) {
-          deferred_ns = p.ns_notify;
-          deferred_mscount = p.mscount;
-          p.ns_notify = {};
-        }
-      }
       e->send_urefs -= dlt;
-      for (uint32_t i = 0; i < dlt && port_alive(id, id_gen); ++i) drop_send(id);
+      for (uint32_t i = 0; i < dlt; ++i) drop_send(e->port);
     }
   }
+  uint32_t id = e->port;
   e->recv = false;
-  if (port_alive(id, id_gen)) kill_port(id);
-  const bool should_free = !e->send_urefs && !e->sonce && !e->dead_urefs;
-  if (deferred_ns) notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
-  if (should_free) free_name(name);
+  kill_port(id);
+  if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
   return 0;
 }
 
@@ -3885,8 +3857,8 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   return 0;
 }
 
-namespace {
-int port_destroy_locked(int task, uint32_t name, int32_t expected_pid) {
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
       (expected_pid >= 0 && g->tasks[task].pid != expected_pid))
     return 16;  // KERN_INVALID_TASK
@@ -3938,12 +3910,6 @@ int port_destroy_locked(int task, uint32_t name, int32_t expected_pid) {
   }
   if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
   return 0;
-}
-}  // namespace
-
-int port_destroy(int task, uint32_t name, int32_t expected_pid) {
-  IpcHold h;
-  return port_destroy_locked(task, name, expected_pid);
 }
 
 namespace {
@@ -4393,18 +4359,8 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
 }
 
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
-  return port_set_attributes_task(g_task, -1, name, flavor, info, count);
-}
-
-int port_set_attributes_task(int task, int32_t expected_pid, uint32_t name, int32_t flavor,
-                             const int32_t* info, uint32_t count) {
   IpcHold h;
-  // Another task's space, through its task port, if the slot is still the task the request
-  // was sent to (as port_extract_right): Firefox's IPC broker sets the queue limit of the
-  // receive right it has just made in a content process (ipc_channel_posix.cc
-  // BrokerTransferSendRight).
-  if (task != g_task && !task_matches(task, expected_pid)) return 16;  // KERN_INVALID_TASK
-  Entry* e = entry_in(task, name);
+  Entry* e = entry(name);
   if (!e) return 15;       // KERN_INVALID_NAME
   if (!e->recv) return 17;  // KERN_INVALID_RIGHT
   if (flavor == 1 /*MACH_PORT_LIMITS_INFO*/) {
@@ -4930,7 +4886,10 @@ int mk_timer_destroy(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   if (!timer_entry(e)) return 4;
-  return port_destroy_locked(g_task, name, -1);
+  e->recv = false;
+  kill_port(e->port);
+  free_name(name);
+  return 0;
 }
 
 int mk_timer_arm(uint32_t name, uint64_t deadline) {

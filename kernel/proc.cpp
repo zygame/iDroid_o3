@@ -102,10 +102,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
-  // Closing a file port's descriptor takes wifi's lock under fileport's.
-  fileport::before_fork();
   wifi::before_fork();
   hostlink::wifi_before_fork();
+  fileport::before_fork();
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
@@ -114,9 +113,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     sysv_shm::after_fork(false);
     iosurface::after_fork(false);
     trap::necp_after_fork();
+    fileport::after_fork(false);
     hostlink::wifi_after_fork(false);
     wifi::after_fork(false);
-    fileport::after_fork(false);
     hostlink::torch_after_fork(false);
     torch::after_fork(false);
     hostlink::volume_after_fork(false);
@@ -167,9 +166,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   sysv_shm::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
-  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -191,7 +190,7 @@ struct Proc {
   bool exited;
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
   bool suspended_spawn;  // distinguish image startup from setpgid/setsid-only publication
-  bool setsid_spawn;     // parent waits for file actions or POSIX_SPAWN_SETSID
+  bool setsid_spawn;     // child requested POSIX_SPAWN_SETSID handshake
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
   bool readers_stopped;          // local kevent users can no longer read shared watches
   bool defer_release;            // teardown began before host death was confirmed
@@ -255,7 +254,6 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
-  int64_t started_ns;             // steady_clock ns when this process started (for respawn tracking)
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   DirtyState dirty;               // whether it is at work, as it says itself (jetsam spares it)
   MemoryStatus memstat;           // jetsam priority, assertions, managed flag, relaunch behavior
@@ -996,9 +994,6 @@ void init_first(int32_t pid) {
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
-  p.started_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                     std::chrono::steady_clock::now().time_since_epoch())
-                     .count();
   g_self = 0;
   g_task_hold = &self().hold;
 }
@@ -1800,10 +1795,6 @@ static bool duo_disable_apt(const char* machine, const char* panel, const char* 
     _exit(127);
   }
   {
-    shm::Hold h(g->lock);
-    memcpy(self().image.uuid, exe.uuid, sizeof exe.uuid);
-  }
-  {
     // XNU clears per-thread assumed credentials (UT_SETUID / settid) on exec.
     clear_assumed_identity();
     char host_path[path::kMax], canonical_path[path::kMax];
@@ -1871,7 +1862,7 @@ static bool duo_disable_apt(const char* machine, const char* panel, const char* 
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
   th->call_state = 0;
-  th->suspend_count = th->suspend_holds = 0;
+  th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
   // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
@@ -2038,7 +2029,7 @@ bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
-  while (true) shm::wait_for_signal();  // (until the host ends the process)
+  while (true) pause();  // (until the host ends the process)
 }
 
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
@@ -2346,9 +2337,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
-    // WebKit helpers sit behind idle non-core daemons so a transient dip below severe_pct
-    // sheds background daemons first instead of reloading the foreground page in the same tick.
-    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 2 : -1;
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
@@ -2356,7 +2345,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
-    return pct < levels.critical_pct ? 3 : -1;
+    return pct < levels.critical_pct ? 2 : -1;
   }
   return -1;
 }
@@ -2401,15 +2390,12 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
   const long swap_used_pct = swap_used * 100 / total_kb;
   const ShedLevels levels = shed_levels(total_kb);
   const bool hidden_long = hidden_for_ns >= 30 * kSec;
-  const bool low_ram = total_kb <= kLowRamTotalKb;
 
   if (!is_mac) {
     // Scale suspended user-app LRU retention with host RAM capacity (rounded GiB: ~5-6 on 6 GB,
     // ~7-8 on 8 GB, ~11 on 12 GB, ~15 on 16 GB phones) so higher-RAM devices keep recent apps
     // warm for instant switching and SpringBoard scene-snapshot transitions, while keeping
     // helper .apps bounded separately and dropping smoothly under tighter RAM pressure.
-    // On <= 6.5 GiB devices (4 GB / 6 GB phones), trim suspended apps sooner so ZRAM does not
-    // starve SpringBoard, backboardd, gpu-host, or cold app launches.
     const int ram_gb = static_cast<int>((total_kb + 512L * 1024) / (1024L * 1024));
     if (pct < levels.severe_pct) {
       p.keep_suspended_apps = 1;
@@ -2417,43 +2403,35 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
       p.min_suspended_ns = 15 * kSec;
       p.swap_budget = 4;
     } else if (pct < levels.ondemand_pct) {
-      p.keep_suspended_apps = low_ram ? 1 : std::clamp((ram_gb + 1) / 3, 2, 6);
+      p.keep_suspended_apps = std::clamp((ram_gb + 1) / 3, 2, 6);
       p.keep_suspended_helpers = 0;
-      p.min_suspended_ns = (low_ram ? 30 : 45) * kSec;
-      p.swap_budget = low_ram ? 6 : 4;
+      p.min_suspended_ns = 45 * kSec;
+      p.swap_budget = 4;
     } else if (hidden_long && (swap_used_pct >= 25 || pct < 30)) {
-      p.keep_suspended_apps = low_ram
-                                  ? (pct < 20 ? 1 : 2)
-                                  : (pct < 18 ? std::clamp((ram_gb + 1) / 3, 2, 6)
-                                              : std::clamp((ram_gb + 1) / 2, 3, 9));
+      p.keep_suspended_apps = pct < 18 ? std::clamp((ram_gb + 1) / 3, 2, 6)
+                                       : std::clamp((ram_gb + 1) / 2, 3, 9);
       p.keep_suspended_helpers = 0;
-      p.min_suspended_ns = (low_ram ? 45 : 60) * kSec;
-      p.swap_budget = low_ram ? 6 : 4;
-    } else if ((low_ram ? swap_used_pct >= 35 : swap_used_pct >= 40) && pct < 35) {
-      p.keep_suspended_apps = low_ram ? 2 : std::clamp((ram_gb * 3 + 2) / 4, 4, 12);
-      p.keep_suspended_helpers = low_ram ? 0 : 1;
-      p.min_suspended_ns = (low_ram ? 60 : 180) * kSec;
-      p.swap_budget = low_ram ? 6 : 4;
+      p.min_suspended_ns = 60 * kSec;
+      p.swap_budget = 4;
+    } else if (swap_used_pct >= 40 && pct < 35) {
+      p.keep_suspended_apps = std::clamp((ram_gb * 3 + 2) / 4, 4, 12);
+      p.keep_suspended_helpers = 1;
+      p.min_suspended_ns = 180 * kSec;
+      p.swap_budget = 4;
     }
   }
 
-  // Require either tight host MemAvailable (< 22%, or < 25% on <= 6.5 GiB phones) or bloated
-  // guest process count (> 140 in foreground / > 110 in background; > 95 / > 75 on <= 6.5 GiB
-  // phones) before shedding idle daemons on system-wide swap alone, so another Android app's
-  // zram usage never triggers daemon shedding during a clean iOS boot.
+  // Require either tight host MemAvailable (< 22%) or bloated guest process count (> 140 in
+  // foreground, > 110 in background) before shedding idle daemons on system-wide swap alone,
+  // so another Android app's zram usage never triggers daemon shedding during a clean iOS boot.
   const bool fg_daemon_pressure =
-      low_ram ? (swap_used_pct >= 30 && (pct < 25 || (pct < 32 && live_procs > 95)))
-              : (swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140)));
+      swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140));
   const bool bg_daemon_pressure =
-      low_ram ? (hidden_long && swap_used_pct >= 20 && pct < 35 &&
-                 (live_procs == 0 || live_procs > 75))
-              : (hidden_long && swap_used_pct >= 25 && pct < 35 &&
-                 (live_procs == 0 || live_procs > 110));
+      hidden_long && swap_used_pct >= 25 && pct < 35 && (live_procs == 0 || live_procs > 110);
   if (fg_daemon_pressure || bg_daemon_pressure) {
     p.shed_idle_daemons = true;
-    p.early_appex_limit = low_ram ? 4 : 8;
-    const int min_budget = low_ram ? 6 : 4;
-    if (p.swap_budget < min_budget) p.swap_budget = min_budget;
+    p.early_appex_limit = 8;
+    if (p.swap_budget < 4) p.swap_budget = 4;
   }
 
   if (fg_daemon_pressure || bg_daemon_pressure || (hidden_long && p.swap_budget > 0)) {
@@ -2483,31 +2461,18 @@ bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_
 }
 
 IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
-                                bool is_mac, long total_kb) {
+                                bool is_mac) {
   IdleExitPolicy p{};
   // XNU disables the long-idle reaper on macOS (MEMORYSTATUS_REAPER_ENABLED_DEFAULT = FALSE).
   if (is_mac) return p;
   constexpr int64_t kSec = 1000000000LL;
-  const bool low_ram = total_kb > 0 && total_kb <= kLowRamTotalKb;
   // Let boot and initial migrations settle before proactive idle-exit begins.
-  if (uptime_ns < (low_ram ? 60 : 90) * kSec) return p;
+  if (uptime_ns < 90 * kSec) return p;
   // XNU's long-idle reaper defaults to 300 s (MEMORYSTATUS_REAPER_MIN_AGE_SECS_DEFAULT) below
   // its ~16% available-page threshold and rescans every 30 s. On ZRAM-backed Android hosts,
   // kswapd keeps MemAvailable well above 16% while idle boot daemons accumulate >1 GiB of
   // swap, so we gate by live process count and use 120 s foreground (240 s for kDefer) / 30 s
   // background (matching XNU's rescan interval) to reclaim one-shot daemons before ZRAM swells.
-  // On <= 6.5 GiB phones, tighten thresholds so idle boot daemons are reaped before swap fills
-  // ZRAM and stalls cold app launches.
-  if (low_ram) {
-    if (hidden_for_ns >= 15 * kSec && live_procs > 50) {
-      p.min_idle_ns = 20 * kSec;
-      p.budget = 4;
-    } else if (live_procs > 60) {
-      p.min_idle_ns = 45 * kSec;
-      p.budget = 4;
-    }
-    return p;
-  }
   if (hidden_for_ns >= 15 * kSec && live_procs > 65) {
     p.min_idle_ns = 30 * kSec;
     p.budget = 3;
@@ -3036,7 +3001,7 @@ void shed_under_pressure() {
                               ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
                                                      hidden_for, is_mac, live_procs)
                               : SwapPressurePolicy{};
-  const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac, total_kb);
+  const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   const bool unfolding = sp.shed_idle_daemons &&
                          cd_unfold_limit(now, hidden_since != 0, pct, levels.ondemand_pct);
@@ -3104,8 +3069,7 @@ void shed_under_pressure() {
         victims[n].host = p.host_pid;
         victims[n].tier = tier;
         victims[n].from_swap_policy = from_swap_policy;
-        victims[n].stamp_ns = tier == 0 ? p.started_ns
-                                        : (from_swap_policy ? p.dirty.tracked_at_ns : 0);
+        victims[n].stamp_ns = from_swap_policy ? p.dirty.tracked_at_ns : 0;
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
@@ -3197,7 +3161,7 @@ void shed_under_pressure() {
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;
-  for (int tier = 0; tier <= 3 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
     for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
       if (victims[i].tier != tier) continue;
       bool charge_swap = false;
@@ -3216,12 +3180,10 @@ void shed_under_pressure() {
         if (orig_killed >= orig_budget) continue;
       }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      // Swap use (and on <= 6.5 GiB phones, ondemand_pct) can stay triggered however much is shed.
-      // A daemon or active wallpaper/widget extension that came straight back is in use: spare it,
-      // as step 3 does, or it is killed and started again for as long as iOS runs. Not once memory
-      // itself is low (< low_pct): what it holds until it is back may keep the guest above severe.
-      const bool respawn_guarded = (victims[i].from_swap_policy || tier == 0) && pct >= low_pct;
-      if (respawn_guarded && victims[i].stamp_ns > 0 &&
+      // Swap use can stay high however much is shed. A daemon that came straight back is in use:
+      // spare it, as step 3 does, or it is killed and started again for as long as iOS runs. Not
+      // once memory itself is low: what it holds until it is back may keep the guest above severe.
+      if (victims[i].from_swap_policy && pct >= low_pct &&
           !idle_history.may_reap(victims[i].path, victims[i].stamp_ns)) {
         continue;
       }
@@ -3237,13 +3199,11 @@ void shed_under_pressure() {
       }
       record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
-      if (respawn_guarded) idle_history.reaped(victims[i].path, now);
+      if (victims[i].from_swap_policy) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
-           tier == 3 ? ", at work" : "");
+           tier == 2 ? ", at work" : "");
     }
-    // Wait one tick to re-sample MemAvailable after shedding lower tiers unless memory is critical.
-    if (tier == 1 && orig_killed > 0 && pct >= levels.critical_pct) break;
   }
 
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
@@ -3729,63 +3689,6 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::steady_clock::ti
 
 namespace {
 
-// The spawn child has its own Mach namespace. Resolve PSFA_FILEPORT_DUP2
-// (Darwin _psfa_action_t, XNU bsd/sys/spawn_internal.h) in the caller's
-// namespace, keeping the fileport key in unused space in our private copy.
-static int resolve_spawn_fileports(std::vector<uint8_t>& actions, bool setexec, bool& needed) {
-  for (size_t i = 0; i < actions.size(); i += 1040) {
-    int type, target;
-    uint32_t name;
-    memcpy(&type, &actions[i], 4);
-    if (type != 4) continue;
-    memcpy(&name, &actions[i + 4], 4);
-    memcpy(&target, &actions[i + 8], 4);
-    if (target < 0 || target >= static_cast<int>(fileport::kOpenFiles) ||
-        (setexec && trap::is_internal_exec_fd(target))) return d::EBADF_;
-    uint64_t key;
-    if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return d::EINVAL_;
-    memcpy(&actions[i + 16], &key, sizeof key);
-    needed = true;
-  }
-  return 0;
-}
-
-static int spawn_dup2(int fd, int target, bool setexec) {
-  if (trap::replace_guest_slot(fd, target, 0) < 0) return d::err(errno);
-  if (fd != target) {
-    if (setexec) kevent::fd_duplicated(fd, target);
-    trap::net_fd_closed(target);
-    trap::necp_duplicated(fd, target);
-    fsevents::fd_duplicated(fd, target);
-  }
-  return 0;
-}
-
-// Materialize the file only in the child. Closing even a temporary duplicate
-// in the parent would release its POSIX record locks on a regular file.
-static int spawn_fileport_dup2(uint64_t key, int target, bool setexec) {
-  bool duplicated = false;
-  // SETEXEC has no separate child. Free the destination so a queued regular
-  // file can be received directly there without closing a temporary copy.
-  if (setexec) {
-    kevent::fd_gone(target);
-    trap::net_fd_closed(target);
-    fsevents::forget(target);
-    trap::close_guest_slot(target);
-  }
-  int fd = fileport::copy(key, &duplicated, setexec ? target : -1);
-  if (fd < 0) return d::err(errno);
-  if (!duplicated) trap::net_fd_received(fd);
-  fsevents::fd_received(fd);
-  if (fd == target) return fcntl(fd, F_SETFD, 0) < 0 ? d::err(errno) : 0;
-  int error = spawn_dup2(fd, target, setexec);
-  kevent::fd_gone(fd);
-  trap::net_fd_closed(fd);
-  fsevents::forget(fd);
-  trap::close_guest_slot(fd);
-  return error;
-}
-
 // Whether two spellings (/var or /private/var, a trailing slash) name the same container.
 bool same_container(const char* a, const char* b) {
   char x[sandbox::kMaxSubjectLen], y[sandbox::kMaxSubjectLen];
@@ -3832,8 +3735,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t spawn_jetsam_priority = 0;
   idroid::cred::SpawnPosixCred spawn_pcred;
   bool have_pcred = false;
-  uint32_t persona[4] = {};
-  bool have_persona = false;
   std::vector<uint8_t> fa_actions;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
@@ -3876,16 +3777,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
              spawn_pcred.flags, spawn_pcred.uid, spawn_pcred.gid, spawn_pcred.ngroups);
       }
     }
-    if (desc[10] >= 16 && desc[11]) {
-      // _posix_spawn_persona_info: id, flags, uid, gid, ...
-      if (!trap::copy_in(persona, desc[11], sizeof persona)) return trap::Sys::fail(d::EFAULT_);
-      // As on XNU, an exec in place takes none: a process keeps the persona it was spawned with,
-      // and self_persona() reads it without a lock.
-      if (flags & 0x40) return trap::Sys::fail(d::ENOTSUP_);
-      have_persona = true;
-      ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
-           persona[2], persona[3]);
-    }
   }
   bool resolved = false;
   if (!may_fork()) {
@@ -3922,6 +3813,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical, effective_cwd[0] ? effective_cwd : nullptr))
     return trap::Sys::fail(e);
 
+  uint32_t persona[4] = {};
+  bool have_persona = false;
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
@@ -3983,6 +3876,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
         }
       }
+    }
+    if (desc[10] >= 16 && desc[11]) {
+      // _posix_spawn_persona_info: id, flags, uid, gid, ...
+      if (!trap::copy_in(persona, desc[11], sizeof persona)) return trap::Sys::fail(d::EFAULT_);
+      have_persona = true;
+      ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
+           persona[2], persona[3]);
     }
   }
   struct SpawnPortAction {
@@ -4046,11 +3946,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!found) return trap::Sys::fail(d::EPERM_);
     }
   }
-  bool has_fileports = false;
-  if (int e = resolve_spawn_fileports(fa_actions, setexec, has_fileports)) return trap::Sys::fail(e);
-  // The caller may drop its last send right immediately after spawn returns.
-  // Reuse the session setup handshake to wait until the child has copied it.
-  const bool wait_setup = want_setsid || has_fileports;
   if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   if (setexec && (want_setpgroup || want_setsid)) {
     // XNU (bsd/kern/kern_exec.c) ends the process with SIGKILL when SETEXEC cannot apply
@@ -4101,6 +3996,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
+    if (have_persona) {
+      shm::Hold h(g->lock);
+      adopt_persona(self(), persona);
+    }
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
@@ -4146,9 +4045,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
-    p.started_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                       .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
@@ -4172,8 +4068,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
-    p.setsid_spawn = wait_setup;
-    p.spawn_pending = p.suspended_spawn || want_setpgroup || wait_setup;
+    p.setsid_spawn = want_setsid;
+    p.spawn_pending = p.suspended_spawn || want_setpgroup || want_setsid;
     const int64_t spawn_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count();
@@ -4223,7 +4119,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     published.send();
     Proc& child = g->procs[pslot];
     const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    if (wait_setup) {
+    if (want_setsid) {
       if (int error = await_setsid(child, host, startup_deadline))
         return finish(trap::Sys::fail(error));
     } else if (want_setpgroup) {
@@ -4246,7 +4142,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (int error = await_suspended_image(child, host, startup_deadline))
         return finish(trap::Sys::fail(error));
     }
-    if ((flags & 0x80) || want_setpgroup || wait_setup) {
+    if ((flags & 0x80) || want_setpgroup || want_setsid) {
       shm::Hold h(g->lock);
       child.spawn_pending = false;
     }
@@ -4284,23 +4180,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     threads::kill_others();
     trap::reset_sync_after_fork();
     gpu::reset_after_fork();
-    iokit::forget_credentials();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
     set_cwd(path::process_cwd());
   }
-  auto fail_setup = [&](int err) {
-    if (setexec) trap::guest_crashed(SIGKILL);
-    if (have_pcred) clear_assumed_identity();
-    {
-      shm::Hold h(g->lock);
-      self().setsid_err = err;
-    }
-    self().setsid_state.store(2, std::memory_order_release);
-    shm::futex_wake_all(&self().setsid_state);
-    on_exit(127 << 8);
-    _exit(127);
-  };
   // File actions (copied and validated in the parent before fork/exec).
   bool keep[1025] = {};
   std::vector<int> keep_high;
@@ -4312,14 +4195,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     memcpy(&fd, act + 4, 4);
     if (type >= 0 && type <= 3 &&
         (fileport::is_endpoint(fd) || is_image_fd(fd) || gpu::is_host_pidfd(fd))) continue;
-    if (type == 2 || type == 4) {
+    if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      // A parent-only descriptor (e.g. kevent's epoll fd) may have been
-      // released by reset_after_fork. Check the actual destination here.
-      if (type == 4 && trap::is_internal_exec_fd(nfd)) fail_setup(d::EBADF_);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (static_cast<unsigned>(nfd) < 1024) keep[static_cast<unsigned>(nfd)] = true;
+      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       else if (nfd >= 1024) keep_high.push_back(nfd);
     } else if (type != 1) {
       if (fd >= 0 && fd < 1024) keep[fd] = true;
@@ -4369,18 +4249,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         memcpy(&nfd, act + 8, 4);
         // As on XNU, dup2(fd, fd) leaves CLOEXEC set. INHERIT (case 3)
         // explicitly clears it, as does duplication onto another slot.
-        spawn_dup2(fd, nfd, setexec);
+        if (trap::replace_guest_slot(fd, nfd, 0) >= 0 && fd != nfd) {
+          if (setexec) kevent::fd_duplicated(fd, nfd);
+          trap::net_fd_closed(nfd);
+          trap::necp_duplicated(fd, nfd);
+          fsevents::fd_duplicated(fd, nfd);
+        }
         break;
       }
       case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-      case 4: {  // FILEPORT_DUP2
-        uint64_t key;
-        int target;
-        memcpy(&key, act + 16, sizeof key);
-        memcpy(&target, act + 8, 4);
-        if (int err = spawn_fileport_dup2(key, target, setexec)) fail_setup(err);
-        break;
-      }
       case 5: {  // CHDIR
         const char* raw_dir = reinterpret_cast<const char*>(act + 8);
         const size_t len = strnlen(raw_dir, 1024);
@@ -4424,15 +4301,25 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       for (int fd : extra) close_unlisted(fd);
     }
   }
-  if (wait_setup) {
+  if (flags & 0x400) {
     if (!setexec) {
       // Apply SETPGROUP (if also requested) then SETSID after file actions, matching
       // XNU (bsd/kern/kern_exec.c). Publication happens below once requested signal
       // attributes (SETSIGDEF / SETSIGMASK) have also taken effect.
       int err = 0;
       if (want_setpgroup) err = proc::setpgid(0, spawn_pgroup).err;
-      if (!err && want_setsid) err = proc::setsid().err;
-      if (err) fail_setup(err);
+      if (!err) err = proc::setsid().err;
+      if (err) {
+        if (have_pcred) clear_assumed_identity();
+        {
+          shm::Hold h(g->lock);
+          self().setsid_err = err;
+        }
+        self().setsid_state.store(2, std::memory_order_release);
+        shm::futex_wake_all(&self().setsid_state);
+        on_exit(127 << 8);
+        _exit(127);
+      }
     }
   } else if (want_setpgroup && !setexec) {
     (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -4444,8 +4331,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
-  if (wait_setup && !setexec) {
-    // Publish setup completion only after file actions and requested signal attributes
+  if (want_setsid && !setexec) {
+    // Publish SETSID completion only after file actions and requested signal attributes
     // have taken effect so immediate group signalling observes the child's signal state.
     self().setsid_state.store(1, std::memory_order_release);
     shm::futex_wake_all(&self().setsid_state);
@@ -4490,9 +4377,6 @@ trap::Sys fork() {
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
-    p.started_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                       .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
@@ -4864,18 +4748,13 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   return true;
 }
 
-static uint32_t persona_of(const Proc& p) {
-  if (p.persona == kNoPersona && (identity::watch() || identity::tv())) return kSystemPersona;
-  return p.persona;
-}
-
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? persona_of(*p) : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && (identity::watch() || identity::tv())) return kSystemPersona;
+  return p->persona;
 }
-
-uint32_t self_persona() { return persona_of(self()); }
 
 int32_t asid() {
   int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
@@ -5730,26 +5609,6 @@ int terminate_process(int32_t gpid) {
   return 0;
 }
 
-// Whether a signal this process causes itself is handed to the host. pid 1 is left alone by a
-// signal it does not catch: its end would be the system's.
-static bool host_takes_own(int dsig) {
-  return self().pid == 1 ? guest_signal_is_caught(dsig) : guest_signal_for_host(dsig);
-}
-
-// Whether kill() of the calling process itself is not handed to the host.
-static bool keep_from_self(int sig, int dsig) {
-  if (sig == SIGKILL || sig == SIGSTOP || sig == SIGCONT) return false;
-  return !host_takes_own(dsig);
-}
-
-void signal_self(int dsig) {
-  const int sig = darwin_signal_to_linux(dsig);
-  if (sig <= 0) return;
-  post_signal(self().pid, dsig);
-  if (host_takes_own(dsig)) ::kill(getpid(), sig);
-  else ILOG(kMissing, "signal %d to itself: not sent", dsig);
-}
-
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -5788,20 +5647,14 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         // Posted to every live target of the group, as XNU does (a signal a process ignores
         // still posts its note), whether or not it is delivered below.
         gpids[nposts++] = p.pid;
-        if (p.pid == self().pid && dsig != 0 && keep_from_self(sig, dsig)) continue;
+        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+            !guest_signal_is_caught(dsig))
+          continue;
         targets[ntargets] = p.host_pid;
         target_gpids[ntargets] = p.pid;
         ++ntargets;
       }
     }
-    // The caller last: a signal that ends it does so as it is sent, and XNU has given the whole
-    // group its signal by then.
-    for (int i = 0; i + 1 < ntargets; ++i)
-      if (target_gpids[i] == self().pid) {
-        std::swap(targets[i], targets[ntargets - 1]);
-        std::swap(target_gpids[i], target_gpids[ntargets - 1]);
-        break;
-      }
     // Post first, so a group that holds only this process still fires its note even when the
     // signal is not delivered to it below (XNU posts an ignored signal's note). A zero signal
     // only probes, so it posts nothing. With nobody to signal, a group that exists answers
@@ -5849,8 +5702,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
   // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
   post_signal(gpid, dsig);
-  if (gpid == self().pid && keep_from_self(sig, dsig)) {
-    ILOG(kMissing, "kill(self, %d): not sent", dsig);
+  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+      !guest_signal_is_caught(static_cast<int>(a[1]))) {
+    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
   if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
@@ -6278,45 +6132,7 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
       if (!p) return trap::Sys::fail(d::ESRCH_);
       p->memstat.memlimit_active = props.memlimit_active;
       p->memstat.memlimit_inactive = props.memlimit_inactive;
-      p->memstat.memlimit_active_fatal = props.memlimit_active_attr & MemoryStatus::kMemlimitFatal;
-      p->memstat.memlimit_inactive_fatal =
-          props.memlimit_inactive_attr & MemoryStatus::kMemlimitFatal;
       p->memstat.state |= MemoryStatus::kMemlimitSet;
-      return trap::Sys::ok(0);
-    }
-
-    case MemoryStatus::kCmdGetMemlimitProperties: {
-      // JavaScriptCore sizes its heap, WebKit's caches and WebAssembly's memories by this.
-      if (!may_control()) return trap::Sys::fail(d::EPERM_);
-      // XNU arm64 memorystatus_memlimit_properties2_t: the first form, and what a debug kernel
-      // adds to the limit (bsd/sys/kern_memorystatus.h).
-      struct MemlimitProperties2 {
-        MemlimitProperties v1;
-        uint32_t increase_mb, increase_bytes;
-      };
-      static_assert(sizeof(MemlimitProperties2) == 24);
-      if (pid == 0 || !buffer ||
-          (buffersize != sizeof(MemlimitProperties) && buffersize != sizeof(MemlimitProperties2)))
-        return trap::Sys::fail(d::EINVAL_);
-      MemoryStatus own{};
-      {
-        shm::Hold h(g->lock);
-        const Proc* p = lookup(pid);
-        if (!p) return trap::Sys::fail(d::ESRCH_);
-        if (p->memstat.state & MemoryStatus::kMemlimitSet) own = p->memstat;
-      }
-      // Without a limit of its own (0 or less) a process has the system-wide one, which XNU
-      // always marks as fatal, also when it was set by its value.
-      const int32_t system_mb = static_cast<int32_t>(mig::task_limit_bytes() >> 20);
-      auto limit = [&](int32_t mb) { return mb > 0 ? mb : system_mb; };
-      auto attr = [&](int32_t mb, bool fatal) {
-        return fatal || limit(mb) == system_mb ? MemoryStatus::kMemlimitFatal : 0u;
-      };
-      const MemlimitProperties2 props{
-          {limit(own.memlimit_active), attr(own.memlimit_active, own.memlimit_active_fatal),
-           limit(own.memlimit_inactive), attr(own.memlimit_inactive, own.memlimit_inactive_fatal)},
-          0, 0};
-      if (!trap::copy_out(buffer, &props, buffersize)) return trap::Sys::fail(d::EFAULT_);
       return trap::Sys::ok(0);
     }
 

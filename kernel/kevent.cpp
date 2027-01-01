@@ -725,33 +725,6 @@ void update_epoll(int fd) {
   set_epoll_events(fd, events);
 }
 
-// A stream socket's read and write filters stay quiet until the connect, connectx or listen
-// that releases its waiting entry, so Linux's hangup on a socket with no peer never reaches
-// the guest (epoll_arm). Deciding that from the entry alone left a socket that arrives
-// already connected -- sent over SCM_RIGHTS, or connected through a descriptor another
-// process holds -- waiting for a call that never comes here, and the guest waited with it.
-// Ask the socket instead: while the entry is there, defer only while the socket is not
-// listening and has no peer.
-//
-// Only a stream socket has a connect or a listen to read that way. The PF_SYSTEM control
-// socket is a datagram pair whose host ends are connected from the moment they exist
-// (bsd_net), waiting for the guest's connect; taking its peer for the guest's would arm
-// EVFILT_WRITE early, and an EV_CLEAR consumer would miss the edge the connect makes.
-bool still_waiting_for_connect(int fd) {
-  if (!waiting_socket(fd)) return false;
-  int type = 0;
-  socklen_t type_len = sizeof type;
-  getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len);
-  if (type != SOCK_STREAM) return true;
-  int listening = 0;
-  socklen_t listening_len = sizeof listening;
-  getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &listening_len);
-  if (listening) return false;
-  sockaddr_storage peer{};
-  socklen_t peer_len = sizeof peer;
-  return getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0;
-}
-
 // EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
 // EV_CLEAR would replay writable events every time the read side is armed.
 bool persistent_edge(uint16_t flags) {
@@ -777,14 +750,11 @@ int register_edge(int i, int fd) {
   mark_tracked_fd(static_cast<int>(k.kev.ident));
   // Reserve the private duplicate at EV_ADD, so any allocation error reaches
   // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
-  if (still_waiting_for_connect(static_cast<int>(k.kev.ident))) {
+  if (waiting_socket(static_cast<int>(k.kev.ident))) {
     k.edge_fd = fd;
     k.watch_key = 0;
     return 0;
   }
-  // A connect or listen for this socket arms the same knote through arm_waiting(), and a
-  // second EPOLL_CTL_ADD on that descriptor fails with EEXIST.
-  if (k.watch_key && k.edge_fd == fd) return 0;
   return arm_edge(i, fd, EPOLL_CTL_ADD);
 }
 
@@ -839,7 +809,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
   uint32_t mask = 0;
   if (fflags & (NOTE_DELETE | NOTE_REVOKE)) mask |= IN_DELETE_SELF;
   if (fflags & (NOTE_WRITE | NOTE_EXTEND)) {
-    mask |= IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
+    mask |= IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
   }
   // The watched descriptor keeps the file open, so its removal comes as IN_ATTRIB too:
   // IN_DELETE_SELF waits for the last close.
@@ -852,7 +822,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
 uint32_t vnode_notes_from_inotify(uint32_t mask) {
   uint32_t notes = 0;
   if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) notes |= NOTE_DELETE | NOTE_LINK | NOTE_REVOKE;
-  if (mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
     notes |= NOTE_WRITE | NOTE_EXTEND;
   if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB;  // and vnode_link_notes
   if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
@@ -888,12 +858,24 @@ void arm_vnode_watch(int i, int fd, bool counted = false) {
     }
     return;
   }
-  if (!ensure_vnode_fd()) return;
-  // By the descriptor, not by the file's name: that one may be another file's by now, and of a
-  // symbolic link (O_SYMLINK) it would lead on to the link's target.
-  char path[64];
-  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-  int wd = inotify_add_watch(g_vnode_fd, path, inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
+  char proc_fd[64];
+  snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+  char path_buf[PATH_MAX];
+  ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
+  if (plen <= 0 || !ensure_vnode_fd()) return;
+  path_buf[plen] = '\0';
+  static constexpr const char kDeleted[] = " (deleted)";
+  if (plen >= static_cast<ssize_t>(sizeof kDeleted - 1) &&
+      strcmp(path_buf + plen - (sizeof kDeleted - 1), kDeleted) == 0) {
+    uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
+    if (matched) {
+      k.vnode_pending |= matched;
+      activate(i);
+    }
+    return;
+  }
+  int wd = inotify_add_watch(g_vnode_fd, path_buf,
+                             inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
   if (wd >= 0) k.vnode_wd = wd;
 }
 
@@ -922,9 +904,6 @@ void drain_vnode_events() {
     while (off + static_cast<ssize_t>(sizeof(inotify_event)) <= n) {
       const auto* ev = reinterpret_cast<const inotify_event*>(buf + off);
       off += static_cast<ssize_t>(sizeof(inotify_event)) + static_cast<ssize_t>(ev->len);
-      // A name: an entry of the watched folder. The folder itself changes only when one comes, goes
-      // or is renamed, not when a file in it is written or has its mode changed.
-      if (ev->len && !(ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))) continue;
       uint32_t notes = vnode_notes_from_inotify(ev->mask);
       for (int j = 0; j < g_knote_end; ++j) {
         Knote& k = g_knotes[j];
@@ -1393,7 +1372,7 @@ void epoll_arm(int i) {
   // offline"). Armed once the socket connects or listens (socket_ready).
   if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
        k.kev.filter == EVFILT_EXCEPT) &&
-      still_waiting_for_connect(static_cast<int>(k.kev.ident)))
+      waiting_socket(static_cast<int>(k.kev.ident)))
     return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));

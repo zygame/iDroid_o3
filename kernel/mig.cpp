@@ -654,46 +654,10 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
-// host_statistics[64] flavors other than the VM ones. Their numbers overlap host_info's
-// (host_info.h): 1 and 3 are the load averages and CPU ticks here, basic and scheduling info there.
-// 0: `cap` is too small for the flavor.
-uint32_t host_statistics(int32_t flavor, int32_t* out, uint32_t cap) {
-  switch (flavor) {
-    case 1: {  // HOST_LOAD_INFO: avenrun[3], mach_factor[3], in thousandths (LOAD_SCALE)
-      if (cap < 6) return 0;
-      struct sysinfo si{};
-      sysinfo(&si);
-      const int64_t cpus = ncpu();
-      for (int i = 0; i < 3; ++i) {
-        const int64_t load = static_cast<int64_t>(si.loads[i]) * 1000 >> SI_LOAD_SHIFT;
-        out[i] = static_cast<int32_t>(load);
-        // The CPUs left idle, or each runnable thread's share once there are none.
-        out[3 + i] = static_cast<int32_t>(load <= cpus * 1000 ? cpus * 1000 - load
-                                                             : cpus * 1000 * 1000 / (load + 1000));
-      }
-      return 6;
-    }
-    case 3: {  // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks of all CPUs
-      if (cap < 4) return 0;
-      const int cpus = ncpu();
-      std::vector<uint32_t> ticks(cpus * 4, 0);
-      processor_load(ticks.data(), cpus);
-      uint32_t sum[4] = {};
-      for (int i = 0; i < cpus * 4; ++i) sum[i % 4] += ticks[i];
-      memcpy(out, sum, sizeof sum);
-      return 4;
-    }
-    default: {
-      uint32_t n = cap > 64 ? 64 : cap;
-      memset(out, 0, n * 4);
-      ILOG(kMissing, "host_statistics flavor %d: zeroes", flavor);
-      return n;
-    }
-  }
-}
-
 uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
-  const uint64_t limit = task_limit_bytes();
+  uint64_t total = memsize();
+  uint64_t limit = total / 2;
+  if (limit < (1536ull << 20)) limit = 1536ull << 20;
   uint64_t remaining = limit > rss ? limit - rss : 0;
   const auto pressure = proc::memory_pressure();
   if (pressure.incomplete || pressure.level < 25) {
@@ -785,12 +749,8 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 14:  // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
       return 0;
-    case 19: {  // TASK_EXTMOD_INFO: task_uuid followed by six 64-bit counters
-      proc::ExecImage image;
-      if (cap < 16 || !proc::image_of(pid, nullptr, 0, &image)) return 0;
-      memcpy(out, image.uuid, sizeof image.uuid);
-      return 16;
-    }
+    case 19:  // TASK_EXTMOD_INFO (16-byte uuid + vm_extmod_statistics_data_t 6 * int64_t = 16 words)
+      return cap < 16 ? 0 : 16;
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       proc::Cred cr{};
@@ -903,8 +863,6 @@ uint32_t resident_pages(uint64_t lo, uint64_t hi, uint64_t scan_limit) {
 }
 
 }  // namespace
-
-uint64_t task_limit_bytes() { return std::max<uint64_t>(memsize() / 2, 1536ull << 20); }
 
 uint64_t self_limit_bytes_remaining() {
   uint64_t vsize = 0, rss = 0, rss_peak = 0;
@@ -1068,12 +1026,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                  (rq.id == gen::MIG_host_statistics_from_user && flavor == 4)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
-      } else if (rq.id == gen::MIG_host_info) {
-        got = host_info(flavor, buf, cnt);
       } else {
-        got = host_statistics(flavor, buf, cnt);
+        got = host_info(flavor, buf, cnt);
       }
-      if (!got && rq.id != gen::MIG_host_info && flavor >= 1 && flavor <= 4) {
+      if (!got && rq.id != gen::MIG_host_info && (flavor == 2 || flavor == 4)) {
         n = r.simple(KERN_FAILURE);
         return 0;
       }
@@ -2029,10 +1985,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_set_attributes: {
-      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[]) in the space of the
-      // task the request was sent to. Another task's too: Firefox's IPC broker gives the
-      // receive right it made in a content process a queue limit of 1 this way
-      // (ipc_channel_posix.cc BrokerTransferSendRight), and a refusal ends every tab.
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
       uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
       if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
         n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
@@ -2042,10 +1995,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(16 /*KERN_INVALID_TASK*/);
         return 0;
       }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       int32_t info[10] = {};
       if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
-      n = r.simple(ipc::port_set_attributes_task(static_cast<int>(rq.kobj_data), rq.kobj_pid,
-                                                 arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
       return 0;
     }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here

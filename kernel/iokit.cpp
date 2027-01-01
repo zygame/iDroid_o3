@@ -30,14 +30,12 @@
 #include <new>
 #include <span>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "aks.h"
 #include "acm.h"
-#include "acm_password.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "carplay_touch.h"
@@ -57,7 +55,6 @@
 #include "lock.h"
 #include "log.h"
 #include "object_list.h"
-#include "open_guard.h"
 #include "path.h"
 #include "proc.h"
 #include "scaler.h"
@@ -442,43 +439,19 @@ class XmlParser {
 
  private:
   void skip() { while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\t' || s_[p_] == '\r')) ++p_; }
-  bool tag(std::string* name, bool* close, bool* empty, std::string_view* integer_id = nullptr) {
+  bool tag(std::string* name, bool* close, bool* empty) {
     skip();
     if (p_ >= s_.size() || s_[p_] != '<') return false;
     size_t e = s_.find('>', p_);
     if (e == std::string::npos) return false;
-    std::string_view t(s_.data() + p_ + 1, e - p_ - 1);
+    std::string t = s_.substr(p_ + 1, e - p_ - 1);
     p_ = e + 1;
     *close = !t.empty() && t[0] == '/';
     *empty = !t.empty() && t.back() == '/';
-    if (*close && *empty) return false;
-    if (*close) t.remove_prefix(1);
-    if (*empty) t.remove_suffix(1);
-    size_t sp = t.find_first_of(" \t\r\n");
-    *name = t.substr(0, sp);
-    // IOHIDUserDevice can serialize equal press timeouts as an integer and a
-    // reference to it. Remember only scalar values, never entire object trees.
-    if (integer_id && *name == "integer" && sp != std::string::npos) {
-      auto attrs = t.substr(sp);
-      while ((sp = attrs.find_first_not_of(" \t\r\n")) != attrs.npos) {
-        attrs.remove_prefix(sp);
-        size_t end = attrs.find_first_of(" \t\r\n");
-        auto attr = attrs.substr(0, end);
-        attrs.remove_prefix(attr.size());
-        size_t eq = attr.find('=');
-        auto key = attr.substr(0, eq);
-        if (key == "ID" || key == "IDREF") {
-          if (eq == attr.npos) return false;
-          auto quoted = attr.substr(eq + 1);
-          if (quoted.size() < 3 || (quoted.front() != '"' && quoted.front() != '\'') ||
-              quoted.back() != quoted.front()) return false;
-          auto id = quoted.substr(1, quoted.size() - 2);
-          if (!integer_id->empty() || *empty != (key == "IDREF") ||
-              id.find_first_not_of("0123456789") != id.npos) return false;
-          *integer_id = id;
-        }
-      }
-    }
+    if (*close) t = t.substr(1);
+    if (*empty) t.pop_back();
+    size_t sp = t.find_first_of(" \t");
+    *name = sp == std::string::npos ? t : t.substr(0, sp);
     return true;
   }
   std::string text() {
@@ -507,15 +480,7 @@ class XmlParser {
     if (depth > 64) return false;
     std::string name;
     bool close, empty;
-    std::string_view id;
-    if (!tag(&name, &close, &empty, &id) || close) return false;
-    if (empty && !id.empty()) {
-      auto it = integers_.find(id);
-      if (it == integers_.end()) return false;
-      v->t = Value::kNumber;
-      v->num = it->second;
-      return true;
-    }
+    if (!tag(&name, &close, &empty) || close) return false;
     if (name == "true" || name == "false") {
       if (!empty) {
         std::string n2;
@@ -567,7 +532,7 @@ class XmlParser {
         return false;
       v->t = Value::kNumber;
       v->num = num;
-      return id.empty() || integers_.emplace(id, num).second;
+      return true;
     }
     if (surface_ && name == "real") {
       char* end;
@@ -597,7 +562,6 @@ class XmlParser {
     return true;
   }
   const std::string& s_;
-  std::map<std::string_view, uint64_t> integers_;
   const bool surface_;
   size_t p_ = 0;
 };
@@ -823,52 +787,6 @@ void add_credential_manager() {
   g_nodes.push_back(std::move(n));
 }
 
-std::vector<uint8_t> read_guest_file(const std::string& guest) {
-  std::vector<uint8_t> data;
-  char host[path::kMax];
-  if (path::resolve(guest.c_str(), true, host)) return data;
-  // The guest cannot close or replace the descriptor, nor a fork's child keep it (open_guard.h).
-  int fd;
-  {
-    Hold hold(trap::g_open_lock);
-    fd = ::open(host, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return data;
-    trap::g_pending_opens.push_back(fd);
-  }
-  constexpr size_t kLimit = 1 << 20;
-  uint8_t part[4096];
-  ssize_t n;
-  while (data.size() < kLimit && (n = ::read(fd, part, sizeof part)) > 0) data.insert(data.end(), part, part + n);
-  Hold hold(trap::g_open_lock);
-  std::erase(trap::g_pending_opens, fd);
-  ::close(fd);
-  return data;
-}
-
-// Whether password is that of a Mac's local administrator, a user its admin group lists. Any
-// of them: the request does not say whose name is on the sheet. A user who is none never
-// passes, so another's name gains them nothing.
-bool mac_admin_password(const std::string& password) {
-  static const std::string kNode = "/private/var/db/dslocal/nodes/Default/";
-  for (const std::string& user : acm::group_users(read_guest_file(kNode + "groups/admin.plist"))) {
-    if (user.empty() || user[0] == '.' || user.find('/') != std::string::npos ||
-        user.find('\0') != std::string::npos)
-      continue;
-    if (acm::record_matches(read_guest_file(kNode + "users/" + user + ".plist"), password)) return true;
-  }
-  return false;
-}
-
-// A Mac's credential contexts, in the process that makes them (forget_credentials).
-struct MacCredentials {
-  std::mutex lock;
-  acm::Contexts contexts;
-};
-MacCredentials& mac_credentials() {
-  static MacCredentials credentials;
-  return credentials;
-}
-
 bool conforms(const Node& n, const std::string& cls);
 bool accepting(const std::string& cls);
 
@@ -960,24 +878,18 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
-  auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
-    Node n;
-    n.name = n.cls = cls;
-    n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
-    if (base) n.chain.insert(n.chain.begin() + 1, base);
-    n.props.dict.emplace_back("IOClass", str(cls));
-    publish(std::move(n));
-    return g_nodes.back();
-  };
-  // Where a phone's factory calibration is read from. MobileGestalt asks it for the values it has
-  // from nowhere else, and waits five seconds for the service to be published where there is none:
-  // at each boot backboardd waited so for its display's brightness, and SpringBoard for backboardd.
-  // Without the data (AppleDiagnosticDataSysCfg) the answer is at once that there is no value, as
-  // it was after the wait. A Mac's registry says so in its device tree (tools/fwprep/macos.go).
-  if (!identity::mac()) service("AppleDiagnosticDataAccessReadOnly");
   if (bluetooth::socket_path) {
     // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
     // tiann/iDroid#1684. The firmware selects its own radio image.
+    auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+      Node n;
+      n.name = n.cls = cls;
+      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+      if (base) n.chain.insert(n.chain.begin() + 1, base);
+      n.props.dict.emplace_back("IOClass", str(cls));
+      publish(std::move(n));
+      return g_nodes.back();
+    };
     Value chip, ids;
     chip.t = Value::kNumber;
     chip.num = 0x4387;
@@ -1434,19 +1346,16 @@ void size_disk() {
   struct statfs hs{};
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
-  constexpr uint64_t kIscSize = 512ull << 20;  // a Mac's iSC partition, its disk and volumes: their own
   int whole_disk = -1;
-  uint64_t top = 0, partitions_end = 0;
+  uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     auto& n = g_nodes[i];
     if (n.id > top) top = n.id;
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
-    const Value* base = n.props.get("Base");
-    if (base) partitions_end = std::max(partitions_end, base->num + size);
     for (auto& kv : n.props.dict)
-      if (kv.first == "Size" && kv.second.num != kIscSize) kv.second.num = size;
+      if (kv.first == "Size") kv.second.num = size;
     if (whole_disk < 0 && n.cls == "IOMedia") {
       const Value* bsd = n.props.get("BSD Name");
       const Value* whole = n.props.get("Whole");
@@ -1454,10 +1363,6 @@ void size_disk() {
         whole_disk = static_cast<int>(i);
     }
   }
-  // A Mac's disk0 holds its partitions, which say where they start.
-  if (whole_disk >= 0 && partitions_end)
-    for (auto& kv : g_nodes[whole_disk].props.dict)
-      if (kv.first == "Size") kv.second.num = partitions_end;
   // spaceattributiond resolves the boot container's root disk size by walking up parents
   // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
   // Ensure existing registries also sit the whole physical disk beneath one.
@@ -1788,9 +1693,8 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
-  // A Mac's authorization sheet needs it too, to check a password (acm_password.h). Login does
-  // not wait on it: SecurityAgent's prelogin variables are answered as absent (acm.h).
-  add_credential_manager();
+  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
+  if (!identity::mac()) add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
@@ -3998,19 +3902,7 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
 
 namespace { void reset_hid_after_fork(); }
 
-void forget_credentials() {
-  MacCredentials& mac = mac_credentials();
-  if (!mac.lock.try_lock()) {
-    // Held by a thread that is not here, amid a change of the table, perhaps: that one is left.
-    new (&mac) MacCredentials();
-    return;
-  }
-  mac.contexts.clear();
-  mac.lock.unlock();
-}
-
 void reset_after_fork() {
-  forget_credentials();
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
   new (&g_user_device_lock) std::mutex();
@@ -5143,7 +5035,7 @@ void ambient_light_from_host(HidService& d, double x, double y, double z, uint64
   q.e.size = sizeof q.e;
   q.e.type = 12;  // kIOHIDEventTypeAmbientLightSensor
   q.e.options = kHidOptAbsolute;
-  q.e.level = !(y > 0) ? 0 : y > 1e6 ? 1000000u : static_cast<uint32_t>(y);
+  q.e.level = y < 0 ? 0 : y > 1e6 ? 1000000u : static_cast<uint32_t>(y);
   q.e.color_space = 1;
   q.e.color[0] = x;
   q.e.color[1] = y;
@@ -5151,13 +5043,9 @@ void ambient_light_from_host(HidService& d, double x, double y, double z, uint64
   q.e.illuminance = y;
   // McCamy's approximation, from the chromaticity.
   const double sum = x + y + z;
-  if (std::isfinite(sum) && sum > 0) {
-    const double denom = 0.1858 - y / sum;
-    if (std::fabs(denom) > 1e-6) {
-      const double n = (x / sum - 0.3320) / denom;
-      const double cct = ((449 * n + 3525) * n + 6823.3) * n + 5520.33;
-      if (std::isfinite(cct) && cct > 0) q.e.color_temperature = cct;
-    }
+  if (sum > 0) {
+    const double n = (x / sum - 0.3320) / (0.1858 - y / sum);
+    q.e.color_temperature = ((449 * n + 3525) * n + 6823.3) * n + 5520.33;
   }
   hid_enqueue(d, &q, sizeof q);
 }
@@ -7702,8 +7590,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Node& n = g_nodes[conn->node];
       // APFSExtendedSpaceInfo: AppleAPFSContainer's selector 8 answers a dictionary of the
       // container (by its disk's BSD name) and of each volume, as APFS.framework reads it on a
-      // Mac. One host file system holds every volume: its use is all the Data volume's. A disk
-      // of another size (a Mac's iSC one, see size_disk) is its own, with nothing used.
+      // Mac. One host file system holds every volume: its use is all the Data volume's.
       if (n.cls != "AppleAPFSContainer" || selector != 8 || n.parent < 0) {
         ILOG(kMissing, "io_connect_method_var_output %s selector %u", n.cls.c_str(), selector);
         out.ret = kIOReturnUnsupported;
@@ -7714,10 +7601,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       path::resolve("/private/var", true, hp);
       struct statfs hs{};
       statfs(hp, &hs);
-      const uint64_t host = uint64_t{hs.f_blocks} * hs.f_bsize;
-      const Value* own = g_nodes[n.parent].props.get("Size");
-      const uint64_t size = own ? own->num : host;
-      const uint64_t free = size == host ? uint64_t{hs.f_bavail} * hs.f_bsize : size;
+      const uint64_t size = uint64_t{hs.f_blocks} * hs.f_bsize, free = uint64_t{hs.f_bavail} * hs.f_bsize;
       Value info, cont;
       info.t = cont.t = Value::kDict;
       uint64_t volumes = 0;
@@ -7840,12 +7724,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
-      // the command's id, and the body stays out of the log. So do the sizes, which give away
-      // a password's length.
-      const bool credential = cls == "AppleCredentialManager";
+      // the command's id, and the body stays out of the log.
       const bool redact_body = (cls == "AppleKeyStore" &&
                                 (selector == 10 || selector == 11 || selector == 43)) ||
-                               credential;
+                               cls == "AppleCredentialManager";
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -7853,11 +7735,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
           logf("  io_connect_method body(%u): %s", rq.size, hex);
         }
-        if (credential)
-          logf("IOConnectCall %s type %u selector %u", cls.c_str(), cn.type, selector);
-        else
-          logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-               selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
+             selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
       if (inband_out > 4096) inband_out = 4096;
       scalar_out = std::min(scalar_out, gpulink::kScalars);
@@ -7951,30 +7830,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         memcpy(obytes.data(), &kRoles[idx], 2);
-      } else if (cls == "AppleAPFSContainer" && selector == 19 && inband.size() >= 4 && inband_out >= 2) {
-        // APFSVolumeGetVEKState (APFS.framework -> FileProvider FPVolumeFPFSSupported):
-        // 4-byte 0-based volume index -> 2-byte VEK state (0 = unencrypted / no VEK).
-        uint32_t idx;
-        memcpy(&idx, inband.data(), 4);
-        const Node& cont = g_nodes[cn.node];
-        uint32_t vol_idx = 0;
-        bool found = false;
-        for (int child : cont.children) {
-          if (child < 0 || static_cast<size_t>(child) >= g_nodes.size()) continue;
-          if (g_nodes[child].cls != "AppleAPFSVolume") continue;
-          if (vol_idx == idx) {
-            found = true;
-            break;
-          }
-          ++vol_idx;
-        }
-        if (!found) {
-          out.ret = kIOReturnNotFound;
-          return true;
-        }
-        uint16_t state = 0;
-        memcpy(obytes.data(), &state, 2);
-        inband_out = 2;
       } else if (cls == "AppleAPFSContainer" && selector == 44) {
         // APFS volume-group membership lookup (APFS.framework -> DiskManagement / StorageKit):
         // 17-byte input is a 16-byte raw VolGroupUUID + u8 max_count (capped at 100);
@@ -8474,16 +8329,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         std::vector<uint8_t> resp;
-        std::string unsupported_op;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
-                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp,
-                                        aks::default_random, nullptr, &unsupported_op);
+                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
         if (r) {
-          // Which operation a client asked for and this model does not implement: the name,
-          // never the key material, so a refusal for an unimplemented operation says which.
-          if (!unsupported_op.empty())
-            ILOG(kMissing, "AppleKeyStore ref_key: operation \"%s\" is not modelled",
-                 aks::printable_op(unsupported_op).c_str());
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;
           return true;
@@ -8642,29 +8490,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleCredentialManager") {
         // ACMKernelControl's one method: a command ('DRCS' magic, command id at +4, version
         // 2 at +7, payload from +8) in, its answer out.
-        // The command's id only: what follows it can carry a credential, whose length its size
-        // gives away.
-        ILOG(kMissing, "ACM command %#x, selector %u",
-             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector);
-        const bool command = selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4);
-        if (command && identity::mac()) {
-          // A Mac's contexts can hold a password; what this does not answer is answered below.
-          MacCredentials& mac = mac_credentials();
-          std::lock_guard<std::mutex> hold(mac.lock);
-          std::vector<uint8_t> answer;
-          const auto served = mac.contexts.serve(
-              reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), inband_out, answer,
-              [](const std::string& password) {
-                const bool ok = mac_admin_password(password);
-                logf("iokit: the credential manager %s a password", ok ? "takes" : "refuses");
-                return ok;
-              });
-          if (served == acm::Contexts::Answer::kNoRoom) { out.ret = kIOReturnNoSpace; return true; }
-          if (served == acm::Contexts::Answer::kDone) {
-            method_reply(answer.data(), static_cast<uint32_t>(answer.size()), oscal);
-            return true;
-          }
-        }
+        // The command's id only: what follows it can carry a credential.
+        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
+             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
         if (selector == 2 && scalar_out >= 1) {
           // The library's read of the kext's log level (updateLogLevelFromKext): 0.
           oscal[0] = 0;
@@ -8678,13 +8506,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
-          if (identity::mac()) {
-            uint8_t seed[acm::kSeedSize];
-            if (getrandom(seed, sizeof seed, 0) != sizeof seed) { out.ret = kIOReturnNoResources; return true; }
-            MacCredentials& mac = mac_credentials();
-            std::lock_guard<std::mutex> hold(mac.lock);
-            mac.contexts.add(obytes.data(), seed);
-          }
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -8705,10 +8526,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
-              inband_out = 0;
-              break;
-            case 0x16:  // a Mac's coreauthd sends it around a password, and reads nothing back
-              if (!identity::mac()) { out.ret = kIOReturnUnsupported; return true; }
               inband_out = 0;
               break;
             case 0x12: case 0x25: {

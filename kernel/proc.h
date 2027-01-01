@@ -77,9 +77,6 @@ void event_states(EventState* st, int n);
 // while that process has a signal watch. All of them take the process table lock, so none may
 // be called while it is held: post after releasing it.
 void post_signal(int32_t pid, int dsig);
-// A signal the kernel sends the calling process (a finished aio request's): posted, and
-// delivered as kill() of the own process is, so not to a pid 1 that does not catch it.
-void signal_self(int dsig);
 uint32_t signal_posts(int32_t pid, int dsig);
 // signal_posts of every signal number to `pid` in one lock hold (out[0] is 0).
 void signal_posts_all(int32_t pid, uint32_t (&out)[32]);
@@ -248,8 +245,6 @@ struct MemoryStatus {
   static constexpr uint32_t kCmdSetPriorityProperties = 2;
   static constexpr uint32_t kCmdGetJetsamSnapshot = 3;
   static constexpr uint32_t kCmdSetMemlimitProperties = 7;
-  static constexpr uint32_t kCmdGetMemlimitProperties = 8;
-  static constexpr uint32_t kMemlimitFatal = 1;  // MEMORYSTATUS_MEMLIMIT_ATTR_FATAL
   static constexpr uint32_t kCmdElevatedInactiveEnable = 14;
   static constexpr uint32_t kCmdElevatedInactiveDisable = 15;
   static constexpr uint32_t kCmdSetProcessIsManaged = 16;
@@ -267,8 +262,6 @@ struct MemoryStatus {
   uint64_t user_data;
   uint32_t state;
   uint8_t relaunch_flags;
-  bool memlimit_active_fatal;
-  bool memlimit_inactive_fatal;
 
   bool managed() const { return (state & kManaged) != 0; }
   bool has_assertion() const {
@@ -319,7 +312,6 @@ bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out
 // process can still read it once the path names another file. ino 0: not known (the
 // process has not entered an image yet).
 struct ExecImage {
-  uint8_t uuid[16];
   uint64_t dev, ino, size;
   int64_t mtime_ns;
   int32_t host_pid;
@@ -376,9 +368,9 @@ struct ShedLevels {
   long ondemand_pct;     // below it, idle on-demand extensions (widgets, posters) whatever
                          // their number (12% where memory is ample, 1.2 GB at least)
   long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
-  long severe_pct;       // below it, non-core daemons (tier 1) and then WebKit helpers (tier 2)
-                         // (6%, 600 MB at least, but always under interactive_pct: 11% at most)
-  long critical_pct;     // below it, busy daemons too (tier 3, DirtyState::busy): half of severe_pct
+  long severe_pct;       // below it, WebKit helpers and non-core daemons (6%, 600 MB at least,
+                         // but always under interactive_pct: 11% at most)
+  long critical_pct;     // below it, busy daemons too (DirtyState::busy): half of severe_pct
 };
 ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
@@ -425,9 +417,6 @@ bool is_sheddable_suspended_helper_app(const char* path, bool held, int64_t held
 // RunningBoard priority assertion or elevated inactive band.
 bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns,
                                const MemoryStatus& memstat = {});
-// Physical RAM threshold (6.5 GiB) at or below which Jetsam and proactive idle-exit use tighter
-// low-RAM policies (matching Gpu.java and metal2vulkan PoolSizing for 4 GB and 6 GB Android phones).
-inline constexpr long kLowRamTotalKb = 13L * 512 * 1024;
 // Proactive XNU-style idle-exit policy for daemons and restartable extensions that opted into
 // PROC_DIRTY_ALLOWS_IDLE_EXIT (DirtyState::kIdleExit): reaps clean, long-idle processes even
 // before host memory drops to severe levels, keeping resident process count and ZRAM growth
@@ -437,7 +426,7 @@ struct IdleExitPolicy {
   int budget = 0;           // per-tick cap, independent of orig_budget and swap_budget
 };
 IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
-                                bool is_mac, long total_kb = 0);
+                                bool is_mac);
 bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
                            int64_t now_ns, int64_t min_idle_ns, bool allow_early_appex = true);
 // True when a RunningBoard-managed .appex extension (which does not use DirtyState::kIdleExit)
@@ -669,9 +658,6 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
-// The calling process's, without the process table's lock: it is set before the process runs
-// and never changes after that (posix_spawn takes no persona with POSIX_SPAWN_SETEXEC).
-uint32_t self_persona();
 // The audit session id (au_asid_t) of this process or another (default 100000).
 int32_t asid();
 void set_asid(int32_t id);

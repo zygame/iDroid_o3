@@ -58,8 +58,6 @@ SPDX_SOURCE_EXTS = {
     ".inc",
     ".s",
     ".java",
-    ".kt",
-    ".kts",
     ".go",
     ".py",
     ".sh",

@@ -27,15 +27,11 @@
 #include "../../kernel/lock.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
-#include "../../kernel/signals.h"
 #include "../../kernel/vm.h"
 
 static std::atomic<int> g_recoveries{0};
 
 namespace idroid {
-bool thread_ending() { return false; }
-ThreadHost* current_thread() { return nullptr; }
-bool guest_signal_has_pending(ThreadHost*) { return false; }
 void logf(const char* fmt, ...) {
   if (fmt && strstr(fmt, "recovered a lock")) g_recoveries.fetch_add(1, std::memory_order_relaxed);
   va_list ap;
@@ -669,7 +665,7 @@ int main() {
         {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
         {photosPoster, 33, -1}, {photosPoster, 14, -1}, {photosPoster, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
-        {webkit, 8, 2},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
+        {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
     };
     for (const auto& c : cases) {
       int got = proc::shed_tier(c.path, c.pct, small);
@@ -698,8 +694,8 @@ int main() {
       printf("oom_score_adj: FAILED\n");
       failures++;
     }
-    // A 16 GB host still keeps WebKit until 6%, and behind idle non-core daemons (tier 2).
-    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 2) {
+    // A 16 GB host still keeps WebKit until 6%.
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
@@ -761,25 +757,18 @@ int main() {
         printf("swap_pressure_policy(severe 12GB): FAILED\n");
         failures++;
       }
-      // Scaling across RAM tiers: 6 GB (5.7M kB, <= 6.5 GiB low-RAM policy) vs 8 GB (7.8M kB,
-      // ram_gb=7) vs 16 GB (15.5M kB, ram_gb=15).
+      // Scaling across RAM tiers: 6 GB (5.7M kB, ram_gb=5) vs 8 GB (7.8M kB, ram_gb=7) vs 16 GB (15.5M kB, ram_gb=15).
       const auto fg6 = proc::swap_pressure_policy(5700000, 1500000, 6000000, 3000000, 0, false, 120);
       const auto bg6 = proc::swap_pressure_policy(5700000, 1500000, 6000000, 4000000, 35 * kSec, false, 120);
-      const auto low6 = proc::swap_pressure_policy(5585000, 880000, 4194300, 1200000, 0, false, 150);
       const auto fg8 = proc::swap_pressure_policy(7800000, 2000000, 8000000, 4000000, 0, false, 120);
       const auto bg8 = proc::swap_pressure_policy(7800000, 2000000, 8000000, 5500000, 35 * kSec, false, 120);
       const auto fg16 = proc::swap_pressure_policy(15500000, 4000000, 16000000, 8000000, 0, false, 120);
       const auto bg16 = proc::swap_pressure_policy(15500000, 4000000, 16000000, 11000000, 35 * kSec, false, 120);
-      if (fg6.keep_suspended_apps != 2 || fg6.keep_suspended_helpers != 0 ||
-          fg6.min_suspended_ns != 60 * kSec || !fg6.shed_idle_daemons ||
-          fg6.early_appex_limit != 4 || fg6.swap_budget != 6 ||
-          bg6.keep_suspended_apps != 2 || bg6.min_suspended_ns != 45 * kSec ||
-          low6.keep_suspended_apps != 1 || low6.min_suspended_ns != 30 * kSec ||
-          !low6.shed_idle_daemons || low6.early_appex_limit != 4 || low6.swap_budget != 6 ||
+      if (fg6.keep_suspended_apps != 4 || bg6.keep_suspended_apps != 3 ||
           fg8.keep_suspended_apps != 5 || bg8.keep_suspended_apps != 4 ||
           fg16.keep_suspended_apps != 11 || bg16.keep_suspended_apps != 8) {
-        printf("swap_pressure_policy(ram scaling): FAILED (6G=%d/%d/low=%d 8G=%d/%d 16G=%d/%d)\n",
-               fg6.keep_suspended_apps, bg6.keep_suspended_apps, low6.keep_suspended_apps,
+        printf("swap_pressure_policy(ram scaling): FAILED (6G=%d/%d 8G=%d/%d 16G=%d/%d)\n",
+               fg6.keep_suspended_apps, bg6.keep_suspended_apps,
                fg8.keep_suspended_apps, bg8.keep_suspended_apps,
                fg16.keep_suspended_apps, bg16.keep_suspended_apps);
         failures++;
@@ -852,19 +841,9 @@ int main() {
         const auto fg_iep = proc::idle_exit_policy(120 * kSec, 0, 120, false);
         // Background >= 15 s with > 65 procs: 30 s clean window, budget 3.
         const auto bg_iep = proc::idle_exit_policy(120 * kSec, 20 * kSec, 90, false);
-        // Low-RAM (<= 6.5 GiB, e.g. 6 GB phone with 5.33 GiB MemTotal): shorter boot grace (60 s),
-        // tighter foreground/background thresholds, and higher budget (4) while 8 GB+ keeps defaults.
-        const auto low_boot = proc::idle_exit_policy(55 * kSec, 0, 120, false, 5585000);
-        const auto low_fg = proc::idle_exit_policy(65 * kSec, 0, 70, false, 5585000);
-        const auto low_bg = proc::idle_exit_policy(65 * kSec, 20 * kSec, 55, false, 5585000);
-        const auto hi_fg = proc::idle_exit_policy(120 * kSec, 0, 120, false, 7800000);
         if (mac_iep.budget != 0 || boot_iep.budget != 0 || lean_iep.budget != 0 ||
             fg_iep.budget != 2 || fg_iep.min_idle_ns != 120 * kSec ||
-            bg_iep.budget != 3 || bg_iep.min_idle_ns != 30 * kSec ||
-            low_boot.budget != 0 ||
-            low_fg.budget != 4 || low_fg.min_idle_ns != 45 * kSec ||
-            low_bg.budget != 4 || low_bg.min_idle_ns != 20 * kSec ||
-            hi_fg.budget != 2 || hi_fg.min_idle_ns != 120 * kSec) {
+            bg_iep.budget != 3 || bg_iep.min_idle_ns != 30 * kSec) {
           printf("idle_exit_policy: FAILED\n");
           failures++;
         }
@@ -1130,17 +1109,12 @@ int main() {
       const proc::ShedLevels& levels;
       int want;
     } busy_cases[] = {
-        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 3},
-        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 3},
-        {akd, 5, tiny, -1},  {akd, 4, tiny, 3},   {daemon, 4, small, -1},
-        {webkit, 8, small, 2}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
+        {webkit, 8, small, 1}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
         {"/usr/libexec/securityd", 1, small, -1},
     };
-    if (!(proc::shed_tier(daemon, 2, small, false) < proc::shed_tier(webkit, 2, small, false) &&
-          proc::shed_tier(webkit, 2, small, false) < proc::shed_tier(akd, 2, small, true))) {
-      printf("shed_tier(critical order: idle daemon < webkit < busy daemon): FAILED\n");
-      failures++;
-    }
     for (const auto& c : busy_cases) {
       int got = proc::shed_tier(c.path, c.pct, c.levels, true);
       if (got != c.want) {

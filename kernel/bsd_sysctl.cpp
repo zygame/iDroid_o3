@@ -27,7 +27,6 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
-#include "motion_socket.h"
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
@@ -311,33 +310,6 @@ const Entry* by_name(const char* n, size_t len) {
   return nullptr;
 }
 
-// The names of variables that take an argument after their OID (a pid, a user, ...), which
-// sysctl answers by number: they have no value of their own for kEntries. A caller looks the
-// name up once and appends the argument, as Go's unix.SysctlKinfoProc("kern.proc.pid", pid)
-// does. The names and numbers are those a Mac's sysctlnametomib gives (tests/abi/procnames.c).
-struct ArgName {
-  const char* name;
-  int oid[3];
-  unsigned count;
-};
-constexpr ArgName kArgNames[] = {
-    {"kern.proc", {1, 14}, 2},
-    {"kern.proc.all", {1, 14, 0}, 3},
-    {"kern.proc.pid", {1, 14, 1}, 3},
-    {"kern.proc.pgrp", {1, 14, 2}, 3},
-    {"kern.proc.tty", {1, 14, 4}, 3},
-    {"kern.proc.uid", {1, 14, 5}, 3},
-    {"kern.proc.ruid", {1, 14, 6}, 3},
-    {"kern.proc.lcid", {1, 14, 7}, 3},
-    {"kern.procargs2", {1, 49}, 2},
-};
-
-const ArgName* arg_name(const char* n, size_t len) {
-  for (const auto& e : kArgNames)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
-  return nullptr;
-}
-
 const Entry* by_oid(const int* oid, unsigned n) {
   if (n == 1 && oid[0] >= kHwOptionalBase && oid[0] < kHwOptionalBase + kHwOptionalCount) {
     return &kHwOptionalEntries[oid[0] - kHwOptionalBase];
@@ -492,13 +464,13 @@ Sys motion_value(const uint64_t* a) {
   const int len = snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "idroid.motion.%u", getuid());
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::EIO_);
+  timeval timeout{0, 100000};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
   ucred peer{};
   socklen_t size = sizeof peer;
-  const int64_t deadline = motion_socket::deadline_us(100);
-  bool ok = deadline >= 0 &&
-            connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
+  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
             getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == getuid() &&
-            motion_socket::recv_all(fd, sample, sizeof sample, deadline);
+            recv(fd, sample, sizeof sample, MSG_WAITALL) == sizeof sample;
   close(fd);
   if (!ok) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -940,7 +912,6 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kLocationDemandOid;
       return reply_oid(&oid, sizeof oid);
     }
-    if (const ArgName* v = arg_name(nm, nl)) return reply_oid(v->oid, v->count * sizeof(int));
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {

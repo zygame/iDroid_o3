@@ -135,9 +135,6 @@ int32_t audit_auid_of(int32_t asid) {
   ++queries;
   return asid == 100011 ? 71 : -1;
 }
-// bsd_misc.cpp's answer: 0 = whatever was sent (a process that may take on any persona).
-uint32_t g_only_persona = 0;
-uint32_t received_persona(uint32_t sent) { return g_only_persona ? g_only_persona : sent; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
@@ -2163,39 +2160,6 @@ static void* destroy_task(void* arg) {
   ipc::task_destroy(t, ipc::pid_of_task(t));
   return nullptr;
 }
-
-// Firefox's IPC broker (ipc_channel_posix.cc BrokerTransferSendRight) makes a receive right in
-// a content process's space through that process's task port, then gives it a queue limit of 1
-// there with mach_port_set_attributes on the same task port. A refusal ends every tab.
-static void set_attributes_in_another_task() {
-  const int me = ipc::current_task();
-  const int32_t cpid = 7531;
-  const int child = ipc::task_create_for_spawn(cpid, me);
-  ipc::become_task(child);
-  const uint32_t p = ipc::port_allocate(1 /*MACH_PORT_RIGHT_RECEIVE*/);
-  ipc::become_task(me);
-  const int32_t ql1 = 1;
-  check(child >= 0 && p &&
-            ipc::port_set_attributes_task(child, cpid, p, 1 /*MACH_PORT_LIMITS_INFO*/, &ql1, 1) == 0,
-        "set_attributes_task: another task's receive right takes qlimit=1");
-  int32_t limits[1] = {0};
-  uint32_t lcnt = 1;
-  ipc::become_task(child);
-  const bool seen = guest_port_get_attributes(p, 1, limits, &lcnt) == 0 && lcnt == 1 && limits[0] == 1;
-  ipc::become_task(me);
-  check(seen, "set_attributes_task: the limit is the port's, as that task sees it");
-  check(ipc::port_set_attributes_task(child, cpid + 1, p, 1, &ql1, 1) == 16 /*KERN_INVALID_TASK*/,
-        "set_attributes_task: a task port made for another pid is KERN_INVALID_TASK");
-  check(ipc::port_set_attributes_task(child, cpid, 0xDEADFFFFu, 1, &ql1, 1) == 15 /*KERN_INVALID_NAME*/,
-        "set_attributes_task: a name that task does not hold is KERN_INVALID_NAME");
-  const int32_t big = 1025;
-  check(ipc::port_set_attributes_task(child, cpid, p, 1, &big, 1) == 18 /*KERN_INVALID_VALUE*/,
-        "set_attributes_task: qlimit above 1024 is KERN_INVALID_VALUE there too");
-  ipc::task_destroy(child, cpid);
-  check(ipc::port_set_attributes_task(child, cpid, p, 1, &ql1, 1) == 16 /*KERN_INVALID_TASK*/,
-        "set_attributes_task: an ended task is KERN_INVALID_TASK");
-}
-
 static void receive_rights_in_circles() {
   const int me = ipc::current_task();
   const int t = ipc::task_create_for_spawn(7501, me);
@@ -2387,7 +2351,6 @@ int main(int argc, char** argv) {
   mod_refs_bounds();
   deallocate_port_set();
   receive_rights_in_circles();
-  set_attributes_in_another_task();
 
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -4747,37 +4710,6 @@ int main(int argc, char** argv) {
           "voucher: MOVE_SEND arrives intact with refcount 1");
     check(ipc::port_deallocate(hdr[4]) == 0, "voucher: deallocate moved voucher");
 
-    // A receiver that may not take on the sender's persona gets its own, in another voucher;
-    // the sender's stays as it is.
-    trap::g_only_persona = 1000;
-    check(send_v(dest, 19, 19 /*COPY_SEND*/, v1) == ipc::MACH_MSG_SUCCESS &&
-              recv_v(dest, 0x800, hdr) == ipc::MACH_MSG_SUCCESS && hdr[4] != 0 && hdr[4] != v1 &&
-              ((hdr[0] >> 16) & 0x1F) == 17 &&
-              ipc::kobject_of(hdr[4], &kdata) == mig::Kobj::kVoucher && kdata == 1000 &&
-              ipc::port_get_refs(ipc::current_task(), hdr[4], 0, &refs) == 0 && refs == 1 &&
-              ipc::kobject_of(v1, &kdata) == mig::Kobj::kVoucher && kdata == 1001 &&
-              ipc::port_get_refs(ipc::current_task(), v1, 0, &refs) == 0 && refs == 1,
-          "voucher: receiver that may not adopt the persona gets its own");
-    check(ipc::port_deallocate(hdr[4]) == 0, "voucher: deallocate redeemed voucher");
-    // Neither voucher leaves its port behind, whether the message is delivered or its copyout
-    // fails: more rounds than there are ports (65536).
-    bool redeemed = true;
-    for (int i = 0; i < 70000 && redeemed; ++i) {
-      uint8_t buf[256] = {};
-      uint32_t size = 0;
-      const bool fault = i & 1;
-      redeemed = send_v(dest, 19, 17 /*MOVE_SEND*/, ipc::kobject_port(mig::Kobj::kVoucher, 1001)) ==
-                 ipc::MACH_MSG_SUCCESS;
-      g_guest_write_fail_after = fault ? 0 : -1;
-      const uint64_t r = ipc::receive_into(dest, 2 | 0x800, reinterpret_cast<uint64_t>(buf), sizeof buf, &size);
-      g_guest_write_fail_after = -1;
-      memcpy(hdr, buf, sizeof hdr);
-      redeemed = redeemed && (fault ? r == ipc::MACH_RCV_INVALID_DATA
-                                    : r == ipc::MACH_MSG_SUCCESS && ipc::port_deallocate(hdr[4]) == 0);
-    }
-    check(redeemed, "voucher: redeemed vouchers leave no ports");
-    trap::g_only_persona = 0;
-
     // Receiving without MACH_RCV_VOUCHER strips the voucher and releases its ref.
     uint32_t v3 = ipc::kobject_port(mig::Kobj::kVoucher, 1003);
     check(v3 != 0 && send_v(dest, 19, 17 /*MOVE_SEND*/, v3) == ipc::MACH_MSG_SUCCESS &&
@@ -4992,19 +4924,6 @@ int main(int argc, char** argv) {
     for (uint32_t n : dead) ipc::port_mod_refs(n, 4, -1);
     dead.clear();
 
-    // Queued before the ports run out: a message whose voucher the sender keeps.
-    const uint32_t vport = ipc::port_allocate(1), voucher = ipc::kobject_port(mig::Kobj::kVoucher, 1001);
-    uint32_t vmsg[6] = {20 /*MAKE_SEND*/ | (19 /*COPY_SEND*/ << 16), 24, vport, 0, voucher, 0x5151};
-    ipc::MsgArgs va{};
-    va.options = 1;
-    va.bits = vmsg[0];
-    va.send_size = sizeof vmsg;
-    va.remote = vport;
-    va.voucher = voucher;
-    va.id = vmsg[5];
-    va.buf = reinterpret_cast<uint64_t>(vmsg);
-    check(vport && voucher && ipc::mach_msg(ctx, va) == 0, "full tables: a message with a voucher is queued");
-
     // Ports are fewer than names: fill this task's names with sets, then a child's, until the
     // table itself is full.
     const int32_t cpid = 614;
@@ -5034,15 +4953,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 100 && mine == 6; ++i) ipc::port_allocate(1, &mine);
     check(mine == 6 || mine == 3, "ports used up: asked again and again, the same answer");
     check(ipc::mk_timer_create() == 0, "ports used up: a timer is MACH_PORT_NULL");
-    // A receiver that needs a voucher of its own gets none, and is in its own persona without.
-    uint8_t vrcv[256] = {};
-    uint32_t vsize = 0, vhdr[6] = {};
-    trap::g_only_persona = 1000;
-    const uint64_t vr = ipc::receive_into(vport, 2 | 0x800 /*MACH_RCV_VOUCHER*/, reinterpret_cast<uint64_t>(vrcv), sizeof vrcv, &vsize);
-    trap::g_only_persona = 0;
-    memcpy(vhdr, vrcv, sizeof vhdr);
-    check(vr == 0 && vhdr[5] == 0x5151 && vhdr[4] == 0 && ((vhdr[0] >> 16) & 0x1F) == 0,
-          "ports used up: a voucher the receiver may not adopt is dropped, no abort");
     // Give back ports that are known to be there, from the child if it holds some and from this
     // task otherwise (this one may have filled the table itself), and the child can have a port again.
     int freed = 0;
@@ -5145,109 +5055,6 @@ int main(int argc, char** argv) {
 
       munmap(mem, 3 * pg);
     }
-  }
-
-  // mk_timer_destroy() follows port_destroy semantics, and port_destruct() orders
-  // PORT_DESTROYED before NO_SENDERS while handling INT32_MIN srdelta without UB.
-  {
-    auto recv_id_and_port = [](uint32_t port, uint32_t* out_id, uint32_t* out_moved_recv) -> bool {
-      uint8_t buf[128] = {};
-      uint32_t got = 0;
-      if (ipc::receive_into(port, 2 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(buf), sizeof buf, &got) != 0)
-        return false;
-      memcpy(out_id, buf + 20, 4);
-      uint32_t bits = 0;
-      memcpy(&bits, buf, 4);
-      if ((bits & 0x80000000u) && got >= 40 && out_moved_recv) {
-        memcpy(out_moved_recv, buf + 28, 4);
-      } else if (out_moved_recv) {
-        *out_moved_recv = 0;
-      }
-      return true;
-    };
-
-    // Case A: mk_timer_destroy with PORT_DESTROYED + NO_SENDERS + send + send-once.
-    uint32_t t = ipc::mk_timer_create();
-    uint32_t np = ipc::port_allocate(1);
-    uint32_t prev = 0, id1 = 0, id2 = 0, id3 = 0, rescued = 0, type = 0;
-    int32_t st[10] = {};
-    check(t != 0 && np != 0 &&
-              ipc::port_insert_right(t, t, 20 /*MAKE_SEND*/) == 0 &&
-              ipc::port_insert_right(t, t, 21 /*MAKE_SEND_ONCE*/) == 0 &&
-              ipc::port_request_notification(t, 69 /*PORT_DESTROYED*/, 0, np, 21, &prev) == 0 &&
-              ipc::port_request_notification(t, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0,
-          "mk_timer_destroy rescue: setup");
-    check(ipc::mk_timer_destroy(t) == 0, "mk_timer_destroy rescue: destroy returns 0");
-    check(ipc::port_type(t, &type) == 15 /*KERN_INVALID_NAME*/,
-          "mk_timer_destroy rescue: original name released");
-    bool got1 = recv_id_and_port(np, &id1, &rescued);
-    bool got2 = recv_id_and_port(np, &id2, nullptr);
-    bool got3 = rescued != 0 && recv_id_and_port(rescued, &id3, nullptr);
-    check(got1 && id1 == 69 && rescued != 0,
-          "mk_timer_destroy rescue: PORT_DESTROYED arrives first with rescued port");
-    check(got2 && id2 == 70, "mk_timer_destroy rescue: NO_SENDERS delivered");
-    check(got3 && id3 == 71, "mk_timer_destroy rescue: SEND_ONCE delivered");
-    uint32_t cnt = 10;
-    check(rescued != 0 &&
-              guest_port_get_attributes(rescued, 2 /*MACH_PORT_RECEIVE_STATUS*/, st, &cnt) == 0 &&
-              cnt == 10 && st[6] == 0,
-          "mk_timer_destroy rescue: rescued port has no leaked srights");
-    if (rescued) ipc::port_destroy(ipc::current_task(), rescued);
-    ipc::port_destroy(ipc::current_task(), np);
-
-    // Case B: mk_timer_destroy with DEAD_NAME emits PORT_DELETED (65) instead of DEAD_NAME (72).
-    t = ipc::mk_timer_create();
-    np = ipc::port_allocate(1);
-    prev = 0;
-    id1 = 0;
-    check(t != 0 && np != 0 &&
-              ipc::port_insert_right(t, t, 20 /*MAKE_SEND*/) == 0 &&
-              ipc::port_request_notification(t, 72 /*DEAD_NAME*/, 0, np, 21, &prev) == 0 &&
-              ipc::mk_timer_destroy(t) == 0 &&
-              ipc::port_type(t, &type) == 15 /*KERN_INVALID_NAME*/ &&
-              recv_id_and_port(np, &id1, nullptr) && id1 == 65,
-          "mk_timer_destroy: DEAD_NAME becomes PORT_DELETED and removes name");
-    ipc::port_destroy(ipc::current_task(), np);
-
-    // Case C: port_destruct orders PORT_DESTROYED before NO_SENDERS and handles INT32_MIN.
-    uint32_t p = ipc::port_allocate(1);
-    np = ipc::port_allocate(1);
-    prev = 0;
-    id1 = id2 = rescued = 0;
-    check(p != 0 && np != 0 &&
-              ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/) == 0 &&
-              ipc::port_request_notification(p, 69 /*PORT_DESTROYED*/, 0, np, 21, &prev) == 0 &&
-              ipc::port_request_notification(p, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0 &&
-              ipc::port_destruct(p, -1, 0) == 0,
-          "port_destruct rescue: destroy with srdelta=-1");
-    got1 = recv_id_and_port(np, &id1, &rescued);
-    got2 = recv_id_and_port(np, &id2, nullptr);
-    check(got1 && id1 == 69 && rescued != 0 && got2 && id2 == 70,
-          "port_destruct rescue: PORT_DESTROYED precedes NO_SENDERS");
-    if (rescued) ipc::port_destroy(ipc::current_task(), rescued);
-    ipc::port_destroy(ipc::current_task(), np);
-
-    p = ipc::port_allocate(1);
-    check(p != 0 && ipc::port_destruct(p, INT32_MIN, 0) == 0,
-          "port_destruct: INT32_MIN srdelta does not overflow");
-
-    // Case D: port_destruct with NO_SENDERS + DEAD_NAME delivers NO_SENDERS (70) before
-    // PORT_DELETED (65), matching port_destroy.
-    p = ipc::port_allocate(1);
-    np = ipc::port_allocate(1);
-    prev = 0;
-    id1 = id2 = 0;
-    check(p != 0 && np != 0 &&
-              ipc::port_insert_right(p, p, 20 /*MAKE_SEND*/) == 0 &&
-              ipc::port_request_notification(p, 70 /*NO_SENDERS*/, 0, np, 21, &prev) == 0 &&
-              ipc::port_request_notification(p, 72 /*DEAD_NAME*/, 0, np, 21, &prev) == 0 &&
-              ipc::port_destruct(p, -1, 0) == 0,
-          "port_destruct order: destroy with NO_SENDERS and DEAD_NAME armed");
-    got1 = recv_id_and_port(np, &id1, nullptr);
-    got2 = recv_id_and_port(np, &id2, nullptr);
-    check(got1 && id1 == 70 && got2 && id2 == 65,
-          "port_destruct order: NO_SENDERS precedes PORT_DELETED");
-    ipc::port_destroy(ipc::current_task(), np);
   }
 
   if (failures) {
