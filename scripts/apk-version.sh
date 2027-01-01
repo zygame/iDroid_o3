@@ -2,7 +2,9 @@
 # Sourced by build-apk.sh. An O3 build between releases keeps its base code
 # so that installing the next release never requires a version downgrade.
 if [ -z "${VERSION_NAME:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
-  description=$(git describe --tags --match 'o3-[0-9]*' --match 'v[0-9]*' --dirty 2>/dev/null) || description=
+  # Prefer the fork's own o3-* tag: after upstream history is merged, upstream v* tags can be
+  # closer and would otherwise make the version look like an upstream release.
+  description=$(git describe --tags --match 'o3-[0-9]*' --dirty 2>/dev/null) || description=
   case "$description" in
     o3-*)
       number=${description#o3-}
@@ -15,7 +17,12 @@ if [ -z "${VERSION_NAME:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
       : "${VERSION_NAME:=$o3_base-$number-o3${description#o3-$number}}"
       : "${VERSION_CODE:=$number}"
       ;;
-    v*) : "${VERSION_NAME:=${description#v}}" ;;
+    *)
+      description=$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null) || description=
+      case "$description" in
+        v*) : "${VERSION_NAME:=${description#v}}" ;;
+      esac
+      ;;
   esac
 fi
 if [ -z "${VERSION_NAME:-}" ]; then

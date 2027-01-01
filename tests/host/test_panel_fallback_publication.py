@@ -22,6 +22,7 @@ public class PanelFrames {
  volatile boolean gpu, painting;
  final AtomicInteger copies=new AtomicInteger();
  Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight;
+ int layerEpoch;
  static final int FRAME_RING=4;
  final Bitmap[] frameRing=new Bitmap[]{new Bitmap(), null, null, null};
  int frameRingNext;

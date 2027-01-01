@@ -50,9 +50,23 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
+    // The visionOS compositor and input driver depend on a matching shared
+    // cache and registry. Complete both checks before starting the GPU.
+    static boolean prepareVision(Context c, File root) {
+        if (!daemonJobs(c, root, false, null, null) || !registry(c, root)) return false;
+        shallowFramebuffer(root);
+        timeZone(root, Device.VISION);
+        return true;
+    }
+
     // A successful refresh using cached lenses can still use the ISP. Only a
     // fresh inventory with both bundled adapters may enable the Duo preview.
     enum CameraPrep { NONE, ISP, DUO }
+
+    static CameraPrep install(Context c, File root, boolean enableCamera, boolean enablePackages,
+            boolean islandFill, boolean lockScreen) {
+        return install(c, root, enableCamera, enablePackages, islandFill, lockScreen, false);
+    }
 
     static CameraPrep install(Context c, File root, boolean enableCamera, boolean enablePackages,
             boolean islandFill, boolean lockScreen, boolean duoPreview) {
@@ -66,11 +80,12 @@ final class GuestFiles {
             registry(c, root);
             return CameraPrep.NONE;
         }
-        boolean tvReady = true;
         if (device == Device.TV) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            tvReady = installDaemon(c, root, true);
+            copyCached(c, "assets/daemons-tv/", new File(root, "usr/libexec"));
+            deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
+            copyCached(c, "assets/hooks-tvos/", new File(root, "usr/lib"));
             tvAudio(c, root);
         } else if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
@@ -81,8 +96,7 @@ final class GuestFiles {
             timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            boolean services = device == Device.TV && DaemonClient.packageServices(root, enablePackages);
-            boolean jobsReady = tvReady && daemonJobs(c, root, services, null, null);
+            boolean jobsReady = daemonJobs(c, root, false, null, null);
             if (device == Device.TV && jobsReady) {
                 deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
             }
@@ -91,21 +105,20 @@ final class GuestFiles {
         }
         if (device.iphone()) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        boolean daemonReady = installDaemon(c, root, false);
+        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
         if (device.iphone()) {
             // SpringBoard keeps previously published status bar overrides over a restart;
             // idroid-daemon republishes fresh data when cellular is enabled, and clearing
             // here ensures turning cellular off removes stale overrides.
             new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
         }
+        copyCached(c, "assets/hooks-ios/", new File(root, "usr/lib"));
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
-        // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
-        boolean videoEncoderReady = false;
-        if (device == Device.PHONE) {
-            videoEncoderReady = copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) > 0;
-        } else if (device == Device.DUO) {
-            videoEncoderReady = duoCarPlayEncoder(c, root, CarPlay.enabled(c));
-        }
+        // An iPad takes it for ftvc: ikernel keeps the HEVC encoder to an iPhone.
+        boolean videoEncoderReady = device == Device.DUO
+                ? duoCarPlayEncoder(c, root, CarPlay.enabled(c))
+                : copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders")) > 0;
         if (CarPlay.enabled(c) && !videoEncoderReady) {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
@@ -114,9 +127,9 @@ final class GuestFiles {
         appCryptex(c, root, device);
         // Package LaunchDaemons are now managed dynamically at runtime by idroid-daemon;
         // fwprep job still cleans up any legacy synthetic entries from older boots.
-        boolean jobsReady = daemonReady && daemonJobs(c, root, DaemonClient.packageServices(root, enablePackages),
+        boolean jobsReady = daemonJobs(c, root, false,
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
-                device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
+                device.iphone() ? (lockScreen ? "yes" : "no") : null);
         if (jobsReady) {
             deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
         } else if (CarPlay.enabled(c)) {
@@ -239,10 +252,7 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(extractLog)
                     .start();
-            if (!BootWait.exited(p, 60)) {
-                p.destroyForcibly();
-                BootWait.exited(p, 5);
-                Log.w(TAG, "App cryptex extraction timed out");
+            if (!awaitHelper(p, 60, "App cryptex extraction timed out")) {
                 return;
             }
             if (p.exitValue() != 0 || !new File(staging, sentinel).isFile()) {
@@ -265,8 +275,6 @@ final class GuestFiles {
             Log.i(TAG, "installed App cryptex into " + appRoot);
         } catch (IOException e) {
             Log.w(TAG, "cannot unpack App cryptex", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
             FirmwareInstall.deleteTree(staging);
             FirmwareInstall.deleteTree(old);
@@ -389,6 +397,50 @@ final class GuestFiles {
     }
 
     /**
+     * Waits for an auxiliary {@code fwprep} process to exit within {@code timeoutSeconds}.
+     * On timeout or thread interruption, forcibly terminates and reaps the child within
+     * {@code reapSeconds} so it cannot keep mutating guest files or linger as a zombie,
+     * preserving the calling thread's interrupt status.
+     */
+    static boolean awaitHelper(Process p, int timeoutSeconds, String timeoutMessage) {
+        return awaitHelper(p, timeoutSeconds, 5, timeoutMessage);
+    }
+
+    static boolean awaitHelper(Process p, int timeoutSeconds, int reapSeconds, String timeoutMessage) {
+        boolean interrupted = false;
+        boolean exited = false;
+        try {
+            exited = BootWait.exited(p, timeoutSeconds);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        }
+        if (!exited) {
+            if (!interrupted && timeoutMessage != null) Log.w(TAG, timeoutMessage);
+            stopAndReap(p, reapSeconds);
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        return exited;
+    }
+
+    private static void stopAndReap(Process p, int reapSeconds) {
+        p.destroyForcibly();
+        boolean interrupted = false;
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(reapSeconds);
+        long maxStep = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
+        for (;;) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) break;
+            try {
+                if (p.waitFor(Math.min(left, maxStep), java.util.concurrent.TimeUnit.NANOSECONDS)) break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+
+    /**
      * The camera preparation, said whole in one summary line (logcat, and the head and
      * tail of fwprep-camera.log): this boot's run id, what the package carried, what
      * Camera2 reported, whether the inventory fwprep got was this boot's or a stale
@@ -463,7 +515,7 @@ final class GuestFiles {
                     + inventory + " inventory, microphone=" + microphone + " duoAdapters=" + adapters);
             Process p = command.builder.redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile)).start();
-            if (!BootWait.exited(p, 30)) {
+            if (!awaitHelper(p, 30, "Camera preparation timed out")) {
                 p.destroyForcibly();
                 fwprep = "timed out after 30s, killed";
                 result = "failed: fwprep camera timed out";
@@ -476,9 +528,6 @@ final class GuestFiles {
             fwprep = fwprep.equals("not run") ? "failed to start" : fwprep;
             result = "failed: " + e;
             Log.w(TAG, "Camera preparation run=" + run + ": cannot prepare camera", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            result = "failed: interrupted waiting for fwprep camera";
         } finally {
             String summary = "Camera preparation run=" + run + " summary: assets=" + assets
                     + " stagedProviderBytes=" + staged + " camera2Lenses=" + lenses
@@ -539,9 +588,9 @@ final class GuestFiles {
      * older one made it, from the device tree the root keeps, or, in a root installed before
      * it kept one, from the download's or by updating the existing registry in place.
      */
-    private static void registry(Context c, File root) {
+    private static boolean registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
+        if (!fwprep.exists()) return false;
         File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
@@ -552,13 +601,14 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            if (awaitHelper(p, 30, "fwprep registry timed out")) {
+                if (p.exitValue() == 0) return true;
+                Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            }
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
+        return false;
     }
 
     /**
@@ -607,6 +657,7 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (Device.current(c) == Device.VISION) command.add("-vision");
             if (CarPlay.enabled(c)) command.add("-carplay");
             if (Device.current(c) == Device.PHONE && Device.WATCH.installed(c))
                 command.add("-watch-companion");
@@ -623,13 +674,12 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() == 0) return true;
-            else Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            if (awaitHelper(p, 30, "fwprep job timed out")) {
+                if (p.exitValue() == 0) return true;
+                Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            }
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
         return false;
     }
@@ -649,6 +699,17 @@ final class GuestFiles {
     private static void deleteRetiredDaemons(File root, String... names) {
         for (String name : names) {
             new File(root, "usr/libexec/" + name).delete();
+        }
+    }
+
+    /** Gives a file the owner, mode and flags iOS sees on another (kernel/darwin.cpp), where recorded. */
+    static void copyGuestAttributes(File from, File to) throws IOException {
+        for (String name : new String[] {"user.idroid.owner", "user.idroid.mode", "user.idroid.flags"}) {
+            try {
+                android.system.Os.setxattr(to.getPath(), name, android.system.Os.getxattr(from.getPath(), name), 0);
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != android.system.OsConstants.ENODATA) throw new IOException(name + " of " + to, e);
+            }
         }
     }
 
@@ -760,12 +821,10 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-tv-audio.log"))
                     .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
+            if (awaitHelper(p, 30, "fwprep tv-binary iDroidAudio timed out") && p.exitValue() != 0)
+                Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
         } catch (IOException e) {
             Log.w(TAG, "cannot install tvOS audio driver", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
     }
 

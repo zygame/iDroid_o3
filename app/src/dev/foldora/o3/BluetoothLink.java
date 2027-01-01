@@ -53,6 +53,11 @@ final class BluetoothLink {
                 && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE);
     }
 
+    /** Whether the device's firmware takes the transport: ikernel has it for 27.2.1's bluetoothd (bluetooth::supported). */
+    static boolean guest(Device device) {
+        return device.iphone() && device.latest();
+    }
+
     static boolean permitted(Context c) {
         return supported(c)
                 && c.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
@@ -79,7 +84,7 @@ final class BluetoothLink {
     }
 
     static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
-        if (!supported(c) || !Device.current(c).iphone()) return null;
+        if (!supported(c) || !guest(Device.current(c))) return null;
         try {
             return new BluetoothLink(c, powerOn, reconcile, pairing);
         } catch (ErrnoException | IOException | RuntimeException e) {

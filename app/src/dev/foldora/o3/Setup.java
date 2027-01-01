@@ -23,7 +23,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -197,6 +196,15 @@ final class Setup {
     static long storageNeeded(Context c) {
         long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.total(c)));
         return storageNeededWhole(c) - have;
+    }
+
+    /** The guide offers Continue after Pause even before the first chunk has recorded any bytes. */
+    static int buttonAfterPause(Context c) {
+        return FirmwareDownload.hasDownload(c) ? R.string.firmware_resume : R.string.firmware_download;
+    }
+
+    static String waitingForWifi(Context c) {
+        return c.getString(R.string.firmware_waiting_wifi, c.getString(buttonAfterPause(c)));
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
@@ -385,16 +393,14 @@ final class Setup {
 
     // ---- words ----
 
-    /** In decimal units, as Android's own storage settings count. */
+    /** In decimal units, as Android's own storage settings count them (ByteSize). */
     static String bytes(long n) {
-        if (n >= 1_000_000_000L) return String.format(Locale.ROOT, "%.1f GB", n / 1e9);
-        if (n >= 1_000_000L) return String.format(Locale.ROOT, "%.0f MB", n / 1e6);
-        return String.format(Locale.ROOT, "%.0f KB", n / 1e3);
+        return ByteSize.bytes(n);
     }
 
+    /** Words for "about … left": in whole minutes, one at least. */
     static String duration(Context c, long seconds) {
-        if (seconds < 60) return c.getString(R.string.seconds);
-        long minutes = (seconds + 59) / 60;
+        long minutes = Math.max(1, (seconds + 59) / 60);
         if (minutes < 60) return c.getString(R.string.minutes, (int) minutes);
         return c.getString(R.string.hours_minutes, (int) (minutes / 60), (int) (minutes % 60));
     }

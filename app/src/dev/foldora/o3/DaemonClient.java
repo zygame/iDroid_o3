@@ -417,6 +417,14 @@ final class DaemonClient {
         return new PackagesResult(Collections.<String>emptyList(), null, "The packages did not finish in time.");
     }
 
+    /**
+     * Has the running guest take up a changed master.passwd (see {@link BootstrapAccounts}), via
+     * {@code bootstrap.accounts}. What it did not take up it does when it next starts.
+     */
+    void refreshAccounts() throws IOException {
+        call("bootstrap.accounts", Collections.<String, Object>emptyMap(), DEFAULT_TIMEOUT_MS);
+    }
+
     /** Uninstalls the bootstrap via {@code bootstrap.uninstall}. */
     UninstallResult uninstallBootstrap(List<String> expectedRoots, boolean reboot) throws IOException {
         if (expectedRoots == null || expectedRoots.isEmpty()) {
@@ -532,83 +540,94 @@ final class DaemonClient {
         return new BootstrapInfo(true, layout, jbroot, tag, Collections.singletonList(jbroot));
     }
 
-    // fwprep builds IOKit service metadata for /var/jb only. The daemon
-    // registers package LaunchDaemons independently for both layouts.
-    static boolean packageServices(File root, boolean enabled) {
-        if (!enabled) return false;
-        BootstrapInfo info = readLocalBootstrap(root);
-        return info != null && info.isRootless() && ROOTLESS_ROOT.equals(info.jbroot);
+    // PackageBootstrap wrote .idroid-packages last. Adopt only that completed
+    // Irisin layout. A leftover directory, an older Sileo marker, another root,
+    // a daemon record (including an uninstall tombstone), or a link is not enough.
+    static boolean adoptLegacyBootstrap(File root) throws IOException {
+        Path base = root.toPath();
+        Path record = base.resolve(BOOTSTRAP_RECORD_REL);
+        if (!Files.notExists(record, LinkOption.NOFOLLOW_LINKS)
+                || !Files.notExists(base.resolve(LEGACY_VPHONED_RECORD_REL), LinkOption.NOFOLLOW_LINKS)
+                || !Files.notExists(base.resolve("private/var/db/vphoned/bootstrap.json"), LinkOption.NOFOLLOW_LINKS)
+                || !Files.notExists(base.resolve("usr/libexec/.vphoned-boostrap-completed"), LinkOption.NOFOLLOW_LINKS))
+            return false;
+        Path jb = base.resolve("private/var/jb");
+        if (!Files.isDirectory(base, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(base.resolve("private"), LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(base.resolve("private/var"), LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(jb, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(jb.resolve(".idroid-packages"), LinkOption.NOFOLLOW_LINKS))
+            return false;
+        Path var = base.resolve("var");
+        if (!Files.isSymbolicLink(var) || !"private/var".equals(Files.readSymbolicLink(var).toString()))
+            return false;
+        for (String dir : new String[]{"usr", "usr/lib", "usr/libexec", "Library", "Library/dpkg",
+                "Library/LaunchDaemons", "Applications", "Applications/irisin.app"}) {
+            if (!Files.isDirectory(jb.resolve(dir), LinkOption.NOFOLLOW_LINKS)) return false;
+        }
+        for (String file : new String[]{"Library/dpkg/status", "Applications/irisin.app/Info.plist",
+                "Applications/irisin.app/irisin", "Library/LaunchDaemons/wiki.qaq.irisind.plist",
+                "usr/libexec/irisind", "usr/libexec/irisin-install"}) {
+            Path member = jb.resolve(file);
+            if (!Files.isRegularFile(member, LinkOption.NOFOLLOW_LINKS) || Files.size(member) == 0) return false;
+        }
+        Path apps = base.resolve("private/var/containers/Bundle/Application");
+        if (!Files.isDirectory(apps, LinkOption.NOFOLLOW_LINKS)) return false;
+        try (java.nio.file.DirectoryStream<Path> others = Files.newDirectoryStream(apps, ".jbroot-*")) {
+            if (others.iterator().hasNext()) return false;
+        }
+        if (!Files.isDirectory(base.resolve("private/var/db"), LinkOption.NOFOLLOW_LINKS)) return false;
+        Path dir = record.getParent();
+        if (Files.notExists(dir, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(dir);
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return false;
+
+        // Both the Android boot path and idroid-daemon consume the same record.
+        // Publish the full plist before either starts. No package is reinstalled.
+        String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<plist version=\"1.0\"><dict>\n"
+                + "<key>layout</key><string>rootless</string>\n"
+                + "<key>jbroot</key><string>/var/jb</string>\n"
+                + "</dict></plist>\n";
+        Path temp = Files.createTempFile(dir, "rootless-", ".part");
+        try {
+            Files.write(temp, xml.getBytes(StandardCharsets.UTF_8));
+            Files.move(temp, record);
+            return true;
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
-    // A missing or invalid parsed record is not sufficient evidence for deletion.
-    // Only an explicit tombstone supersedes all the older vphoned records.
-    private static boolean unmanaged(File root) throws IOException {
-        Path record = new File(root, BOOTSTRAP_RECORD_REL).toPath();
-        if (!Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) {
-            if (!Files.isRegularFile(record, LinkOption.NOFOLLOW_LINKS) || Files.size(record) > 65536)
-                return false;
-            Map<String, Object> dict = parseXmlPlistDict(Files.readAllBytes(record));
-            return dict != null && dict.size() == 1 && Boolean.FALSE.equals(dict.get("installed"));
-        }
-        for (String old : new String[] { LEGACY_VPHONED_RECORD_REL, "private/var/db/vphoned/bootstrap.json",
-                "usr/libexec/.vphoned-boostrap-completed" }) {
-            if (!Files.notExists(new File(root, old).toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
-        }
-        return true;
-    }
-
+    /**
+     * Detects a legacy iDroid {@code /var/jb} bootstrap (installed by the old {@code PackageBootstrap}
+     * flow without a {@code private/var/db/idroid/bootstrap.plist} record).
+     */
     static boolean hasLegacyBootstrap(File root) {
         if (root == null) return false;
-        Path var = new File(root, "private/var").toPath();
-        Path jb = var.resolve("jb");
-        if (!Files.isDirectory(var.getParent(), LinkOption.NOFOLLOW_LINKS)
-                || !Files.isDirectory(var, LinkOption.NOFOLLOW_LINKS)
-                || !Files.isDirectory(jb, LinkOption.NOFOLLOW_LINKS)
-                || !Files.notExists(new File(root.getParentFile(), ".sileo-installing").toPath(),
-                        LinkOption.NOFOLLOW_LINKS)) return false;
-        if (!Files.isRegularFile(jb.resolve(".idroid-packages"), LinkOption.NOFOLLOW_LINKS)
-                && !Files.isRegularFile(jb.resolve(".installed_dopamine"), LinkOption.NOFOLLOW_LINKS)
-                && !Files.isRegularFile(jb.resolve("Library/dpkg/status"), LinkOption.NOFOLLOW_LINKS))
-            return false;
-        try {
-            return unmanaged(root);
-        } catch (IOException e) {
-            return false;
-        }
+        if (readLocalBootstrap(root) != null) return false;
+        return new File(root, "private/var/jb/.idroid-packages").exists()
+                || new File(root, "private/var/jb/.installed_dopamine").exists();
     }
 
-    static boolean legacyNeedsDaemon(File root) {
-        return !Files.notExists(new File(root, "private/var/idroid/jb-apps.plist").toPath(),
-                LinkOption.NOFOLLOW_LINKS);
-    }
-
-    // The guest unregisters old app containers. Never fall back to local
-    // removal if inspection failed or a different bootstrap appeared.
-    boolean uninstallLegacy(File root) throws IOException {
-        BootstrapInfo live = installedBootstrap();
-        return live.installed && !live.isCompleted()
-                && Collections.singletonList(ROOTLESS_ROOT).equals(live.roots)
-                && hasLegacyBootstrap(root) && uninstallBootstrap(live.roots, false).deleted;
-    }
-
+    /**
+     * Safely deletes a legacy {@code private/var/jb} bootstrap tree without following symlinks.
+     * Refuses to run when a daemon-managed {@code bootstrap.plist} record is present.
+     */
     static boolean deleteLegacyBootstrap(File root) {
-        if (!hasLegacyBootstrap(root)) return false;
+        if (root == null) return false;
+        if (readLocalBootstrap(root) != null) return false;
         Path jb = new File(root, "private/var/jb").toPath();
         try {
-            if (socketFile(root).exists()) {
-                if (!forRoot(root).uninstallLegacy(root)) return false;
-            } else {
-                if (legacyNeedsDaemon(root)) return false;
-                deleteTreeNoFollow(jb);
-            }
-            if (!Files.notExists(jb, LinkOption.NOFOLLOW_LINKS)) return false;
+            deleteTreeNoFollow(jb);
+            // Also clean up the legacy /bin/sh -> /var/jb/bin/sh symlink if present.
             Path binSh = new File(root, "bin/sh").toPath();
-            if (Files.isDirectory(binSh.getParent(), LinkOption.NOFOLLOW_LINKS)
-                    && Files.isSymbolicLink(binSh)
-                    && "/var/jb/bin/sh".equals(Files.readSymbolicLink(binSh).toString())) {
-                Files.deleteIfExists(binSh);
+            if (Files.isSymbolicLink(binSh)) {
+                Path target = Files.readSymbolicLink(binSh);
+                if ("/var/jb/bin/sh".equals(target.toString())) {
+                    Files.deleteIfExists(binSh);
+                }
             }
-            return true;
+            return !Files.exists(jb, LinkOption.NOFOLLOW_LINKS);
         } catch (IOException e) {
             return false;
         }

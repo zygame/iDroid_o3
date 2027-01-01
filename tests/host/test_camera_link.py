@@ -96,6 +96,8 @@ STUBS = {
     """,
     "android.util.DisplayMetrics": "public int widthPixels, heightPixels;",
     "android.util.Log": """
+        public static final int DEBUG = 3;
+        public static boolean isLoggable(String t, int level) { return false; }
         public static int v(String t, String s) { return 0; }
         public static int d(String t, String s) { return 0; }
         public static int i(String t, String s) { return 0; }
@@ -141,6 +143,9 @@ STUBS = {
         public Rect() {}
         public Rect(int l, int t, int r, int b) { left = l; top = t; right = r; bottom = b; }
         public boolean isEmpty() { return left >= right || top >= bottom; }
+        public boolean contains(Rect r) {
+            return r != null && left <= r.left && top <= r.top && right >= r.right && bottom >= r.bottom;
+        }
         public int width() { return right - left; }
         public int height() { return bottom - top; }
     """,
@@ -373,6 +378,8 @@ STUBS = {
         public static final Key<Integer> SENSOR_ORIENTATION = new Key<>();
         public static final Key<Boolean> FLASH_INFO_AVAILABLE = new Key<>();
         public static final Key<Float> LENS_INFO_MINIMUM_FOCUS_DISTANCE = new Key<>();
+        public static final int LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED = 0;
+        public static final Key<Integer> LENS_INFO_FOCUS_DISTANCE_CALIBRATION = new Key<>();
         public static final Key<float[]> LENS_INFO_AVAILABLE_APERTURES = new Key<>();
         public static final Key<float[]> LENS_INFO_AVAILABLE_FOCAL_LENGTHS = new Key<>();
         public static final Key<int[]> LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION = new Key<>();
@@ -400,6 +407,13 @@ STUBS = {
         public android.util.Size[] getOutputSizes(int format) { return null; }
         public long getOutputMinFrameDuration(int format, android.util.Size size) { return 0L; }
     """,
+    "android.hardware.camera2.params.OutputConfiguration": """
+        public OutputConfiguration(android.view.Surface surface) {}
+        public void setPhysicalCameraId(String id) {}
+    """,
+    "android.os.SystemClock": """
+        public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+    """,
     "android.hardware.camera2.params.MeteringRectangle": """
         public static final int METERING_WEIGHT_MAX = 1000;
         public MeteringRectangle(int x, int y, int w, int h, int weight) {}
@@ -410,6 +424,8 @@ STUBS = {
                 CONTROL_AE_MODE_ON_ALWAYS_FLASH = 3;
         public static final int CONTROL_AE_PRECAPTURE_TRIGGER_IDLE = 0,
                 CONTROL_AE_PRECAPTURE_TRIGGER_START = 1;
+        public static final int CONTROL_VIDEO_STABILIZATION_MODE_OFF = 0;
+        public static final Key<Integer> CONTROL_VIDEO_STABILIZATION_MODE = new Key<>();
         public static final int CONTROL_AF_MODE_AUTO = 1, CONTROL_AF_MODE_CONTINUOUS_VIDEO = 3,
                 CONTROL_AF_MODE_CONTINUOUS_PICTURE = 4;
         public static final int CONTROL_AF_TRIGGER_START = 1, CONTROL_AF_TRIGGER_CANCEL = 2;
@@ -447,7 +463,13 @@ STUBS = {
         public static final int CONTROL_AE_STATE_INACTIVE = 0, CONTROL_AE_STATE_CONVERGED = 2,
                 CONTROL_AE_STATE_LOCKED = 3, CONTROL_AE_STATE_FLASH_REQUIRED = 4;
         public static final int CONTROL_AF_STATE_INACTIVE = 0, CONTROL_AF_STATE_PASSIVE_SCAN = 1,
-                CONTROL_AF_STATE_ACTIVE_SCAN = 3;
+                CONTROL_AF_STATE_ACTIVE_SCAN = 3, CONTROL_AF_STATE_FOCUSED_LOCKED = 4,
+                CONTROL_AF_STATE_PASSIVE_FOCUSED = 2;
+        public static final Key<Integer> CONTROL_AF_MODE = new Key<>();
+        public static final Key<Float> CONTROL_ZOOM_RATIO = new Key<>();
+        public static final Key<android.graphics.Rect> SCALER_CROP_REGION = new Key<>();
+        public static final Key<Float> LENS_FOCAL_LENGTH = new Key<>();
+        public static final Key<Float> LENS_FOCUS_DISTANCE = new Key<>();
         public static final Key<Integer> CONTROL_AE_STATE = new Key<>();
         public static final Key<Integer> CONTROL_AF_STATE = new Key<>();
         public static final Key<Float> LENS_APERTURE = new Key<>();
@@ -456,6 +478,9 @@ STUBS = {
         public static final Key<Integer> SENSOR_SENSITIVITY = new Key<>();
         public <T> T get(Key<T> key) { return null; }
         public long getFrameNumber() { return 0; }
+        public java.util.Map<String, CaptureResult> getPhysicalCameraResults() {
+            return java.util.Collections.emptyMap();
+        }
     """,
     "android.hardware.camera2.TotalCaptureResult": "extends CaptureResult",
     "android.hardware.camera2.CaptureFailure": "",
@@ -473,6 +498,9 @@ STUBS = {
         }
         public void createCaptureSession(java.util.List<android.view.Surface> outputs,
                 CameraCaptureSession.StateCallback cb, android.os.Handler h) throws CameraAccessException {}
+        public void createCaptureSessionByOutputConfigurations(
+                java.util.List<android.hardware.camera2.params.OutputConfiguration> outputs,
+                CameraCaptureSession.StateCallback cb, android.os.Handler h) throws CameraAccessException {}
         public void close() {}
     """,
     "android.hardware.camera2.CameraCaptureSession": """
@@ -480,6 +508,8 @@ STUBS = {
             public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {}
             public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult res) {}
             public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {}
+            public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r,
+                    android.view.Surface surface, long frameNumber) {}
         }
         public static abstract class StateCallback {
             public abstract void onConfigured(CameraCaptureSession session);
