@@ -75,6 +75,7 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
+bool g_split_deadlines = false;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
@@ -2888,8 +2889,9 @@ void frame_info_tell(int display, uint32_t swap, uint64_t glass_ns, uint64_t lea
       if (g_adaptive_phase && g_glass_lead_us < 0)
         f.phase.observe(glass_ns, period, f.lead_ns, slack, valid);
       if (log_on(Log::kFrames))
-        logf("frame phase: swap %u slack %d us period %llu us valid %d transit %u us", swap, slack / 1000,
-             (unsigned long long)interval / 1000, valid, static_cast<uint32_t>(delivery) / 1000);
+        logf("frame phase: swap %u slack %d us period %llu us valid %d transit %u us age %u us gpu_lead %u us", swap,
+             slack / 1000, (unsigned long long)interval / 1000, valid, static_cast<uint32_t>(delivery) / 1000,
+             static_cast<uint32_t>(delivery >> 32) / 1000, static_cast<uint32_t>(f.pace.gpu_lead_ns() / 1000));
     }
     const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
     when = mach_time_of(glass_ns > lead ? glass_ns - lead : glass_ns);
@@ -3583,7 +3585,7 @@ void* show_swaps(void*) {
       FrameInfo& fi = frame_info_for(swap.display);
       std::lock_guard<std::mutex> hold(fi.lock);
       not_before_ns = fi.pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns,
-                                         short_pace, tap || immediate);
+                                         short_pace, tap || immediate, g_split_deadlines);
       kept = fi.pace.later();
       if (motion && not_before_ns) cd_add(&motion->depth[std::min(kept, 3u)], 1);
     }

@@ -127,6 +127,7 @@ int main() {
 #include <cassert>
 #include <mutex>
 struct FrameInfo { std::mutex lock; idroid::FramePace pace; } info;
+bool g_split_deadlines = false;
 FrameInfo& frame_info_for(int) { return info; }
 bool stable_panel(int display) { return display == 1; }
 int main() {
