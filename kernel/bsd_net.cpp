@@ -3871,7 +3871,20 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
-Sys connect_socket(int fd, Address& dst) {
+// Guest errno only. Do not log hosts, IPs, URLs, account data or payloads.
+void content_net(const char* event, int fd, int error) {
+  const char* slash = strrchr(g_exe_path, '/');
+  std::string_view app(slash ? slash + 1 : g_exe_path);
+  if (app != "AppStore" && app != "appstored" && app != "itunesstored" &&
+      app != "amsaccountsd" && app != "akd" && app != "Music" && app != "TV" &&
+      app != "nsurlsessiond" && app != "MobileSafari" && app != "com.apple.WebKit.Networking" &&
+      app != "Weather" && app != "Maps" && app != "accountsd" && app != "storekitd") return;
+  static std::atomic<unsigned> count{0};
+  if (count.fetch_add(1, std::memory_order_relaxed) < 64)
+    logf("ikernel: content-net %s %s fd %d guest_errno %d", app.data(), event, fd, error);
+}
+
+Sys connect_socket_impl(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
     return Sys::fail(e);
@@ -3914,6 +3927,13 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+Sys connect_socket(int fd, Address& dst) {
+  Sys r = connect_socket_impl(fd, dst);
+  if (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6)
+    content_net(dst.storage.ss_family == AF_INET ? "connect4" : "connect6", fd, r.err);
+  return r;
+}
+
 // XNU truncates a socket option to the caller's buffer, including a zero-length
 // request. Use copyout for both objects: neither pointer need be aligned or writable.
 template <typename T>
@@ -3940,6 +3960,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
   if (!value) tcp_endpoints::connected(fd);
+  content_net("SO_ERROR", fd, value ? d::err(value) : 0);
   return option_result(a, value ? d::err(value) : 0, n);
 }
 
@@ -5158,8 +5179,20 @@ bool can_publish_host_dns4() {
 // Android loses its default network. Watch the containing directory, not
 // the replaced inode. The kevent timer thread also samples the route in
 // case the panel is absent or has stopped publishing.
-size_t read_host_dns4_list(uint32_t out[4]) {
-  if (!dns_publisher_alive() || !can_publish_host_dns4()) return 0;
+// Why the published list was or was not handed to the guest, for the dns4 log
+// line below: a count of 0 alone cannot separate a dead publisher from a route
+// handover from an empty (Private DNS) policy.
+struct Dns4State {
+  bool publisher = false;
+  bool route_match = false;
+  size_t servers = 0;
+};
+
+size_t read_host_dns4_list(uint32_t out[4], Dns4State* state = nullptr) {
+  const bool publisher = dns_publisher_alive();
+  const bool route_match = can_publish_host_dns4();
+  if (state) *state = {publisher, route_match, 0};
+  if (!publisher || !route_match) return 0;
   size_t n = 0;
   char dns_path[path::kMax + 32];
   int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
@@ -5180,6 +5213,7 @@ size_t read_host_dns4_list(uint32_t out[4]) {
     if (!dup) out[n++] = v4.s_addr;
   }
   fclose(f);
+  if (state) state->servers = n;
   return n;
 }
 
@@ -5544,6 +5578,7 @@ Sys necp_action(const uint64_t* a) {
     hdr.data_size = static_cast<uint32_t>(data_len);
     if (!copy_out(buf_addr, &hdr, sizeof hdr) || !copy_out(buf_addr + sizeof hdr, plist, data_len))
       return Sys::fail(d::EFAULT_);
+    content_net("DNSAgent", fd, 0);
     return Sys::ok();
   }
   if (a[1] == 9) {  // COPY_INTERFACE
@@ -5566,6 +5601,8 @@ Sys necp_action(const uint64_t* a) {
       uint32_t flags = (cp || state.route.routed()) ? 0x1400u : 0u;
       if (!cp && state.route.expensive()) flags |= 1;
       uint32_t ftype = cp ? 3u : state.route.functional_type();
+      if (!cp && !ftype && state.route.is_vpn() && wifi::enabled() && wifi::associated())
+        ftype = 3u;  // IFRTYPE_FUNCTIONAL_WIFI_INFRA
       iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
@@ -6288,7 +6325,20 @@ Sys dns4(const uint64_t* a) {
   if (a[4]) return Sys::fail(d::EPERM_);
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint32_t addrs[4] = {};
-  uint64_t bytes = static_cast<uint64_t>(read_host_dns4_list(addrs)) * sizeof(uint32_t);
+  Dns4State state;
+  uint64_t bytes = static_cast<uint64_t>(read_host_dns4_list(addrs, &state)) * sizeof(uint32_t);
+  // Only idroid-dns polls this sysctl (every few seconds), so a line here is
+  // the daemon's heartbeat and what the kernel handed it, in a log archive
+  // even when the daemon binary predates its own logging. Said on change
+  // only, never with the server addresses.
+  {
+    static std::atomic<int> last{-1};
+    const int code = (state.publisher ? 1 : 0) | (state.route_match ? 2 : 0) |
+                     (static_cast<int>(state.servers) << 2);
+    if (last.exchange(code) != code)
+      logf("ikernel: dns4: guest poll publisher=%s route-match=%d servers=%zu",
+           state.publisher ? "held" : "not-held", state.route_match ? 1 : 0, state.servers);
+  }
   if (!a[2]) return copy_out(a[3], &bytes, sizeof bytes) ? Sys::ok() : Sys::fail(d::EFAULT_);
   uint64_t cap = 0;
   if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
@@ -6357,6 +6407,25 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   return true;
 }
 
+// Resolver outcomes, counted without the name asked for: whether anything in
+// the guest is resolving at all, and whether Android's resolver or the UDP
+// fallback answered, is the layer a log archive has to separate from TCP and
+// TLS. Said on the first query, when the outcome flips, and every 64th.
+void resolve4_note(bool answered, bool android) {
+  static std::atomic<long> queries{0}, answered_n{0}, empty_n{0}, android_n{0}, fallback_n{0};
+  static std::atomic<int> last_outcome{-1};
+  const long q = queries.fetch_add(1) + 1;
+  const long a = answered_n.fetch_add(answered ? 1 : 0) + (answered ? 1 : 0);
+  const long e = empty_n.fetch_add(answered ? 0 : 1) + (answered ? 0 : 1);
+  const long an = android_n.fetch_add(android ? 1 : 0) + (android ? 1 : 0);
+  const long fb = fallback_n.fetch_add(android ? 0 : 1) + (android ? 0 : 1);
+  const int outcome = answered ? 1 : 0;
+  const int prev = last_outcome.exchange(outcome);
+  if (q == 1 || q % 64 == 0 || (prev >= 0 && prev != outcome))
+    logf("ikernel: resolve4: queries=%ld answered=%ld empty=%ld via-android=%ld via-udp=%ld last=%s",
+         q, a, e, an, fb, answered ? "answered" : "empty");
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -6416,6 +6485,7 @@ Sys resolve4(const uint64_t* a) {
       resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
     }
   }
+  resolve4_note(out_len > 0, used_android_dns);
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();

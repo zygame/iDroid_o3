@@ -61,7 +61,32 @@ class MemWarm {
     uint64_t max_cache_bytes = 128ULL << 20;
     uint64_t max_single_file_bytes = 64ULL << 20;
     uint64_t max_surface_warm_bytes = 64ULL << 20;
+    bool adaptive_resume = false;
   };
+
+  // Read on the low-priority resume worker only. MemAvailable accounts for
+  // reclaimable cache. Swap use alone can stay high long after pressure ends.
+  static unsigned resume_divisor(long total, long available, long swap, long free_swap) {
+    if (total <= 0 || available < 0 || available > total) return 1;
+    if (double(available) / total < 0.12) return 4;
+    if (swap <= 0 || free_swap < 0 || free_swap > swap) return 1;
+    return available < total / 4 && swap - free_swap >= total / 4 ? 2 : 1;
+  }
+
+  static unsigned resume_pressure() {
+    FILE* f = fopen("/proc/meminfo", "re");
+    if (!f) return 1;
+    long total = -1, available = -1, swap = -1, free_swap = -1;
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemTotal: %ld", &total) == 1) continue;
+      if (sscanf(line, "MemAvailable: %ld", &available) == 1) continue;
+      if (sscanf(line, "SwapTotal: %ld", &swap) == 1) continue;
+      if (sscanf(line, "SwapFree: %ld", &free_swap) == 1) continue;
+    }
+    fclose(f);
+    return resume_divisor(total, available, swap, free_swap);
+  }
 
   using Clock = std::chrono::steady_clock;
 
@@ -306,11 +331,22 @@ class MemWarm {
       const auto t0 = now_time();
       idroid::swap_warm::Stats swap_stats{};
       idroid::swap_warm::Stats surface_stats{};
+      Policy pass = policy_;
       if (reason == Reason::kResume) {
+        idroid::swap_warm::Config private_cfg;
+        if (pass.adaptive_resume) {
+          const unsigned divisor = resume_pressure();
+          if (divisor > 1) {
+            private_cfg.max_warm_bytes /= divisor;
+            pass.max_surface_warm_bytes /= divisor;
+            pass.max_cache_bytes /= divisor;
+            if (say_) say_("Duo resume prefetch divisor=%u", divisor);
+          }
+        }
         // Pull back gpu-host's own private swapped pages first so Vulkan/reims-vgpu hot
         // structures are resident before the user opens an app.
         swap_stats = hooks_.warm_swap ? hooks_.warm_swap(&cancel_, hooks_.ctx)
-                                      : idroid::swap_warm::warm_swapped_pages({}, &cancel_);
+                                      : idroid::swap_warm::warm_swapped_pages(private_cfg, &cancel_);
         if (!cancel_.load(std::memory_order_relaxed)) {
           if (hooks_.warm_surfaces) {
             surface_stats = hooks_.warm_surfaces(&cancel_, hooks_.ctx);
@@ -326,7 +362,7 @@ class MemWarm {
               std::vector<idroid::swap_warm::MemfdRange> ranges;
               if (provider.snapshot(provider.ctx, &sfd, &sbase, &ssize, &ranges) && !ranges.empty()) {
                 idroid::swap_warm::Config scfg;
-                scfg.max_warm_bytes = policy_.max_surface_warm_bytes;
+                scfg.max_warm_bytes = pass.max_surface_warm_bytes;
                 surface_stats = idroid::swap_warm::warm_memfd_ranges(
                     sfd, sbase, ssize, ranges, scfg, &cancel_,
                     provider.pin, provider.unpin, provider.ctx);
@@ -337,8 +373,8 @@ class MemWarm {
       }
       CacheStats cache_stats{};
       if (!cancel_.load(std::memory_order_relaxed)) {
-        cache_stats = hooks_.warm_cache ? hooks_.warm_cache(cache_dir, policy_, &cancel_, hooks_.ctx)
-                                        : warm_cache_dir(cache_dir, policy_, &cancel_);
+        cache_stats = hooks_.warm_cache ? hooks_.warm_cache(cache_dir, pass, &cancel_, hooks_.ctx)
+                                        : warm_cache_dir(cache_dir, pass, &cancel_);
       }
       const auto t1 = now_time();
       const auto elapsed_ms =

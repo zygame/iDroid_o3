@@ -25,16 +25,17 @@
 #include <new>
 #include <string_view>
 
+#include "duo_cadence.h"
 #include "fileport.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
+#include "host_thread.h"
 #include "iosurface.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
 #include "pidfd.h"
 #include "shm.h"
-#include "signals.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -358,7 +359,7 @@ struct PoolBlock {
   bool watched = false;
 };
 std::map<uint64_t, PoolBlock> g_pool_blocks;  // pool offset -> mapped guest VA & size
-std::vector<int> g_pending_pool_fds;          // in-flight PoolTake dma-buf fds (g_lock)
+std::vector<int> g_pending_pool_fds;          // in-flight PoolTake/Alloc dma-buf fds (g_lock)
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 // Shared pool write-protection tracking for copied-over linear/buffer textures.
@@ -1429,8 +1430,10 @@ bool can_send_one_way_locked(gpulink::Op op, uint32_t selector, std::span<const 
 
 // Ensures all pending one-way packets on g_ordered_fd have been processed by gpu-host before
 // a long-blocking call runs on a separate pooled connection.
-bool drain_ordered(bool require_open) {
-  if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
+bool drain_ordered(bool require_open, bool join_inflight = false) {
+  // Free used to serialize with synchronous calls as well as one-way
+  // submissions. Join the current producer even before it publishes dirty.
+  if (!join_inflight && !g_ordered_dirty.load(std::memory_order_acquire)) return true;
   std::lock_guard<std::mutex> order(g_ordered_lock);
   if (!g_ordered_dirty.load(std::memory_order_acquire)) return true;
   uint32_t generation = 0;
@@ -1662,6 +1665,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     iosurface::registration_done(static_cast<uint32_t>(in[4]), client);
     return result;
   }
+  uint32_t free_generation = 0;
+  uint64_t free_owner = 0;
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
@@ -1672,6 +1677,14 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
         mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         memobj::bump_maps_gen();
+      }
+      // A blocked Free in backboardd must not monopolize the one ordered
+      // reply slot needed by its compositor. Only split known allocations.
+      // Pin the old client identity before dropping the mapping lock.
+      if (cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) &&
+          op == gpulink::kMethod && std::string_view(g_exe_path).ends_with("/backboardd")) {
+        free_generation = g_generation;
+        free_owner = g_client;
       }
       g_blocks.erase(it);
     }
@@ -1686,8 +1699,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
 
+  // Neither ordered shm RPC nor one-way requests can carry SCM_RIGHTS. An O3
+  // region allocation can return its own dma-buf, just like a pool take.
+  const bool receives_fd = selector == kRgfxSelPoolTake || selector == kRgfxSelAlloc;
   const bool pooled =
-      selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
+      free_owner || receives_fd || selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
   uint32_t generation = 0;
   uint64_t owner = 0;
   gpulink::Reply rp{};
@@ -1695,6 +1711,19 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   bool submitted = false;
   bool answered = false;
 
+  // Only report long calls. Separate channel acquisition from the
+  // exchange and cleanup. The completion waiter can legitimately sleep.
+  struct CallTimer {
+    uint32_t selector;
+    uint64_t start, ready = 0;
+    ~CallTimer() {
+      if (!start) return;
+      const uint64_t end = cd_clock_ns();
+      if (end - start >= 50000000ULL)
+        cd_panel("gpuCall", selector, start, ready, end);
+    }
+  } timer{selector, cd_page && selector != kRgfxSelWaitCompletions && cd_read(&cd_page->inner)
+                        ? cd_clock_ns() : 0};
   if (!pooled) {
     std::lock_guard<std::mutex> order(g_ordered_lock);
     bool one_way = false;
@@ -1735,6 +1764,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (fd == -3) return 0;  // owning client ended; CONTEXT_CLOSE already reclaimed its pool blocks
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
     if (one_way) {
       if (selector == kRgfxSelSubmitBatch) {
         std::lock_guard<std::mutex> hold(g_lock);
@@ -1770,6 +1800,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     int fd = take_connection(&generation, &owner, require_open);
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
+    if (timer.start) timer.ready = cd_clock_ns();
+    if (free_owner) cd_trace("freeSend", owner, in[0], timer.start, timer.ready);
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
                         selector == kRgfxSelPoolTake ? &recv_fd : nullptr, &submitted,
                         selector == kRgfxSelPoolTake);
@@ -1904,9 +1936,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       return kIOReturnNoMemory;
     }
   }
-  if (recv_fd >= 0) ::close(recv_fd);
-  if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
+  if (selector != kRgfxSelOpenContext && rp.map_size == 0) {
+    close_pending_pool_fd(recv_fd);
+    return 0;
+  }
   std::lock_guard<std::mutex> hold(g_lock);
+  struct CloseBlockFd {
+    int& fd;
+    ~CloseBlockFd() { close_pending_pool_fd_locked(fd); }
+  } close_block_fd{recv_fd};
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     if (!out.empty()) g_context = out[0];
@@ -1919,10 +1957,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     }
   }
   if (rp.map_size != 0) {
+    const int map_fd = recv_fd >= 0 ? recv_fd : g_region_fd;
+    const off_t map_off = recv_fd >= 0 ? 0 : static_cast<off_t>(rp.map_offset);
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+             MAP_SHARED | MAP_FIXED, map_fd, map_off) == MAP_FAILED) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;
@@ -2777,6 +2817,25 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return swap_result;
 }
 
+// The app's main thread may be leaving a suspension inside a signal handler.
+// Never wait for a connection slot, a reply, or a shared GPU client lock.
+// A busy listener just misses this optional hint. Keep cold registration synchronous.
+bool notify_warm_resume() {
+  if (g_host.empty()) return false;
+  const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kFrameThread;
+  rq.scalars_in = 2;
+  rq.in[0] = syscall(SYS_gettid);
+  rq.in[1] = gpulink::kWarmResume;
+  const bool sent = connect_host(fd) &&
+      send(fd, &rq, sizeof rq, MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof rq);
+  ::close(fd);
+  return sent;
+}
+
 bool frame_thread(bool compositor, bool launch) {
   if (g_host.empty()) return false;
   // A connection of its own: the display's is the swap thread's alone, and this is asked once
@@ -2859,6 +2918,10 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
   if (copied) *copied = shown && out == 1;
   if (hidden) *hidden = !shown && out == gpulink::kPresentHidden;
   return shown;
+}
+
+bool set_display_mode(uint32_t width, uint32_t height) {
+  return display_call(gpulink::kDisplayMode, {width, height}) == 0;
 }
 
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {

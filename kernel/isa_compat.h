@@ -21,6 +21,8 @@ bool pacga_stubs();
 // Does the instruction that trapped in software. When its access to memory is what fails, fault
 // says how, as the processor's own would have (si_signo 0 otherwise).
 bool emulate(ucontext_t* uc, siginfo_t* fault);
+// Whether the firmware's code is arm64e_x1's (an iPhone Duo's); set from the shared cache name.
+void set_x1(bool x1);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

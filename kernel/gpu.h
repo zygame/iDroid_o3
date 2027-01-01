@@ -144,6 +144,8 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback
 // the host gives it the frame's performance hint (kernel/gpu_link.h's kFrameThread). Returns
 // true when the host accepted the registration, false where there is no host or the RPC failed.
 bool frame_thread(bool compositor = false, bool launch = false);
+// Best effort only. True means the packet was sent, not that the boost was granted.
+bool notify_warm_resume();
 
 // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
 // row-major) on the GPU host so its presenter can apply Night Shift and True Tone in the display

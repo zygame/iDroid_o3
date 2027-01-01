@@ -130,6 +130,9 @@ enum Op : uint32_t {
   // the frame, the compositor's before the apps' where the hint takes fewer threads than there
   // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
   // Of no client.
+  // Kind kWarmResume is sent once on a fresh connection. It has the same
+  // ownership checks and priority as 2 but no reply. Older hosts can safely
+  // treat it as 0 and attempt their usual reply to the closed socket.
   kFrameThread = 17,
 
   // For a host advertising kSurfacePolling, one IOSurfaceID per input, after the last
@@ -157,6 +160,9 @@ enum Op : uint32_t {
   // Only sent when kOpen advertised kOpenShmRpcWatch; older hosts only advertise kOpenShmRpc
   // and continue to use kAttachShmRpc (v1).
   kAttachShmRpcWatch = 23,
+  // Resize the host display window's backing image reader to in[0] x in[1] pixels (an
+  // iPhone Duo switching panels). kIOReturnUnsupported where the host has no display of its own.
+  kDisplayMode = 0x1000,  // private Duo operation
   // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
   // row-major as uint32_t bit patterns in in[0..8]). Applied by the host's display presenter on
   // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
@@ -241,6 +247,8 @@ int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
   return again;
 }
 
+inline constexpr uint64_t kWarmResume = 3;  // kFrameThread in[1]
+
 struct Request {
   uint32_t magic;
   uint32_t op;
@@ -263,7 +271,7 @@ struct Reply {
   uint64_t key;
   // A block to map into the guest process; a size of 0 is none.
   // - For region-backed calls (Alloc, SurfaceBlock): region offset in the client's kOpen region fd,
-  //   mapped at g_window + map_offset.
+  //   mapped at g_window + map_offset. A dedicated region fd maps there from fd offset 0.
   // - For Shared pool takes (kMethod, selector kRgfxAccelMethodPoolTake = 16): byte offset inside
   //   the dma-buf fd passed via SCM_RIGHTS on that reply, mapped into a fresh guest VA (returned
   //   to the guest in out[0]). The guest returns the block via kRgfxAccelMethodPoolGive = 17 after

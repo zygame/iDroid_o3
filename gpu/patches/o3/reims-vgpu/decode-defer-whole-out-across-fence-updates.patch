@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Wed, 23 Dec 2026 17:01:48 +0000
+Subject: [PATCH] decode: defer whole-out across fence updates
+
+The 1499 device run deferred nothing again: with waitForFence
+(0x1019) allowed, the same lookahead encoders stopped at their
+updateFence (0x1018) 8714 times, exempt-true and defer_ok stayed
+0, and whole-outs were 13546 copies of 254.5GB. The encoders
+carry the usual wait-then-update pair, so allowing the wait
+alone could never merge them.
+
+An updateFence publishes nothing mid-stream in this runtime:
+metal2vulkan-runtime's Fence records no device work, every
+queue's command buffers go to the device's one VkQueue, each
+encoder's writes reach later submissions through its end
+barrier, and the submit thread notes a fence's progress per
+submission. Publication granularity is therefore the submission
+of the command buffer (or split part) carrying the update, and
+every deferred whole-out flush point records the copy into that
+same buffer or part before it is submitted: the first
+non-exempt encoder's end reconcile, split_here before the part
+commits, or the walk's end. A waiter submitted after the update
+runs after the whole submission, copy included; a waiter
+submitted before it does not wait for an update not yet
+submitted, as on Metal; a reader later in the same buffer is
+non-exempt, so the copy flushes before it begins. SIGNAL_EVENT
+still blocks: its shared-event value is posted to the guest,
+who could then read the buffer from the CPU.
+
+The diag1498 counts stay at the same points for comparison
+(exempt-fence is no longer reached and reads 0), with a new
+diag1498-exempt-update-fence counting exempt lookaheads whose
+encoder held an update the deferral crossed.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 52 +++++++++++++-----
+ .../src/graphics/decode/surface_shapes.rs     | 54 ++++++++++++++-----
+ 2 files changed, 79 insertions(+), 27 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 3484bc82e752bc6634cc97225ddbb39736a49b39..723b03983f3956f02aaea0b3bc74c014f8e93e19 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -5662,12 +5662,20 @@ fn encoder_follows(mut rest: &[u8]) -> bool {
+ /// whole-out copy to be deferred across it. The copy stays in this command buffer's stream,
+ /// flushed at the first non-exempt encoder's end reconcile, before a split commits, or at the
+ /// walk's end, so it lands before any later encoder, event signal, or completion can publish
+-/// the buffer. A `waitForFence:` in the next encoder publishes nothing: it only orders that
+-/// encoder's own later work after another encoder's fence update, and the deferred copy
+-/// neither updates that fence nor is read by the waiting encoder (which names no blocked
+-/// object), so deferring across it changes no guest-visible order. An `updateFence:` does
+-/// publish: an encoder or queue waiting on it could read the buffer before the copy lands,
+-/// so it still blocks, as does a `SIGNAL_EVENT` between encoders.
++/// the buffer. Neither fence op in the next encoder publishes mid-stream in this runtime: a
++/// `waitForFence:` only orders that encoder's own later work after another encoder's fence
++/// update, and an `updateFence:` records no device work at all (metal2vulkan-runtime's
++/// `Fence`: every queue's command buffers go to the device's one `VkQueue`, each encoder's
++/// writes reach later submissions through its end barrier, and a fence's progress is noted
++/// by the submit thread per submission). So an update's publication granularity is the
++/// submission of the command buffer (or split part) carrying it, and every flush point
++/// above records the copy into that same buffer or part before it is submitted: a waiter
++/// submitted after it runs after the whole submission, copy included, on the one queue,
++/// and a waiter submitted before it does not wait for an update not yet submitted, as on
++/// Metal. Within this buffer, the first later encoder that could read the buffer is
++/// non-exempt, so the copy flushes at the preceding encoder's end, before it begins.
++/// A `SIGNAL_EVENT` between encoders still blocks: its shared-event value is posted to
++/// the guest, who could then read the buffer from the CPU.
+ fn next_render_exempt_from_whole_out(
+     mut rest: &[u8],
+     mut is_blocked_obj: impl FnMut(u64) -> bool,
+@@ -5780,9 +5788,13 @@ fn next_render_exempt_from_whole_out(
+             return diag1498_exempt(at, None);
+         }
+     }
++    let mut saw_update_fence = false;
+     while let Some((tag, body, len)) = next_op(rest) {
+         rest = &rest[len..];
+         if tag == RGFX_OP_ENCODER_END {
++            if saw_update_fence {
++                diag1498_update_fence_exempt();
++            }
+             return diag1498_exempt(0, None);
+         }
+         if is_metadata(tag) || tag == RGFX_OP_QUEUE_BARRIER {
+@@ -5803,14 +5815,13 @@ fn next_render_exempt_from_whole_out(
+         ) {
+             return diag1498_exempt(14, Some(tag));
+         }
+-        if tag == RGFX_OP_RENDER_WAIT_FOR_FENCE {
+-            // A wait publishes nothing (see above); the fence object itself
+-            // is not a cache buffer, so it needs no blocked-object check.
++        if tag == RGFX_OP_RENDER_WAIT_FOR_FENCE || tag == RGFX_OP_RENDER_UPDATE_FENCE {
++            // Neither publishes mid-stream (see above); the fence object
++            // itself is not a cache buffer, so it needs no blocked-object
++            // check.
++            saw_update_fence |= tag == RGFX_OP_RENDER_UPDATE_FENCE;
+             continue;
+         }
+-        if tag == RGFX_OP_RENDER_UPDATE_FENCE {
+-            return diag1498_exempt(15, Some(tag));
+-        }
+         match render::names(tag, body, &mut |id| !is_blocked_obj(id)) {
+             Some(true) => {}
+             Some(false) => return diag1498_exempt(17, Some(tag)),
+@@ -5903,6 +5914,11 @@ pub(super) const DIAG1498_SHAPE_WRITE_ORDINAL: [&str; 4] = [
+ 
+ /// diag1498's counts beside their codes, for its snapshot lines.
+ static DIAG1498_EXEMPT_COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
++
++/// diag1498: exempt lookaheads whose encoder held an `updateFence:` the deferral
++/// crossed, counted beside [`DIAG1498_EXEMPT`] in the snapshot lines. The fence
++/// reason there (index 15) is no longer reached and stays for comparison.
++static DIAG1498_UPDATE_FENCE_EXEMPT: AtomicU64 = AtomicU64::new(0);
+ static DIAG1498_RECONCILE_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+ static DIAG1498_HIST_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+ 
+@@ -5940,6 +5956,12 @@ fn diag1498_exempt(at: usize, tag: Option<u16>) -> bool {
+     at == 0
+ }
+ 
++/// Counts an exempt lookahead that crossed an `updateFence:` (diag1498).
++fn diag1498_update_fence_exempt() {
++    DIAG1498_UPDATE_FENCE_EXEMPT.fetch_add(1, Ordering::Relaxed);
++    reims_vgpu_vulkan::answer::count_kind("diag1498-exempt-update-fence");
++}
++
+ /// Counts `n` of the reconcile event numbered `at` of [`DIAG1498_RECONCILE`] (diag1498).
+ fn diag1498_reconcile_count(at: usize, n: u64) {
+     if n == 0 {
+@@ -5998,11 +6020,15 @@ fn diag1498_shape_write_ordinal(n: u64) {
+ 
+ /// diag1498's snapshot of the whole-out counts so far, on stderr.
+ fn diag1498_snapshot() {
+-    let exempt: Vec<String> = DIAG1498_EXEMPT
++    let mut exempt: Vec<String> = DIAG1498_EXEMPT
+         .iter()
+         .zip(&DIAG1498_EXEMPT_COUNTS)
+         .map(|(code, n)| format!("{code}={}", n.load(Ordering::Relaxed)))
+         .collect();
++    exempt.push(format!(
++        "diag1498-exempt-update-fence={}",
++        DIAG1498_UPDATE_FENCE_EXEMPT.load(Ordering::Relaxed)
++    ));
+     let tags = DIAG1498_EXEMPT_TAGS
+         .lock()
+         .map(|rows| {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 5d1aa0545a459e087bc12a352b324d86e0cfa6b2..b5bb3abf78a34a97daacf969df729334a5f49244 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -3958,16 +3958,20 @@ mod tests {
+         assert_eq!(r.dec.caches().counts().shapes.written_back, 0);
+     }
+ 
+-    /// A render encoder that only waits for a fence (`waitForFence:`) does not force the
+-    /// prior deferred whole-out to flush: the wait publishes nothing and the encoder names
+-    /// no texture over the cache's buffer, so three encoders writing the same shape, the
+-    /// later two waiting first, still coalesce into one whole-out. An `updateFence:` does
+-    /// publish, so an encoder updating a fence flushes the prior whole-out before it begins.
+-    #[test]
+-    fn wait_for_fence_coalesces_whole_out_but_update_fence_flushes_it() {
++    /// A render encoder that waits for a fence (`waitForFence:`) and updates one
++    /// (`updateFence:`) does not force the prior deferred whole-out to flush: the runtime
++    /// records no device work for a fence and publishes it at the submission of the
++    /// command buffer carrying it, which the deferred copy is recorded into before it is
++    /// submitted, so three encoders writing the same shape, the later two waiting and
++    /// updating, still coalesce into one whole-out. An encoder after an update that
++    /// reads through the cache's buffer still sees the copy first: it is non-exempt, so
++    /// the copy flushes at the updating encoder's end, before the reader begins.
++    #[test]
++    fn wait_and_update_fence_coalesce_whole_out_but_reader_after_update_flushes_it() {
+         use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_END;
+         use reims_vgpu_graphics::ops::render::{
+-            RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpUpdateFence,
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, RGFX_OP_RENDER_UPDATE_FENCE,
++            RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpSetFragmentTexture, RgfxOpUpdateFence,
+             RgfxOpWaitForFence,
+         };
+         use reims_vgpu_graphics::wire::{RGFX_CMD_FENCE_CREATE, RgfxMsgHeader, RgfxObjectCreate};
+@@ -4012,6 +4016,7 @@ mod tests {
+         for _ in 0..2 {
+             ops.extend_from_slice(&render_begin_color(21));
+             ops.extend_from_slice(&wait);
++            ops.extend_from_slice(&update);
+             ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
+         }
+         let mark = r.p.call_log().mark();
+@@ -4025,36 +4030,57 @@ mod tests {
+             2,
+             "both guest fence waits were encoded"
+         );
++        assert!(
++            calls
++                .iter()
++                .filter(|c| c.sel == "updateFence:afterStages:")
++                .count()
++                >= 2,
++            "both guest fence updates were encoded"
++        );
+         assert_eq!(
+             overlaps(&calls, &[a]).0,
+             [(a, texels(32, 8))],
+-            "single coalesced whole-out across the fence waits"
++            "single coalesced whole-out across the fence waits and updates"
+         );
+         assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
+         r.p.world().complete_all(CompleteOn::Caller);
+ 
++        // A reader of the cache's buffer after the update: the deferred copy
++        // flushes before the reader's pass begins, so it cannot read stale
++        // bytes, though it lands after the fence update was encoded.
++        let bind_unshaped = RgfxOpSetFragmentTexture {
++            texture_obj_id: 30,
++            index: 0,
++        };
+         let mut ops = Vec::new();
+         ops.extend_from_slice(&render_begin_color(21));
+         ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
+         ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&wait);
+         ops.extend_from_slice(&update);
+         ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
+-        ops.extend_from_slice(&render_begin_color(21));
++        ops.extend_from_slice(&render_begin_color(0));
++        ops.extend_from_slice(&raw_op(
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
++            bind_unshaped.as_bytes(),
++        ));
+         ops.extend_from_slice(&raw_op(RGFX_OP_ENCODER_END, &[]));
+         let mark = r.p.call_log().mark();
+         send_ops_cb(&mut r, 0x102, &ops);
+         let calls = r.p.call_log().since(mark);
+-        assert_eq!(overlaps(&calls, &[a]).0.len(), 2);
+-        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 3);
++        assert_eq!(overlaps(&calls, &[a]).0.len(), 1);
++        assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 2);
+         let render_begins: Vec<usize> = calls
+             .iter()
+             .enumerate()
+             .filter_map(|(i, c)| (c.sel == "renderCommandEncoderWithDescriptor:").then_some(i))
+             .collect();
+         assert_eq!(render_begins.len(), 3);
++        let copy = first(&calls, TO_BUFFER);
+         assert!(
+-            first(&calls, TO_BUFFER) < render_begins[1],
+-            "whole-out must precede the render pass updating the fence"
++            render_begins[1] < copy && copy < render_begins[2],
++            "whole-out lands after the updating pass but before the reader's pass"
+         );
+         r.p.world().complete_all(CompleteOn::Caller);
+     }

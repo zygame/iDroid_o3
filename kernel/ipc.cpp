@@ -88,6 +88,7 @@ struct Msg {
   bool starts_io_interest : 1;  // the first descriptor owns the registration right
   bool has_io_notifier : 1;     // io_notifier arm of the union is active
   bool from_kernel : 1;         // the kernel sent it: XNU's kernel security and audit tokens
+  bool camera_client : 1;       // preserve sender role when the sender exits before dequeue
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -296,6 +297,8 @@ struct Task {
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
   bool recv_limit_logged;       // per-task receive-port allocation threshold warning already logged
+  bool camera_client;
+  bool camera_daemon;  // set with comm under the IPC lock
   char comm[17];                // basename of executable for diagnostics (p_comm)
   uint64_t reclaim_addr;        // guest VA of deferred reclamation ring (0 if none)
   uint64_t reclaim_size;        // mapped byte size of deferred reclamation ring
@@ -1828,6 +1831,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     m->from_kernel = true;
   } else {
     m->sender_pid = g->tasks[g_task].pid;
+    m->camera_client = g->tasks[g_task].camera_client;
     m->sender_uid = proc::cred().euid;
     m->sender_gid = proc::cred().egid;
     m->sender_ruid = proc::cred().ruid;
@@ -2365,6 +2369,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
+    uint32_t camera_port = 0, camera_reply = 0;
     CopyoutMeta meta{};
     bool too_large = false;
     uint32_t large_need = 0, large_on = 0;
@@ -2425,6 +2430,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           --p.count;
           if (!p.head) port_clear_ready(p);
           if (p.count < p.qlimit) on_queue_space(id);
+          if (g->tasks[g_task].camera_daemon && !m->from_kernel && m->camera_client &&
+              m->sender_pid != g->tasks[g_task].pid) {
+            camera_port = id;
+            camera_reply = m->has_io_notifier ? 0 : m->reply.port;
+          }
           meta = prepare_copyout_msg(m, id, options);
           meta.size = msg_bytes;
           *out_size = meta.size;
@@ -2458,7 +2468,23 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       return MACH_RCV_TOO_LARGE;
     }
     if (got) {
-      if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
+      // Metadata only. A Mach message id alone does not identify an XPC operation.
+      // Snapshot before finish_copyout_msg frees the message. Log outside the IPC lock.
+      const auto sender = got->sender_pid;
+      const auto msg_id = got->id;
+      uint64_t err = finish_copyout_msg(got, meta, buf, options, aux);
+      if (camera_port) {
+        static std::atomic<unsigned> received{0};
+        unsigned n = received.fetch_add(1, std::memory_order_relaxed);
+        if (n < 512) {
+          timespec ts{};
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          logf("ikernel: camera-ipc recv pid %d from %d port %u reply %u id %#x tid %d ms %lld result %#llx",
+               proc::self_pid(), sender, camera_port, camera_reply, msg_id, gettid(),
+               ts.tv_sec * 1000LL + ts.tv_nsec / 1000000, (unsigned long long)err);
+        } else if (n == 512) logf("ikernel: camera-ipc receive limit reached");
+      }
+      if (err) return err;
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2941,6 +2967,8 @@ void set_task_comm(int task, const char* path_or_comm) {
   Task& tk = g->tasks[task];
   if (!tk.used) return;
   snprintf(tk.comm, sizeof tk.comm, "%s", s);
+  tk.camera_client = !strcmp(s, "Camera");
+  tk.camera_daemon = !strcmp(s, "cameracaptured");
   tk.recv_limit_logged = false;
 }
 
@@ -5207,6 +5235,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       Port* waitp = nullptr;
       uint32_t sseq = 0;
       DeallocList deallocs;
+      uint32_t camera_dest = 0, camera_reply = 0;
+      int camera_source = 0, camera_target = 0;
       {
         IpcHold h;
         Entry* re = entry(a.remote);
@@ -5280,6 +5310,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   m->dest_send_port = dest_id;
                   m->dest_send_gen = dest_gen;
                 }
+                int target = g->ports[dest_id].recv_task;
+                if (target >= 0 && target < kMaxTasks && target != g_task &&
+                    ((g->tasks[target].camera_daemon && g->tasks[g_task].camera_client) ||
+                     (g->tasks[g_task].camera_daemon && g->tasks[target].camera_client))) {
+                  camera_dest = dest_id;
+                  camera_reply = m->has_io_notifier ? 0 : m->reply.port;
+                  camera_source = g->tasks[g_task].pid;
+                  camera_target = g->tasks[target].pid;
+                }
                 enqueue(dest_id, m);
               } else {
                 release_right(dest_id, dest_gen, right);
@@ -5287,6 +5326,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
             }
           }
         }
+      }
+      if (camera_dest) {
+        static std::atomic<unsigned> sent{0};
+        unsigned n = sent.fetch_add(1, std::memory_order_relaxed);
+        if (n < 256)
+          logf("ikernel: camera-ipc queued pid %d to %d port %u reply %u id %#x tid %d ms %llu",
+               camera_source, camera_target, camera_dest, camera_reply, a.id, gettid(),
+               (unsigned long long)(mono_now_ns() / 1000000));
+        else if (n == 256) logf("ikernel: camera-ipc send limit reached pid %d", camera_source);
       }
       if (waitp) {
         enum class WaitOutcome { kRetry, kInterrupted, kTimedOut };

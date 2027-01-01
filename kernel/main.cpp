@@ -34,6 +34,7 @@
 #include "fsevents.h"
 #include "sensors.h"
 #include "gpu.h"
+#include "duo_cadence.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -244,12 +245,9 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
-      // Animation takes its display's beat from its default (60 a second) or from this
-      // variable of its render server's environment; its clients learn the rate from the
-      // server. Where the screen tells when each swap was on the glass, the beat keeps this
-      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
-      // frame info).
+      // Keep the guest heartbeat and virtual panel at the requested physical
+      // rate. exec_image_impl handles Duo's fixed-rate APT override once the
+      // model and all per-program environment options have been resolved.
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -313,6 +311,7 @@ int main(int argc, char** argv) {
     for (int j = 0; j < proc::g_nguest_env; ++j)
       if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
         bluetooth::socket_path = nullptr;
+    bluetooth::duo_setup = bluetooth::socket_path && !strcmp(model.machine, "iPhone19,4");
   }
   if (g_carplay) {
     g_carplay = bluetooth::socket_path && wifi_socket && !scratch && identity::phone() &&
@@ -384,6 +383,15 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  if (!strcmp(identity::get().machine, "iPhone19,4")) {
+    cd_page = cd_map(getenv("FOLDORA_CADENCE"));
+    if (cd_page) {
+      cd_write(&cd_page->kernel_hz, hostlink::g_refresh_hz);
+      logf("Duo cadence: CA_HEARTBEAT_RATE=%d trial=%c", hostlink::g_refresh_hz,
+           (int)('A' + cd_read(&cd_page->trial)));
+    }
+  }
+  if (bluetooth::duo_setup) bluetooth::trace = shm::make<bluetooth::TraceBudget>();
   path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();

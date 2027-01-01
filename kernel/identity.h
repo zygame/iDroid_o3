@@ -21,6 +21,8 @@ struct Identity {
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
   // The architecture subtype reported by hw.cpusubtype and host_info: arm64e (2) on the
   // existing firmwares, arm64e_x1 (12) on an Armv9.5 firmware.
+  // The second built-in panel, at the same density (an iPhone Duo's inner one); 0: none.
+  uint32_t panel2_width = 0, panel2_height = 0;
   uint32_t cpu_subtype = 2;
   char boot_args[64] = "";  // kern.bootargs
 };

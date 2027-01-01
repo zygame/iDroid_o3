@@ -1,0 +1,613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:00:56 +0000
+Subject: [PATCH] Runtime: scale loose large-image reuse bounds with device
+ heap
+
+Scale LOOSE_IMAGE_PRESSURE_BYTES (heap / 32, clamped to 128..=512 MiB)
+and IMAGE_PRESSURE_HELD_BYTES (heap / 6, clamped to 1536..=2560 MiB)
+from the largest DEVICE_LOCAL memory heap, raise LOOSE_IMAGE_GRACE_NANOS
+to 1 s (matching QUIET_NANOS), widen reuse_max_waste to an eighth capped
+at 8 MiB, log pool-bounds once at device init, and add diag1498 counters
+for large_alloc_slow_max_ms, loose_pressure_evicts, and
+loose_force_drains.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs   |  25 +++
+ crates/metal2vulkan-runtime/src/diag1498.rs |  34 +++-
+ crates/metal2vulkan-runtime/src/memory.rs   | 199 ++++++++++++++------
+ crates/metal2vulkan-runtime/src/places.rs   |  86 +++++----
+ 4 files changed, 244 insertions(+), 100 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e3cc01a327a7bcdd0d91c2ab4a251bd4a7c97c09..e7c2c23a6ec96c49bc576ce514b7bd047c9ca49b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -292,6 +292,10 @@ pub(crate) struct Core {
+     /// texture blocks ([`crate::places`]) pick from these when an image cannot use the buffer
+     /// Private memory type.
+     pub(crate) device_local_non_lazy: u32,
++    /// Heap-scaled loose image-block pressure drain bound (`crate::memory`).
++    pub(crate) loose_image_pressure_bytes: u64,
++    /// Heap-scaled image-only held-bytes pressure bound (`crate::places`).
++    pub(crate) image_pressure_held_bytes: u64,
+     unified_memory: bool,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+@@ -1596,6 +1600,25 @@ impl Device {
+                         .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        let device_local_heap_bytes: u64 = capabilities
++            .memory
++            .memory_heaps_as_slice()
++            .iter()
++            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
++            .map(|heap| heap.size)
++            .max()
++            .unwrap_or(0);
++        let loose_image_pressure_bytes =
++            crate::memory::loose_image_pressure_bytes(device_local_heap_bytes);
++        let image_pressure_held_bytes =
++            crate::places::image_pressure_held_bytes(device_local_heap_bytes);
++        eprintln!(
++            "diag1498 pool-bounds device_local_heap_bytes={} loose_image_pressure_bytes={} image_pressure_held_bytes={} loose_image_grace_ms={}",
++            device_local_heap_bytes,
++            loose_image_pressure_bytes,
++            image_pressure_held_bytes,
++            crate::memory::LOOSE_IMAGE_GRACE_NANOS / 1_000_000,
++        );
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+@@ -1673,6 +1696,8 @@ impl Device {
+             device_local,
+             lazily_allocated,
+             device_local_non_lazy,
++            loose_image_pressure_bytes,
++            image_pressure_held_bytes,
+             unified_memory,
+             rebinds_arrays,
+             adreno_drain_compute_bda,
+diff --git a/crates/metal2vulkan-runtime/src/diag1498.rs b/crates/metal2vulkan-runtime/src/diag1498.rs
+index a824dcf4bb16e7d8a7527e03056ebfa7db370b4d..55b23a681f9629943e6e606c79544ccc4d13538b 100644
+--- a/crates/metal2vulkan-runtime/src/diag1498.rs
++++ b/crates/metal2vulkan-runtime/src/diag1498.rs
+@@ -51,18 +51,34 @@ static LOOSE_DELAY_MAX_NANOS: AtomicU64 = AtomicU64::new(0);
+ /// Large allocation lock and device allocation waits longer than a 120 Hz refresh.
+ static LARGE_LOCK_SLOW: AtomicU64 = AtomicU64::new(0);
+ static LARGE_ALLOC_SLOW: AtomicU64 = AtomicU64::new(0);
++static LARGE_ALLOC_SLOW_MAX_NANOS: AtomicU64 = AtomicU64::new(0);
++/// Queued `Loose::ImageBlock` entries evicted by the pressure bound or by `force_drain`.
++static LOOSE_PRESSURE_EVICTS: AtomicU64 = AtomicU64::new(0);
++static LOOSE_FORCE_DRAINS: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn large_wait(start: u64, allocation: bool) {
+-    if start != 0 && crate::host_time().saturating_sub(start) > 1_000_000_000 / 120 {
+-        let counter = if allocation {
+-            &LARGE_ALLOC_SLOW
++    if start == 0 {
++        return;
++    }
++    let elapsed = crate::host_time().saturating_sub(start);
++    if elapsed > 1_000_000_000 / 120 {
++        if allocation {
++            LARGE_ALLOC_SLOW.fetch_add(1, Relaxed);
++            LARGE_ALLOC_SLOW_MAX_NANOS.fetch_max(elapsed, Relaxed);
+         } else {
+-            &LARGE_LOCK_SLOW
+-        };
+-        counter.fetch_add(1, Relaxed);
++            LARGE_LOCK_SLOW.fetch_add(1, Relaxed);
++        }
+     }
+ }
+ 
++pub(crate) fn loose_pressure_evict() {
++    LOOSE_PRESSURE_EVICTS.fetch_add(1, Relaxed);
++}
++
++pub(crate) fn loose_force_drain() {
++    LOOSE_FORCE_DRAINS.fetch_add(1, Relaxed);
++}
++
+ /// The last pool snapshot printed: its host time and the total held bytes it showed.
+ static SNAPSHOT_AT: AtomicU64 = AtomicU64::new(0);
+ static SNAPSHOT_HELD: AtomicU64 = AtomicU64::new(0);
+@@ -240,7 +256,8 @@ pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
+          loose_image_peak_blocks={} loose_image_peak_bytes={} \
+          release_missing_pool={} release_missing_pool_bytes={} \
+          release_missing_image={} release_missing_image_bytes={} \
+-         large_reuse_hits={} large_reuse_bytes={} large_reuse_misses={} large_lock_slow={} large_alloc_slow={} \
++         large_reuse_hits={} large_reuse_bytes={} large_reuse_misses={} large_lock_slow={} large_alloc_slow={} large_alloc_slow_max_ms={} \
++         loose_pressure_evicts={} loose_force_drains={} \
+          loose_delay_count={} loose_delay_mean_ms={} loose_delay_max_ms={} {}",
+         HOST_TYPE_NONE.load(Relaxed),
+         MAPPING_REJECTED.load(Relaxed),
+@@ -269,6 +286,9 @@ pub(crate) fn maybe_pool_snapshot(places: &Places, reason: &str) {
+         LARGE_REUSE_MISSES.load(Relaxed),
+         LARGE_LOCK_SLOW.load(Relaxed),
+         LARGE_ALLOC_SLOW.load(Relaxed),
++        LARGE_ALLOC_SLOW_MAX_NANOS.load(Relaxed) / 1_000_000,
++        LOOSE_PRESSURE_EVICTS.load(Relaxed),
++        LOOSE_FORCE_DRAINS.load(Relaxed),
+         LOOSE_DELAY_COUNT.load(Relaxed),
+         LOOSE_DELAY_TOTAL_NANOS
+             .load(Relaxed)
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0b0115152e01c7fd72155cfb1e2904469d24b823..0b69a3300d2fbd44b8c4b26b8b5562e2aae35c5a 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1501,33 +1501,49 @@ pub(crate) enum Loose {
+     },
+ }
+ 
+-/// The queued [`Loose::ImageBlock`] bytes past which the block-maker thread drains them ahead
+-/// of its make-ahead allocations and idle rule, largest first ([`loose_pick`]). Raised to 128 MiB
+-/// so ~5 inner-screen 23-28 MiB targets can cycle through the short reuse grace window while
+-/// staying well below the 638 MiB loose queue peak observed on XRing O3.
++/// Floor and ceiling for queued [`Loose::ImageBlock`] bytes past which the block-maker thread
++/// drains them ahead of its make-ahead allocations and idle rule, largest first ([`loose_pick`]).
++/// Scaled from the largest `DEVICE_LOCAL` heap (`heap / 32`, clamped to `128..=512 MiB`) so
++/// smaller devices keep the 128 MiB bound while high-resolution devices keep a full animation
++/// frame's large targets in the reuse grace window without hitting `vkFreeMemory`/`vkAllocateMemory`
++/// churn.
+ const LOOSE_IMAGE_PRESSURE_BYTES: u64 = 128 * 1024 * 1024;
++const LOOSE_IMAGE_PRESSURE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+ /// How long an emptied [`Loose::ImageBlock`] waits in the loose queue for reuse before the
+-/// block-maker thread frees it when below [`LOOSE_IMAGE_PRESSURE_BYTES`] and not forced to drain.
+-const LOOSE_IMAGE_GRACE_NANOS: u64 = 250_000_000;
++/// block-maker thread frees it when below the device's pressure bound and not forced to drain.
++/// Aligned with [`QUIET_NANOS`] so active animation beats keep blocks reusable while idle pauses
++/// still release them promptly.
++pub(crate) const LOOSE_IMAGE_GRACE_NANOS: u64 = 1_000_000_000;
++
++pub(crate) fn loose_image_pressure_bytes(device_local_heap_bytes: u64) -> u64 {
++    (device_local_heap_bytes / 32).clamp(LOOSE_IMAGE_PRESSURE_BYTES, LOOSE_IMAGE_PRESSURE_MAX_BYTES)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LooseFreeReason {
++    Pressure,
++    ForceDrain,
++    Other,
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum LooseDue {
+-    Free(usize),
++    Free(usize, LooseFreeReason),
+     KeepUntil(u64),
+ }
+ 
+ /// Which entry of the loose queue the block-maker thread frees next, of entries as
+ /// `(is_image_block, bytes)` in queue order: the oldest, unless the queued image blocks hold
+-/// at least [`LOOSE_IMAGE_PRESSURE_BYTES`], where the largest image block goes first. Other
+-/// loose memory keeps its place behind a pressured image queue only until the queue falls
+-/// below the bound; nothing is reordered at ordinary depths.
+-fn loose_pick(entries: &[(bool, u64)]) -> usize {
++/// at least `pressure_bytes`, where the largest image block goes first. Other loose memory
++/// keeps its place behind a pressured image queue only until the queue falls below the bound;
++/// nothing is reordered at ordinary depths.
++fn loose_pick(entries: &[(bool, u64)], pressure_bytes: u64) -> usize {
+     let queued: u64 = entries
+         .iter()
+         .filter(|(image, _)| *image)
+         .map(|(_, bytes)| bytes)
+         .sum();
+-    if queued < LOOSE_IMAGE_PRESSURE_BYTES {
++    if queued < pressure_bytes {
+         return 0;
+     }
+     // The first of the largest, so equal blocks keep their queue order.
+@@ -1545,9 +1561,14 @@ fn loose_pick(entries: &[(bool, u64)]) -> usize {
+         .map_or(0, |(index, _)| index)
+ }
+ 
+-/// Picks a loose queue entry `(is_image_block, bytes, grace_at)` to free now or reports the
+-/// earliest pool clock time when a grace-held [`Loose::ImageBlock`] expires.
+-fn loose_pick_due(entries: &[(bool, u64, u64)], clock: u64, force_drain: bool) -> Option<LooseDue> {
++/// Picks a loose queue entry `(is_image_block, bytes, grace_at)` to free now (with the reason)
++/// or reports the earliest pool clock time when a grace-held [`Loose::ImageBlock`] expires.
++fn loose_pick_due(
++    entries: &[(bool, u64, u64)],
++    clock: u64,
++    force_drain: bool,
++    pressure_bytes: u64,
++) -> Option<LooseDue> {
+     if entries.is_empty() {
+         return None;
+     }
+@@ -1556,18 +1577,21 @@ fn loose_pick_due(entries: &[(bool, u64, u64)], clock: u64, force_drain: bool) -
+         .filter(|(image, _, _)| *image)
+         .map(|(_, bytes, _)| *bytes)
+         .sum();
+-    if queued >= LOOSE_IMAGE_PRESSURE_BYTES {
++    if queued >= pressure_bytes {
+         let pick_entries: Vec<(bool, u64)> =
+             entries.iter().map(|&(image, bytes, _)| (image, bytes)).collect();
+-        return Some(LooseDue::Free(loose_pick(&pick_entries)));
++        return Some(LooseDue::Free(
++            loose_pick(&pick_entries, pressure_bytes),
++            LooseFreeReason::Pressure,
++        ));
+     }
+     if force_drain {
+-        return Some(LooseDue::Free(0));
++        return Some(LooseDue::Free(0, LooseFreeReason::ForceDrain));
+     }
+     let mut earliest_due: Option<u64> = None;
+     for (index, &(image, _, grace_at)) in entries.iter().enumerate() {
+         if !image || clock.saturating_sub(grace_at) >= LOOSE_IMAGE_GRACE_NANOS {
+-            return Some(LooseDue::Free(index));
++            return Some(LooseDue::Free(index, LooseFreeReason::Other));
+         }
+         let due = grace_at.saturating_add(LOOSE_IMAGE_GRACE_NANOS);
+         earliest_due = Some(earliest_due.map_or(due, |cur| cur.min(due)));
+@@ -4116,8 +4140,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         let mut binding = false;
+         let mut settling = false;
+         let mut loose_wake_at: Option<u64> = None;
+-        let held_pressure = core.counters.live(Gauge::TextureBlockHeldBytes)
+-            > crate::places::IMAGE_PRESSURE_HELD_BYTES;
++        let held_pressure =
++            core.counters.live(Gauge::TextureBlockHeldBytes) > core.image_pressure_held_bytes;
+         let force_drain = quiet || asked > state.free_answered || held_pressure;
+         // One thing given back a pass, at most: the objects held for work first, which go to the
+         // reaper with no free here, so no free of memory holds them; then the owned blocks, then
+@@ -4194,34 +4218,41 @@ pub(crate) fn run(core: Arc<Core>) {
+                         other => (false, other.bytes(), 0),
+                     })
+                     .collect();
+-                loose_pick_due(&entries, clock, force_drain)
++                loose_pick_due(&entries, clock, force_drain, core.loose_image_pressure_bytes)
+             };
+-            let loose_at = match loose_due {
+-                Some(LooseDue::Free(at)) => Some(at),
++            let loose_pick_out = match loose_due {
++                Some(LooseDue::Free(at, reason)) => Some((at, reason)),
+                 Some(LooseDue::KeepUntil(due)) => {
+                     loose_wake_at = Some(due);
+                     None
+                 }
+                 None => None,
+             };
+-            if let Some(loose) = loose_at.and_then(|at| state.loose.remove(at)) {
+-                if let Loose::ImageBlock {
+-                    bytes, queued_at, ..
+-                } = loose
+-                {
+-                    crate::diag1498::loose_taken(bytes);
+-                    crate::diag1498::loose_delay(queued_at);
++            if let Some((at, reason)) = loose_pick_out {
++                if let Some(loose) = state.loose.remove(at) {
++                    if let Loose::ImageBlock {
++                        bytes, queued_at, ..
++                    } = loose
++                    {
++                        match reason {
++                            LooseFreeReason::Pressure => crate::diag1498::loose_pressure_evict(),
++                            LooseFreeReason::ForceDrain => crate::diag1498::loose_force_drain(),
++                            LooseFreeReason::Other => {}
++                        }
++                        crate::diag1498::loose_taken(bytes);
++                        crate::diag1498::loose_delay(queued_at);
++                    }
++                    let free = Freeing::begin(pool, &mut state);
++                    drop(state);
++                    let bytes = loose.bytes();
++                    // SAFETY: as given back.
++                    unsafe { free_loose(&core, loose) };
++                    free.ended();
++                    core.counters.fall(Gauge::ReleasesWaiting);
++                    core.counters.fall_by(Gauge::UnfreedBytes, bytes);
++                    state = pool.lock();
++                    break 'given true;
+                 }
+-                let free = Freeing::begin(pool, &mut state);
+-                drop(state);
+-                let bytes = loose.bytes();
+-                // SAFETY: as given back.
+-                unsafe { free_loose(&core, loose) };
+-                free.ended();
+-                core.counters.fall(Gauge::ReleasesWaiting);
+-                core.counters.fall_by(Gauge::UnfreedBytes, bytes);
+-                state = pool.lock();
+-                break 'given true;
+             }
+             false
+         };
+@@ -4229,7 +4260,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         // the idle rule: both are paced memory calls the queued bytes would wait behind, and
+         // neither returns memory the queue is holding. The held and owned queues above keep
+         // their priority each pass, so releases are still handed on first.
+-        if gave && loose_image_bytes(&state.loose) >= LOOSE_IMAGE_PRESSURE_BYTES {
++        if gave && loose_image_bytes(&state.loose) >= core.loose_image_pressure_bytes {
+             continue;
+         }
+         // Quiet, the device keeps nothing ahead of need until its next event; and while its
+@@ -6214,9 +6245,24 @@ mod loose_pick_tests {
+     #[test]
+     fn loose_pick_is_oldest_first_below_the_pressure_bound() {
+         let mib = 1024 * 1024;
+-        assert_eq!(loose_pick(&[(true, 32 * mib), (true, 64 * mib)]), 0);
+-        assert_eq!(loose_pick(&[(false, 512 * mib), (true, 32 * mib)]), 0);
+-        assert_eq!(loose_pick(&[(true, 127 * mib)]), 0);
++        let bound = LOOSE_IMAGE_PRESSURE_BYTES;
++        assert_eq!(loose_pick(&[(true, 32 * mib), (true, 64 * mib)], bound), 0);
++        assert_eq!(loose_pick(&[(false, 512 * mib), (true, 32 * mib)], bound), 0);
++        assert_eq!(loose_pick(&[(true, 127 * mib)], bound), 0);
++    }
++
++    #[test]
++    fn loose_image_pressure_bytes_scales_with_device_local_heap() {
++        let mib = 1024 * 1024;
++        let gib = 1024 * mib;
++        assert_eq!(loose_image_pressure_bytes(0), 128 * mib);
++        assert_eq!(loose_image_pressure_bytes(4 * gib), 128 * mib);
++        assert_eq!(loose_image_pressure_bytes(8 * gib), 256 * mib);
++        assert_eq!(
++            loose_image_pressure_bytes(15_838_535_680),
++            15_838_535_680 / 32
++        );
++        assert_eq!(loose_image_pressure_bytes(32 * gib), 512 * mib);
+     }
+ 
+     #[test]
+@@ -6259,6 +6305,7 @@ mod loose_pick_tests {
+     #[test]
+     fn loose_pick_takes_the_largest_image_block_under_pressure() {
+         let mib = 1024 * 1024;
++        let bound = LOOSE_IMAGE_PRESSURE_BYTES;
+         // 128 MiB of image blocks queued: the 80 MiB one goes before the older texture and
+         // the smaller image blocks, so the queued bytes fall fastest per paced free.
+         let entries = [
+@@ -6267,38 +6314,43 @@ mod loose_pick_tests {
+             (true, 80 * mib),
+             (true, 24 * mib),
+         ];
+-        assert_eq!(loose_pick(&entries), 2);
++        assert_eq!(loose_pick(&entries, bound), 2);
+         // Exactly at the bound the queue is pressured.
+-        assert_eq!(loose_pick(&[(true, 64 * mib), (true, 64 * mib)]), 0);
++        assert_eq!(loose_pick(&[(true, 64 * mib), (true, 64 * mib)], bound), 0);
+     }
+ 
+     #[test]
+     fn loose_pick_due_holds_young_image_blocks_until_grace_expiry_or_pressure() {
+         let mib = 1024 * 1024;
++        let bound = LOOSE_IMAGE_PRESSURE_BYTES;
+         let g = LOOSE_IMAGE_GRACE_NANOS;
++        assert_eq!(g, 1_000_000_000);
+         let t0 = 1_000_000_000u64;
+-        assert_eq!(loose_pick_due(&[], t0, false), None);
++        assert_eq!(loose_pick_due(&[], t0, false, bound), None);
+ 
+         // Two young image blocks below 128 MiB return the earliest expiry.
+         let young = [(true, 24 * mib, t0 + 50), (true, 24 * mib, t0 + 10)];
+         assert_eq!(
+-            loose_pick_due(&young, t0 + g - 1, false),
++            loose_pick_due(&young, t0 + g - 1, false, bound),
+             Some(LooseDue::KeepUntil(t0 + 10 + g))
+         );
+-        // Once the earliest hits 250 ms, it frees immediately.
++        // Once the earliest hits grace expiry, it frees immediately.
+         assert_eq!(
+-            loose_pick_due(&young, t0 + 10 + g, false),
+-            Some(LooseDue::Free(1))
++            loose_pick_due(&young, t0 + 10 + g, false, bound),
++            Some(LooseDue::Free(1, LooseFreeReason::Other))
+         );
+         // force_drain frees oldest immediately even within grace.
+         assert_eq!(
+-            loose_pick_due(&young, t0 + 20, true),
+-            Some(LooseDue::Free(0))
++            loose_pick_due(&young, t0 + 20, true, bound),
++            Some(LooseDue::Free(0, LooseFreeReason::ForceDrain))
+         );
+         // Non-image entries bypass young image blocks instead of waiting behind grace.
+         let mixed = [(true, 24 * mib, t0), (false, 8 * mib, 0)];
+-        assert_eq!(loose_pick_due(&mixed, t0 + 10, false), Some(LooseDue::Free(1)));
+-        // At >= 128 MiB image pressure, largest image block drains immediately even inside grace.
++        assert_eq!(
++            loose_pick_due(&mixed, t0 + 10, false, bound),
++            Some(LooseDue::Free(1, LooseFreeReason::Other))
++        );
++        // At >= pressure bound, largest image block drains immediately even inside grace.
+         let pressured = [
+             (false, 256 * mib, 0),
+             (true, 32 * mib, t0),
+@@ -6306,8 +6358,39 @@ mod loose_pick_tests {
+             (true, 32 * mib, t0 + 10),
+         ];
+         assert_eq!(
+-            loose_pick_due(&pressured, t0 + 10, false),
+-            Some(LooseDue::Free(2))
++            loose_pick_due(&pressured, t0 + 10, false, bound),
++            Some(LooseDue::Free(2, LooseFreeReason::Pressure))
++        );
++    }
++
++    #[test]
++    fn loose_pick_due_keeps_duo_frame_targets_under_scaled_bound_and_evicts_largest_at_bound() {
++        let mib = 1024 * 1024;
++        let scaled = loose_image_pressure_bytes(15_838_535_680);
++        let g = LOOSE_IMAGE_GRACE_NANOS;
++        let t0 = 5_000_000_000u64;
++        // 2x116 MiB + 2x45 MiB = 322 MiB stays inside the ~472 MiB grace bound.
++        let frame = [
++            (true, 116 * mib, t0),
++            (true, 116 * mib, t0 + 10),
++            (true, 45 * mib, t0 + 20),
++            (true, 45 * mib, t0 + 30),
++        ];
++        assert_eq!(
++            loose_pick_due(&frame, t0 + 500_000_000, false, scaled),
++            Some(LooseDue::KeepUntil(t0 + g))
++        );
++        // Adding 160 MiB crosses the ~472 MiB bound and evicts the largest image block first.
++        let over = [
++            (true, 45 * mib, t0),
++            (true, 116 * mib, t0 + 10),
++            (true, 116 * mib, t0 + 20),
++            (true, 45 * mib, t0 + 30),
++            (true, 160 * mib, t0 + 40),
++        ];
++        assert_eq!(
++            loose_pick_due(&over, t0 + 50, false, scaled),
++            Some(LooseDue::Free(4, LooseFreeReason::Pressure))
+         );
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 3b8d370b4930c5fcfe03c69852634d4f12e14db1..b91bc47c5688f746632e129d7739543678c43f08 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -43,25 +43,29 @@ pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
+ pub(crate) const IMAGE_MEDIUM_MAX: u64 = 4 * 1024 * 1024;
+ pub(crate) const IMAGE_MEDIUM_BLOCK_LEN: u64 = 8 * 1024 * 1024;
+ 
+-/// The image-only blocks' held bytes past which idle reserves are reclaimed on an allocation
+-/// slow path instead of waiting for a Quiet or Short idle pass, and no new warm reserve is
+-/// kept. On the XRing O3 device log of 2026-12-23 the held bytes peaked at 2.45 GiB, almost
+-/// all of it live Large blocks, while the idle reserves never passed 10 MiB (one Small and
+-/// one Medium warm block): the reclaim is a bound on reserve residency under pressure, not a
+-/// cure for a live working set, and 1.5 GiB leaves ordinary scenes' reserves alone.
++/// Floor and ceiling for the image-only blocks' held bytes past which idle reserves are reclaimed
++/// on an allocation slow path and the block-maker thread force-drains queued loose image blocks.
++/// Scaled from the largest `DEVICE_LOCAL` heap (`heap / 6`, clamped to `1536..=2560 MiB`) so
++/// smaller devices keep the 1.5 GiB bound while larger devices do not wipe active reuse queues
++/// during transient bursts.
+ pub(crate) const IMAGE_PRESSURE_HELD_BYTES: u64 = 1536 * 1024 * 1024;
++pub(crate) const IMAGE_PRESSURE_HELD_MAX_BYTES: u64 = 2560 * 1024 * 1024;
++
++pub(crate) fn image_pressure_held_bytes(device_local_heap_bytes: u64) -> u64 {
++    (device_local_heap_bytes / 6).clamp(IMAGE_PRESSURE_HELD_BYTES, IMAGE_PRESSURE_HELD_MAX_BYTES)
++}
+ 
+ /// Whether the idle image-only reserves are due a reclaim under held pressure: the held bytes
+-/// past [`IMAGE_PRESSURE_HELD_BYTES`] and an idle reserve to give back.
+-pub(crate) fn idle_reclaim_due(held: u64, idle_bytes: u64) -> bool {
+-    held > IMAGE_PRESSURE_HELD_BYTES && idle_bytes > 0
++/// past `bound` and an idle reserve to give back.
++pub(crate) fn idle_reclaim_due(held: u64, idle_bytes: u64, bound: u64) -> bool {
++    held > bound && idle_bytes > 0
+ }
+ 
+ /// Whether an emptied image-only block stays as its tier's warm reserve: a Small or Medium
+ /// block with no idle reserve of its memory type and tier beside it, while the held bytes are
+-/// not past [`IMAGE_PRESSURE_HELD_BYTES`]. A Large block never stays.
+-pub(crate) fn keep_warm_reserve(tier: ImageTier, other_idle: bool, held: u64) -> bool {
+-    tier != ImageTier::Large && !other_idle && held <= IMAGE_PRESSURE_HELD_BYTES
++/// not past `bound`. A Large block never stays.
++pub(crate) fn keep_warm_reserve(tier: ImageTier, other_idle: bool, held: u64, bound: u64) -> bool {
++    tier != ImageTier::Large && !other_idle && held <= bound
+ }
+ 
+ /// Picks the size tier and block length for an image-only allocation of `len` bytes.
+@@ -79,14 +83,11 @@ pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
+ 
+ /// The most bytes past `block_len` a queued loose block may hold and still be reused whole
+ /// for a placement ([`Pool::take_loose_image_block`](crate::memory::Pool::take_loose_image_block)):
+-/// a sixteenth of the block, at most 1 MiB. On the XRing O3 log of 2026-12-23 the Large tier
+-/// was exact-fit and wholly live (placed = held, no idle block in any snapshot), so no reserve
+-/// or alignment waste is there to reclaim; the reclaimable bytes are the emptied blocks
+-/// waiting in the loose queue (peak 370 MiB in 1499) standing beside the new allocations made
+-/// while they drain. Reuse converts that transient double residency into at most this much
+-/// lasting waste, and an exact-size recurring surface (the common Large shape) wastes none.
++/// an eighth of the block, at most 8 MiB. Exact-fit blocks are still chosen first
++/// (`loose_reuse_pick`), while near-size animation targets avoid falling back to slow
++/// `vkAllocateMemory` calls over small dimension or alignment deltas.
+ pub(crate) fn reuse_max_waste(block_len: u64) -> u64 {
+-    (block_len / 16).min(1024 * 1024)
++    (block_len / 8).min(8 * 1024 * 1024)
+ }
+ 
+ /// Returns candidate block indices for `(memory_type, tier)`, ordering active blocks (`live > 0`)
+@@ -634,7 +635,8 @@ impl Places {
+                             && other.live == 0
+                     });
+                     let held: u64 = state.blocks.iter().map(|block| block.len).sum();
+-                    let keep_warm = keep_warm_reserve(tier, other_idle, held);
++                    let keep_warm =
++                        keep_warm_reserve(tier, other_idle, held, core.image_pressure_held_bytes);
+                     if keep_warm {
+                         return;
+                     }
+@@ -658,7 +660,7 @@ impl Places {
+     }
+ 
+     /// Frees the idle image-only reserves where the held bytes are past
+-    /// [`IMAGE_PRESSURE_HELD_BYTES`] ([`idle_reclaim_due`]), on an allocation slow path: the
++    /// `core.image_pressure_held_bytes` ([`idle_reclaim_due`]), on an allocation slow path: the
+     /// Quiet and Short idle passes that otherwise reclaim them may not run for minutes while
+     /// the device is busy (the XRing O3 log of 2026-12-23 saw no Short pass at all), so a
+     /// scene that grows past the bound gives its reserves back before it grows further
+@@ -680,7 +682,7 @@ impl Places {
+                 .sum();
+             (held, idle_bytes)
+         };
+-        match idle_reclaim_due(held, idle_bytes) {
++        match idle_reclaim_due(held, idle_bytes, core.image_pressure_held_bytes) {
+             true => self.free_idle_image_blocks(core, crate::diag1498::FreeIdleSite::Pressure),
+             false => 0,
+         }
+@@ -970,29 +972,43 @@ mod image_tier_tests {
+     }
+ 
+     #[test]
+-    fn reuse_waste_is_a_sixteenth_capped_at_one_mib() {
+-        assert_eq!(reuse_max_waste(IMAGE_SMALL_BLOCK_LEN), 128 * 1024);
+-        assert_eq!(reuse_max_waste(IMAGE_MEDIUM_BLOCK_LEN), 512 * 1024);
+-        assert_eq!(reuse_max_waste(27 * 1024 * 1024), 1024 * 1024);
++    fn reuse_waste_is_an_eighth_capped_at_eight_mib() {
++        let mib = 1024 * 1024;
++        assert_eq!(reuse_max_waste(IMAGE_SMALL_BLOCK_LEN), 256 * 1024);
++        assert_eq!(reuse_max_waste(IMAGE_MEDIUM_BLOCK_LEN), mib);
++        assert_eq!(reuse_max_waste(33 * mib), (33 * mib) / 8);
++        assert_eq!(reuse_max_waste(44 * mib), (44 * mib) / 8);
++        assert_eq!(reuse_max_waste(116 * mib), 8 * mib);
+         assert_eq!(reuse_max_waste(0), 0);
+     }
+ 
++    #[test]
++    fn image_pressure_held_bytes_scales_with_device_local_heap() {
++        let mib = 1024 * 1024;
++        let gib = 1024 * mib;
++        assert_eq!(image_pressure_held_bytes(0), 1536 * mib);
++        assert_eq!(image_pressure_held_bytes(9 * gib), 1536 * mib);
++        assert_eq!(image_pressure_held_bytes(12 * gib), 2048 * mib);
++        assert_eq!(image_pressure_held_bytes(15_838_535_680), 15_838_535_680 / 6);
++        assert_eq!(image_pressure_held_bytes(24 * gib), 2560 * mib);
++    }
++
+     #[test]
+     fn idle_reclaim_is_due_only_past_the_pressure_bound_with_a_reserve_to_free() {
+         let bound = IMAGE_PRESSURE_HELD_BYTES;
+-        assert!(!idle_reclaim_due(bound, IMAGE_MEDIUM_BLOCK_LEN));
+-        assert!(!idle_reclaim_due(bound + 1, 0));
+-        assert!(idle_reclaim_due(bound + 1, IMAGE_SMALL_BLOCK_LEN));
+-        assert!(!idle_reclaim_due(0, IMAGE_SMALL_BLOCK_LEN));
++        assert!(!idle_reclaim_due(bound, IMAGE_MEDIUM_BLOCK_LEN, bound));
++        assert!(!idle_reclaim_due(bound + 1, 0, bound));
++        assert!(idle_reclaim_due(bound + 1, IMAGE_SMALL_BLOCK_LEN, bound));
++        assert!(!idle_reclaim_due(0, IMAGE_SMALL_BLOCK_LEN, bound));
+     }
+ 
+     #[test]
+     fn warm_reserves_are_kept_only_below_the_pressure_bound() {
+         let bound = IMAGE_PRESSURE_HELD_BYTES;
+-        assert!(keep_warm_reserve(ImageTier::Small, false, bound));
+-        assert!(keep_warm_reserve(ImageTier::Medium, false, 0));
+-        assert!(!keep_warm_reserve(ImageTier::Medium, false, bound + 1));
+-        assert!(!keep_warm_reserve(ImageTier::Small, true, 0));
+-        assert!(!keep_warm_reserve(ImageTier::Large, false, 0));
++        assert!(keep_warm_reserve(ImageTier::Small, false, bound, bound));
++        assert!(keep_warm_reserve(ImageTier::Medium, false, 0, bound));
++        assert!(!keep_warm_reserve(ImageTier::Medium, false, bound + 1, bound));
++        assert!(!keep_warm_reserve(ImageTier::Small, true, 0, bound));
++        assert!(!keep_warm_reserve(ImageTier::Large, false, 0, bound));
+     }
+ }
