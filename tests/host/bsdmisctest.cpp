@@ -127,7 +127,10 @@ void fd_received(int) {}
 namespace fileport {
 uint64_t keep(int) { return 0; }
 void port_gone(uint64_t) {}
-int copy(uint64_t) { return -1; }
+int copy(uint64_t, bool* duplicated, int) {
+  if (duplicated) *duplicated = false;
+  return -1;
+}
 }  // namespace fileport
 namespace proc {
 void* shared_slot(const char* name, size_t) {
@@ -179,6 +182,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 void task_counters(int, uint8_t (&)[96], bool) {}
+void net_fd_received(int) {}
 Sys fileport_makeport(int, uint64_t) { return Sys::fail(darwin::ENOSYS_); }
 Sys fileport_makefd(uint32_t) { return Sys::fail(darwin::ENOSYS_); }
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
