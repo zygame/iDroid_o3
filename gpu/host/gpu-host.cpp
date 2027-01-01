@@ -1261,6 +1261,7 @@ class Host {
     uint32_t seed_order;
     std::condition_variable changed;
     std::vector<uint8_t> reply;
+    uint64_t release_ack_ns = 0;
     bool done = false;
   };
 
@@ -1434,10 +1435,12 @@ class Host {
                   continue;
                 }
                 if (it->second.type == msg.type) {
+                  const bool release = it->second.sent_type == RGFX_CMD_BLOCK_RELEASE;
+                  if (release && cd_page) it->second.release_ack_ns = cd_clock_ns();
                   it->second.reply = std::move(msg.bytes);
                   it->second.done = true;
                   it->second.changed.notify_one();
-                  if (it->second.sent_type == RGFX_CMD_BLOCK_RELEASE) returns_changed_.notify_one();
+                  if (release) returns_changed_.notify_one();
                 }
                 continue;
               }
@@ -1635,7 +1638,7 @@ class Host {
 
   // post_lock_ held. Even a deferred release publishes its record before the guest returns.
   uint64_t submit_control(ControlMessage message, uint32_t reply_type, bool is_seed = false,
-                          uint32_t seed_order = 0) {
+                          uint32_t seed_order = 0, uint64_t* published_ns = nullptr) {
     const uint64_t seqno = ++seqno_;
     const uint64_t pad = wait_ring0_room(message.size);
     const uint32_t type = write_ring0_record(message, seqno, pad);
@@ -1643,19 +1646,21 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       waiters_.try_emplace(seqno, reply_type, type, is_seed, seed_order);
     }
+    if (published_ns) *published_ns = cd_clock_ns();
     publish_ring0();
     return seqno;
   }
 
   template <typename Gone>
   int32_t await_control(uint64_t seqno, std::vector<uint8_t>* reply, const std::atomic<bool>* closed,
-                        Gone gone) {
+                        Gone gone, uint64_t* release_ack_ns = nullptr) {
     std::unique_lock<std::mutex> hold(lock_);
     // Only this caller erases its stable node, after the final wait.
     auto it = waiters_.find(seqno);
     Waiter& waiter = it->second;
     const bool answered = wait_for_control_reply(hold, waiter.changed, waiter.done, closed, gone);
     if (answered && reply) *reply = std::move(waiter.reply);
+    if (answered && release_ack_ns) *release_ack_ns = waiter.release_ack_ns;
     waiters_.erase(it);
     return answered ? kIOReturnSuccess : kIOReturnAborted;
   }
@@ -2002,10 +2007,15 @@ class Host {
     Client* owner;
     uint64_t seqno, offset, bytes;
     int dmabuf_fd = -1;
+    uint64_t published_ns = 0;
   };
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
-  static constexpr size_t kReturnSlots = 8;
+  static constexpr size_t kRegularReturnSlots = 8;
+  static constexpr size_t kReturnSlots = kRegularReturnSlots + 2;
+  static constexpr uint64_t kO3DeferredBlock = 64ull << 20;
+  static constexpr uint64_t kO3DeferredBytes = 128ull << 20;
+  static constexpr uint64_t kO3FreeSpanReserve = 128ull << 20;
   static constexpr size_t kMaxSurfaceReturns = 32;
 
   struct PendingSurfaceBlock {
@@ -2018,21 +2028,35 @@ class Host {
   // than the budget for waiting on unrelated releases. Use the last free span
   // as a cheap sufficient test, leaving room for a full batch and alignment.
   // The offset's low bit is at least as large as the original alignment.
-  bool room_to_defer(uint64_t offset) const {
-    if (free_.empty() || !offset) return false;
-    const uint64_t align = offset & -offset;
-    const uint64_t spare = free_.rbegin()->second;
-    return spare >= align - 1 && spare - (align - 1) >= returns_.size() * kDeferredBlock;
+  bool room_to_defer(const BlockReturn& block) const {
+    if (returns_count_ == kReturnSlots || free_.empty() || !block.offset) return false;
+    const uint64_t align = block.offset & -block.offset;
+    if (block.bytes <= kDeferredBlock && returns_count_ < kRegularReturnSlots) {
+      const uint64_t spare = free_.rbegin()->second;
+      return spare >= align - 1 && spare - (align - 1) >= kRegularReturnSlots * kDeferredBlock;
+    }
+    // Expand the existing deferred path for O3 Duo compositor blocks. Keep
+    // enough contiguous region space for new work while these blocks are held.
+    // Only the compositor can use the additional slots when the queue backs up.
+    if (!block.owner->is_backboard || !cd_page || !getenv("O3_MEASURE") || cd_read(&cd_page->tight) ||
+        block.bytes > kO3DeferredBlock ||
+        (block.bytes > kDeferredBlock && block.bytes > kO3DeferredBytes - large_returns_bytes_))
+      return false;
+    return std::any_of(free_.rbegin(), free_.rend(), [align](const auto& span) {
+      const uint64_t padding = -span.first & (align - 1);
+      return span.second >= kO3FreeSpanReserve + padding;
+    });
   }
 
-  void finish_return(const BlockReturn& block) {
+  void finish_return(const BlockReturn& block, bool deferred = false) {
     const uint64_t start = cd_page ? cd_clock_ns() : 0;
     std::vector<uint8_t> reply;
+    uint64_t reply_ns = 0;
     bool asked = false;
     await_control(block.seqno, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a block's release waits", block.offset);
       return false;
-    });
+    }, start ? &reply_ns : nullptr);
     const uint64_t ack = start ? cd_clock_ns() : 0;
     const auto status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
@@ -2050,6 +2074,10 @@ class Host {
       cd_trace("freeDone", block.seqno, block.offset, status, done - start);
       if (done - start >= 50000000ULL)
         cd_panel("freeWait", block.seqno, block.offset, ack - start, done - ack);
+      if (block.published_ns && reply_ns >= block.published_ns && ack >= reply_ns &&
+          done - block.published_ns >= 50000000ULL)
+        cd_panel(deferred ? "freeAckQ" : "freeAckS", block.seqno, block.bytes,
+                 reply_ns - block.published_ns, ack - reply_ns);
     }
   }
 
@@ -2059,7 +2087,8 @@ class Host {
     BlockReturn block{&c, 0, release.offset, release.size, dmabuf_fd};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
-      block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+      block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE, false, 0,
+                                   start ? &block.published_ns : nullptr);
     }
     if (start) {
       const uint64_t elapsed = cd_clock_ns() - start;
@@ -2067,14 +2096,18 @@ class Host {
       if (elapsed >= 50000000ULL) cd_panel("freePost", block.seqno, block.offset, block.bytes, elapsed);
     }
     // Never hold the producer lock while taking the allocator lock or waiting.
-    if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
+    if (surfaces_in_place_ && !had_queue &&
+        (block.bytes <= kDeferredBlock || (c.is_backboard && block.bytes <= kO3DeferredBlock))) {
       std::lock_guard<std::mutex> blocks(blocks_lock_);
-      if (room_to_defer(block.offset)) {
+      if (room_to_defer(block)) {
         std::lock_guard<std::mutex> hold(lock_);
-        if (!c.closed && returns_count_ < returns_.size()) {
+        if (!c.closed) {
           ++c.calls;  // Pin this context through the reply, including across detach().
           returns_[returns_count_] = block;
           ++returns_count_;
+          if (block.bytes > kDeferredBlock) large_returns_bytes_ += block.bytes;
+          if (block.bytes > kDeferredBlock || returns_count_ > kRegularReturnSlots)
+            cd_trace("freeQ", block.seqno, block.offset, block.bytes, large_returns_bytes_);
           returns_changed_.notify_one();
           return;
         }
@@ -2096,6 +2129,7 @@ class Host {
   // must never overtake an answered release while a context is closing.
   void pop_return(size_t i) {
     Client& owner = *returns_[i].owner;
+    if (returns_[i].bytes > kDeferredBlock) large_returns_bytes_ -= returns_[i].bytes;
     std::move(returns_.begin() + i + 1, returns_.begin() + returns_count_, returns_.begin() + i);
     --returns_count_;
     blocks_changed_.notify_all();  // A refused reply also changes which spans can become free.
@@ -2120,7 +2154,7 @@ class Host {
       }
       const BlockReturn block = returns_[i];
       hold.unlock();
-      finish_return(block);
+      finish_return(block, true);
       // Publish removal under the allocator's wait mutex too.
       std::lock_guard<std::mutex> blocks(blocks_lock_);
       hold.lock();
@@ -5522,6 +5556,7 @@ class Host {
   // Changes take blocks_lock_ then lock_. Either lock suffices for reading.
   std::array<BlockReturn, kReturnSlots> returns_{};
   size_t returns_count_ = 0;
+  uint64_t large_returns_bytes_ = 0;  // Held until the reply is handled and reclaim has finished.
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply

@@ -23,6 +23,7 @@ HARNESS = r'''
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -32,6 +33,7 @@ HARNESS = r'''
 struct Client {
   unsigned calls = 0;
   bool closed = false;
+  bool is_backboard = false;
   unsigned context = 1;
   std::condition_variable wakes_changed;
 };
@@ -44,18 +46,23 @@ struct Host {
   std::mutex lock_, blocks_lock_, post_lock_;
   std::condition_variable blocks_changed_, returns_changed_;
   size_t returns_count_ = 0;
+  uint64_t large_returns_bytes_ = 0;
   unsigned reclaiming_ = 0;
   uint64_t posted = 0, answered = 0, cleared = 0;
   bool surfaces_in_place_ = true;
+  bool test_reply_now = false;
   int bytes_of(RgfxBlockRelease) { return 0; }
-  uint64_t submit_control(int, int) {
+  uint64_t submit_control(int, int, bool, uint32_t, uint64_t* published_ns) {
+    if (published_ns) *published_ns = cd_clock_ns();
     waiters_[++posted] = {};
     return posted;
   }
   template <typename Gone>
-  void await_control(uint64_t seqno, std::vector<uint8_t>*, std::nullptr_t, Gone) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(275));
+  void await_control(uint64_t seqno, std::vector<uint8_t>*, std::nullptr_t, Gone,
+                     uint64_t* release_ack_ns) {
+    if (!test_reply_now) std::this_thread::sleep_for(std::chrono::milliseconds(275));
     answered = seqno;
+    if (release_ack_ns) *release_ack_ns = cd_clock_ns();
   }
   bool present_none(const char*, uint64_t) { return false; }
   void say(const char*, ...) { assert(false); }
@@ -160,10 +167,69 @@ void closing_client() {
   }
 }
 
+void o3_compositor_returns() {
+  static CdPage page{};
+  cd_page = &page;
+  assert(setenv("O3_MEASURE", "1", 1) == 0);
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr RgfxBlockRelease large{513 * mib, 64 * mib};
+  constexpr RgfxBlockRelease later{577 * mib, 64 * mib};
+  Client compositor;
+  compositor.is_backboard = true;
+  Host h;
+  h.test_reply_now = true;
+  h.free_[mib] = 256 * mib;
+  h.return_block(compositor, large, false);
+  h.return_block(compositor, later, false);
+  assert(h.returns_count_ == 2 && h.large_returns_bytes_ == 128 * mib && compositor.calls == 2);
+  assert(!h.answered && !h.cleared && h.ready_return() == 2);
+  h.waiters_.at(2).done = true;
+  assert(h.ready_return() == 1);
+  h.finish_return(h.returns_[1], true);
+  h.pop_return(1);
+  assert(h.cleared == later.offset && h.large_returns_bytes_ == 64 * mib && compositor.calls == 1);
+  h.return_block(compositor, {641 * mib, 64 * mib}, false);
+  h.return_block(compositor, {705 * mib, 8 * mib}, false);
+  assert(h.answered == 4 && h.cleared == 705 * mib && h.returns_count_ == 2);
+
+  for (unsigned reason = 0; reason < 8; ++reason) {
+    Host fallback;
+    Client caller;
+    fallback.test_reply_now = true;
+    fallback.free_[mib] = (reason == 2 ? 64 : 256) * mib;
+    fallback.surfaces_in_place_ = reason != 3;
+    caller.is_backboard = reason != 1;
+    caller.closed = reason == 6;
+    page.tight = reason == 0;
+    if (reason == 5) unsetenv("O3_MEASURE");
+    fallback.return_block(caller, {large.offset, (reason == 7 ? 65 : 64) * mib}, reason == 4);
+    assert(fallback.answered == 1 && fallback.cleared == large.offset && !fallback.returns_count_);
+    assert(setenv("O3_MEASURE", "1", 1) == 0);
+  }
+
+  Host backlog;
+  Client other;
+  backlog.test_reply_now = true;
+  backlog.free_[mib] = 256 * mib;
+  for (size_t i = 0; i < Host::kRegularReturnSlots; ++i)
+    backlog.return_block(other, {(513 + 4 * i) * mib, block}, false);
+  assert(!backlog.answered);
+  backlog.return_block(other, {545 * mib, block}, false);
+  assert(backlog.answered == Host::kRegularReturnSlots + 1);
+  for (size_t i = Host::kRegularReturnSlots; i < Host::kReturnSlots; ++i)
+    backlog.return_block(compositor, {(549 + 4 * i) * mib, block}, false);
+  assert(backlog.returns_count_ == Host::kReturnSlots && backlog.answered == Host::kRegularReturnSlots + 1);
+  backlog.return_block(compositor, {589 * mib, block}, false);
+  assert(backlog.answered == Host::kReturnSlots + 2);
+  unsetenv("O3_MEASURE");
+  cd_page = nullptr;
+}
+
 int main() {
   delayed_coalescing();
   first_fit_order();
   closing_client();
+  o3_compositor_returns();
   Host h;
   Client c;
   h.free_[block] = block;
