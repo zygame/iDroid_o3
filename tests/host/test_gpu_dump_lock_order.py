@@ -53,6 +53,7 @@ struct TrackedMutex {
 struct EventPort { bool exported = true; uint64_t display_obj = 1, value = 2; };
 struct Waiter { uint32_t sent_type = 1, type = 2; };
 struct Surface {
+  bool idle = false;
   uint64_t offset = 0x1000, length = 4096, ram_offset = 0x2000, cpu_gen = 3;
   std::map<uint64_t, int> holds{{1, 1}};
   bool making = false, releasing = false, written = false;
@@ -77,6 +78,9 @@ static uint32_t load32(volatile uint8_t*) { return 0; }
 static void say(const char*, ...) {}
 
 struct Host {
+  TrackedMutex pool_lock_{"pool_lock_"};
+  uint64_t pool_len_ = 0, surface_idle_hits_ = 0, surface_unheld_releases_ = 0;
+  std::map<uint64_t, Surface> pool_pieces_;
   TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"}, surface_lock_{"surface_lock_"};
   uint64_t raised_ = 7;
   uint32_t display_context_ = 1;
