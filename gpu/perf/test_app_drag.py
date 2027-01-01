@@ -10,27 +10,24 @@ SCRIPT = Path(__file__).with_name("app-drag.sh")
 
 
 class AppDragTest(unittest.TestCase):
-    def measure(self, after, before="", layer="iDroid panel#42", axis="left"):
+    def measure(self, after, before="", layer="iDroid panel#42"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Run the device heredoc locally. The first swipe changes the snapshot.
             for name, body in {
                 "adb": 'shift 2; exec "$@"',
                 "wm": 'echo "Physical size: 1080x1920"',
-                "input": 'echo "$@" >> dragged',
+                "input": "touch dragged",
                 "dumpsys": """
 case "$1 $2" in
-    "window displays") echo 'mDisplayId=0 cur=1920x1080';;
-    "window ") echo "mCurrentFocus=$FOCUS";;
+    "window ") echo 'mCurrentFocus=dev.idroid.panel/.MainActivity';;
     "SurfaceFlinger --list") echo "$LAYER";;
     "SurfaceFlinger --latency")
         echo 10000000
         if test -f dragged; then cat after; else cat before; fi;;
 esac""",
                 "run-as": """
-if test "$2" = ls; then
-    echo files/duo/gpu-host.log
-elif test "$2" = stat; then
+if test "$2" = stat; then
     echo 0
 else
     for frames in 1 50 60; do
@@ -43,21 +40,11 @@ fi""",
                 command.chmod(0o755)
             (root / "before").write_text(before)
             (root / "after").write_text(after)
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], LAYER=layer, LC_ALL="C",
-                       FOCUS="dev.idroid.o3/" + ("dev.foldora.o3." if axis != "left" else ".") + "MainActivity")
-            result = subprocess.run(["bash", str(SCRIPT.resolve()), "home", axis], cwd=tmp, env=env,
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], LAYER=layer, LC_ALL="C")
+            result = subprocess.run(["bash", str(SCRIPT.resolve())], cwd=tmp, env=env,
                                     capture_output=True, text=True, timeout=10, check=True)
             self.assertIn("110 frames in 2.00 s, 55.0 FPS delivered to the app", result.stdout)
-            drags = (root / "dragged").read_text().splitlines()
-            self.assertEqual(len(drags), 12)
-            self.assertEqual(drags[0], {"left": "swipe 1575 626 345 626 850",
-                                        "up": "swipe 1113 886 1113 194 850",
-                                        "down": "swipe 1113 194 1113 886 850"}[axis])
             return result.stdout
-
-    def test_foldora_locked_landscape(self):
-        for axis in ("up", "down"):
-            self.measure("", axis=axis)
 
     def test_repeated_buffer(self):
         output = self.measure("""1 20000000 19000000

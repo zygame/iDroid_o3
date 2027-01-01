@@ -322,7 +322,6 @@ class GpuPerf {
         now.time_since_epoch()).count(), std::memory_order_relaxed);
     pending_scan_.store(false, std::memory_order_relaxed);
     std::unordered_set<int32_t> live;
-    const bool o3_fast = getenv("O3_FAST") != nullptr;
     auto threads = seams_.threads();
     for (const Thread& t : threads) {
       live.insert(t.tid);
@@ -340,51 +339,24 @@ class GpuPerf {
         }
       } else {
         boosted_.erase(t.tid);
+        managed_affinity_.erase(t.tid);
         if (is_compile_thread(t.comm)) {
-          if (!o3_fast) managed_affinity_.erase(t.tid);
           auto it = background_.find(t.tid);
-          if (o3_fast) {
-            reconcile_managed_comm_locked(t.tid, t.comm);
-            if (it != background_.end() && it->second == t.comm && affinity_intact_locked(t.tid))
-              continue;
-            Refusal refused;
-            bool placed = boost_tid_locked(t.tid, -2, true, &refused, &t.comm);
-            if (!placed && !refused.affinity) {
-              refused = {};
-              placed = boost_tid_locked(t.tid, kCompileNice, true, &refused, &t.comm);
-            }
-            if (placed) {
-              background_[t.tid] = t.comm;
-              bg_refused_.erase(t.tid);
-            } else if (refused.refused) {
-              auto rit = bg_refused_.find(t.tid);
-              if (rit == bg_refused_.end() || rit->second != t.comm) {
-                bg_refused_[t.tid] = t.comm;
-                say_("the CPU placement: the background %s for %s (%d) on tid %d was refused; "
-                     "the next scan tries it again",
-                     refused.affinity ? "affinity" : "priority", t.comm.c_str(), refused.error,
-                     static_cast<int>(t.tid));
-              }
-            }
+          if (it != background_.end() && it->second == t.comm) continue;
+          if (seams_.set_nice(t.tid, kCompileNice) == 0) {
+            background_[t.tid] = t.comm;
+            bg_refused_.erase(t.tid);
           } else {
-            if (it != background_.end() && it->second == t.comm) continue;
-            // Keep on-demand compiles below UI priority. Fall back if the OS refuses.
-            if (seams_.set_nice(t.tid, kCompileNice) == 0) {
-              background_[t.tid] = t.comm;
-              bg_refused_.erase(t.tid);
-            } else {
-              int err = errno;
-              auto rit = bg_refused_.find(t.tid);
-              if (rit == bg_refused_.end() || rit->second != t.comm) {
-                bg_refused_[t.tid] = t.comm;
-                say_("the CPU placement: the background priority for %s (%d) on tid %d was refused; "
-                     "the next scan tries it again",
-                     t.comm.c_str(), err, static_cast<int>(t.tid));
-              }
+            int err = errno;
+            auto rit = bg_refused_.find(t.tid);
+            if (rit == bg_refused_.end() || rit->second != t.comm) {
+              bg_refused_[t.tid] = t.comm;
+              say_("the CPU placement: the background priority for %s (%d) on tid %d was refused; "
+                   "the next scan tries it again",
+                   t.comm.c_str(), err, static_cast<int>(t.tid));
             }
           }
         } else {
-          managed_affinity_.erase(t.tid);
           background_.erase(t.tid);
           bg_refused_.erase(t.tid);
         }

@@ -30,7 +30,7 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU, completion-handoff, staged-copy,
+// `gpu-service`, `display-link`, `display-panvk`), then frame-critical vGPU, completion-handoff, staged-copy,
 // display-reader, and GPU driver event threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`,
 // `reims-vgpu.rt-h`, `rvg-queue-*`, `rvg-lane-*`, `rvg-helper`, `rvg-surfaces-*`, `rvg-views-*`,
 // `rvg-into-pages-`, `reims-vgpu.page`, `ImageReader-*`, `mali-event-hand`), then the host's own
@@ -162,7 +162,8 @@ class FrameHint {
   static ThreadKind classify_comm(const char* comm) {
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
-        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0 ||
+        strncmp(comm, "display-panvk", 13) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
@@ -170,8 +171,7 @@ class FrameHint {
         strncmp(comm, "rvg-surfaces-", 13) == 0 || matches_indexed(comm, "rvg-views-", 10) ||
         strncmp(comm, "rvg-into-pages-", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
         strncmp(comm, "reims-vgpu.page", 15) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
-        strncmp(comm, "mali-event-hand", 15) == 0 || strncmp(comm, "m2v-blocks", 10) == 0 ||
-        strncmp(comm, "m2v-reaper", 10) == 0 || matches_indexed(comm, "gpu-client-", 11))
+        strncmp(comm, "mali-event-hand", 15) == 0 || matches_indexed(comm, "gpu-client-", 11))
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -312,52 +312,22 @@ class FrameHint {
     pending_.swap(threads);
   }
 
-  // Signals Android 16+ PowerHAL ahead of the first frame after an idle pause so CPU/GPU DVFS
-  // ramp up before the swap renders instead of only after frame #1 finishes. Safe to call on
-  // every present: does nothing while active and fires at most once per idle resume window.
-  void notify_resume() {
-    std::lock_guard<std::mutex> hold(lock_);
-    if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
+  // True when the periodic ADPF thread snapshot is overdue and no fresh scan is queued or
+  // already requested within the refresh interval. Preserves suppression during sustained
+  // cheap sparse (e.g. 10 Hz idle Home Screen) updates until active, busy, or resumed work.
+  bool needs_snapshot(int64_t actual_ns) {
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold || unsupported_) return false;
     const int64_t now = seams_.now();
-    const bool idle_gap = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
-    const bool sparse_idle = sparse_since_ >= 0 && last_report_at_ >= 0 &&
-                             last_report_at_ - sparse_since_ > kIdleGapNs;
-    if (!idle_gap && !sparse_idle) return;
-    if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
-    if (session_) notify_workload_locked(session_, "idroid-resume");
-    if (guest_session_) notify_workload_locked(guest_session_, "idroid-resume");
-    resume_notified_at_ = now;
-  }
-
-  // Signals PowerHAL before touch processing (kind 1 = press) or right at short-tap lift
-  // (kind 2 = tap) so CPU/GPU clocks ramp before the first compositor swap arrives, and keeps
-  // a bounded floor across short early zoom frames so headroom does not collapse mid-launch.
-  void notify_interaction(uint32_t kind, uint32_t duration_ms) {
-    std::lock_guard<std::mutex> hold(lock_);
-    if (unsupported_ || threads_at_ < 0 || (!session_ && !guest_session_) || (kind != 1 && kind != 2))
-      return;
-    const int64_t now = seams_.now();
-    const int64_t cooldown = ((kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs) / (fast_ ? 2 : 1);
-    int64_t& last = (kind == 1) ? last_press_boost_at_ : last_tap_boost_at_;
-    if (last >= 0 && now >= last && now - last < cooldown) return;
-    last = now;
-    const uint32_t clamped_ms = duration_ms < 80 ? 80 : (duration_ms > 600 ? 600 : duration_ms);
-    const int64_t floor_until = now + static_cast<int64_t>(clamped_ms) * 1000000LL;
-    if (floor_until > interaction_floor_until_) interaction_floor_until_ = floor_until;
-    const int64_t boost_target = guest_target_ns_     ? guest_target_ns_
-                                 : target_ns_         ? target_ns_
-                                 : initial_target_ns_ ? initial_target_ns_
-                                                      : kSecondNs / 60;
-    const int64_t boost_ns = boost_target * 2;
-    const char* debug_name = (kind == 2) ? "idroid-tap" : "idroid-touch";
-    if (seams_.notify_workload_increase) {
-      if (session_) notify_workload_locked(session_, debug_name);
-      if (guest_session_) notify_workload_locked(guest_session_, debug_name);
-      resume_notified_at_ = now;
-    }
-    if (session_) seams_.report(session_, boost_ns);
-    if (guest_session_ && seams_.report(guest_session_, boost_ns) && seams_.guest_runtime)
-      ++guest_errors_;
+    if (threads_at_ < 0 || now - threads_at_ < kThreadRefreshNs) return false;
+    if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) return false;
+    if (snapshot_requested_at_ >= 0 && now - snapshot_requested_at_ < kThreadRefreshNs) return false;
+    const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
+    const bool active_or_resumed =
+        gap > 0 && (active_interval(gap) || gap > kIdleGapNs || busy_frame(gap, actual_ns));
+    if (sparse_since_ >= 0 && !active_or_resumed) return false;
+    snapshot_requested_at_ = now;
+    return true;
   }
 
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
@@ -369,8 +339,7 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
-    // Reserve 40% for composition and scheduling in the O3 foreground profile.
-    const int64_t effective_target = (period_ns * 3) / (fast_ ? 5 : 4);
+    const int64_t effective_target = (period_ns * 3) / 4;
     // Record the panel-derived target before session creation so APerformanceHint_createSession
     // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
     // on Android PowerHAL implementations that anchor session target on create.
@@ -426,13 +395,11 @@ class FrameHint {
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
-    const bool pre_notified = last_report_at_ >= 0 && resume_notified_at_ >= last_report_at_ &&
-                              now - resume_notified_at_ <= kIdleGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
     auto send = [&](void* session, int64_t duration) {
       if (!session) return 0;
-      if (resume && !pre_notified && seams_.notify_workload_increase)
+      if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
       return seams_.report(session, duration);
     };
@@ -452,14 +419,6 @@ class FrameHint {
         launch_floor_until_ = 0;
         launch_tid_ = 0;
       } else {
-        guest_ns = std::max(guest_ns, effective_target * 2);
-      }
-    }
-    if (interaction_floor_until_ > 0) {
-      if (now >= interaction_floor_until_) {
-        interaction_floor_until_ = 0;
-      } else {
-        reported_ns = std::max(reported_ns, effective_target + effective_target / 2);
         guest_ns = std::max(guest_ns, effective_target * 2);
       }
     }
@@ -483,11 +442,7 @@ class FrameHint {
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
-      if (it->comm == comm && (it->compositor || !compositor)) {
-        if (!launch || compositor || is_shell_guest(comm)) return;
-        guests_.erase(it);
-        break;
-      }
+      if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
       if (seams_.guest_runtime) guest_work_.forget(tid);
       guests_.erase(it);
       break;
@@ -529,20 +484,17 @@ class FrameHint {
                                                       : kSecondNs / 60;
     const int64_t boost_ns = boost_target * 2;
     if (seams_.notify_workload_increase) {
-      notify_workload_locked(guest_session_, "idroid-launch");
-      if (session_) notify_workload_locked(session_, "idroid-launch");
+      seams_.notify_workload_increase(guest_session_, true, true, "idroid-launch");
+      if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-launch");
     }
     if (seams_.report(guest_session_, boost_ns) && seams_.guest_runtime) ++guest_errors_;
   }
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
-  const bool fast_ = getenv("O3_FAST") != nullptr;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr int64_t kLaunchBoostCooldownNs = 100000000;
-  static constexpr int64_t kPressBoostCooldownNs = 80000000;
-  static constexpr int64_t kTapBoostCooldownNs = 25000000;
   // Bridge the initial 50 ms GuestWork scan + one frame pair so short compositor swaps
   // during SpringBoard's zoom animation do not immediately pull ADPF headroom back down.
   static constexpr int64_t kLaunchFloorNs = 100000000;
@@ -620,9 +572,9 @@ class FrameHint {
   // `reims-vgpu.rt-handed-on`), the parallel page-copy pool (`reims-vgpu.page`, truncated from
   // `reims-vgpu.page-copy.*`), the `AImageReader` output listener (`ImageReader-*`), and the
   // Mali CSF event handler (`mali-event-hand`, spawned internally by `libGLES_mali.so` during
-  // `vkCreateDevice`), and the memory block/reaper workers (`m2v-blocks`, `m2v-reaper`) form
-  // their own tier below core frame threads so early TIDs cannot evict them on capped devices;
-  // the rest of the library's `rvg-*` / `reims-vgpu*` threads are background workers.
+  // `vkCreateDevice`) form their own tier below core frame threads so early TIDs cannot evict
+  // them on capped devices; the rest of the library's `rvg-*` / `reims-vgpu*` threads are
+  // background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
@@ -666,18 +618,7 @@ class FrameHint {
       say_("the frame hint: no performance hint manager");
       return false;
     }
-    if (!seams_.notify_workload_increase)
-      say_("the frame hint: notifyWorkloadIncrease unavailable");
     return true;
-  }
-
-  void notify_workload_locked(void* session, const char* name) {
-    if (!seams_.notify_workload_increase || !session) return;
-    const int rc = seams_.notify_workload_increase(session, true, true, name);
-    if (rc != 0 && !workload_increase_logged_) {
-      workload_increase_logged_ = true;
-      say_("the frame hint: notifyWorkloadIncrease(%s) returned %d", name ? name : "", rc);
-    }
   }
 
   // An optional fallback size for a refused session.
@@ -1047,9 +988,11 @@ class FrameHint {
     }
   }
 
-  // Whether a guest thread name matches SpringBoard (with or without /proc's trailing newline).
+  // Whether a guest thread name matches SpringBoard or tvOS's PineBoard (with or without
+  // /proc's trailing newline).
   static bool is_shell_guest(const std::string& comm) {
-    return comm == "SpringBoard" || comm == "SpringBoard\n";
+    return comm == "SpringBoard" || comm == "SpringBoard\n" ||
+           comm == "PineBoard" || comm == "PineBoard\n";
   }
 
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
@@ -1239,17 +1182,13 @@ class FrameHint {
   int64_t last_launch_boost_at_ = -1;
   int64_t launch_floor_until_ = 0;
   int32_t launch_tid_ = 0;
-  int64_t last_press_boost_at_ = -1;
-  int64_t last_tap_boost_at_ = -1;
-  int64_t interaction_floor_until_ = 0;
   std::vector<int32_t> all_;   // this process's, as last read
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
+  int64_t snapshot_requested_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
-  int64_t resume_notified_at_ = -1;
-  bool workload_increase_logged_ = false;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;

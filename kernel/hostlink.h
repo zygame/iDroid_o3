@@ -37,7 +37,8 @@
 //   a display colour matrix: u32 'IDCX', u32 sequence, two zero words, then nine
 //     row-major f32 coefficients acting on linear RGB. Sent to opted-in clients.
 // Client to server, 20 bytes each but 'IDDM', 'IDKB', 'IDMD', 'IDMR', 'IDGD', 'IDGT' and 'IDGP':
-//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
+//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel,
+//   4 visionOS hover without a contact), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch, keyboard, mouse, gamepad and sensor samples that follow happened: u32 'IDTM', u64
@@ -72,17 +73,13 @@
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
 //     zeros;
-//   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR' or 128 for the Duo
-//     hinge, which has no rate request), f32 x, f32 y, f32 z, in
+//   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
 //     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
 //     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
 //     Ambient light: CIE X, Y, Z with Y in lux;
-//     Hinge (a foldable's, for an iPhone Duo's angle service): x is how far it is open, in
-//     degrees (0 shut, 180 flat), y the screen in use (1 the folded one, 2 the unfolded one,
-//     0 not said), sent when either changes whether iOS asked or not;
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -169,7 +166,6 @@ enum Sensor : int {
   kAmbientLight = 6,
   kCompassMotion = 7,
   kLocation = 8,
-  kHinge = 128,  // private Duo angle, sent on change without a rate request
 };
 inline constexpr int kSensors = 8;
 
@@ -321,8 +317,13 @@ struct ScanPacer {
   }
 };
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+// Before fork, when the compositor and input service run in different processes.
+// The input service owns the socket. The compositor forwards changes for
+// copied frames and settled screenshots, preserving per-client IDNP choices.
+void share_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
-// that takes those too reads it.
+// that takes those too reads it. The others get the link's next picture even if it is the last
+// one they were sent: they dropped that for the host's.
 void changed(bool shown_by_host = false);
 void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
 // The display's colour matrix (IOMobileFramebufferSetMatrix: Night Shift, True Tone), row-major,

@@ -7,6 +7,7 @@ namespace idroid::trap {
 // the original default-route flag. Bits 1..4 and the high 24 bits (ifindex)
 // follow tiann/iDroid #1685. Only a matching record can describe this path.
 struct NetworkRoute {
+  static constexpr uint32_t kDnsBridgeOnly = 0x80;  // network-v4, set by NetworkLink
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   uint32_t flags = 0;  // host byte order
   bool published = false;
@@ -17,12 +18,6 @@ struct NetworkRoute {
   // Saved metadata alone can never bring the path up.
   bool routed() const { return addr != 0; }
   bool expensive() const { return (flags & 0x60) == 0x60; }  // cost known and metered
-  // Bit 7 (0x80) explicitly marks an active VPN route even when bits 1/3/4 carry its
-  // underlying physical transport. Legacy snapshots with transport_known (bit 2) and
-  // no physical transport bit remain recognized as VPN.
-  bool is_vpn() const {
-    return published && (((flags & 0x80u) != 0) || ((flags & 4u) != 0 && functional_type() == 0));
-  }
   // Keep the Wi-Fi control plane while cellular carries the data path.
   int32_t media(bool wifi_bridge) const {
     return wifi_bridge && functional_type() != 5 ? 0x80 : 0x20;
@@ -33,7 +28,7 @@ struct NetworkRoute {
       case 2: return 3;   // Wi-Fi
       case 8: return 5;   // cellular
       case 16: return 2;  // wired
-      default: return 0;  // unknown or ambiguous transport
+      default: return 0;  // VPN or ambiguous transport
     }
   }
 };

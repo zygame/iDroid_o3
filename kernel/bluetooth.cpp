@@ -21,15 +21,13 @@
 #include <mutex>
 #include <utility>
 
-#include "host_thread.h"
-#include "log.h"
+#include "signals.h"
 
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
-  const bool model = (!strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156")) ||
-                     (!strcmp(machine, "iPhone19,4") && !strcmp(build, "24B91034"));
-  return model && socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
+  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
+         socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }
 
 namespace {
@@ -46,7 +44,6 @@ struct Controller {
   bool pairing_events = false;
   bool scanning = false, meta_events = false, reports = false;
   bool enhanced_complete = false, listed = false;
-  unsigned duo_expected = 0;
   uint8_t filter[7]{};
   Clock::time_point inquiry = never;
 
@@ -80,9 +77,6 @@ struct Controller {
       if (n != size) status = 0x12;
       return !status;
     };
-    // 24B91034 sends ff0b directly after fc06 at controller startup.
-    // Consume the window even on an invalid command. No vendor payload is retained.
-    const unsigned expected = std::exchange(duo_expected, 0u);
     switch (opcode) {
       case 0x0c03:  // Reset retains the controller address.
         if (required(0)) {
@@ -256,21 +250,6 @@ struct Controller {
         break;
       // Firmware-specific setup. Nothing is sent to the physical controller.
       case 0xfc01: write(address, sizeof address); break;
-      case 0xfc06:
-        // 24B91034 retries controller startup after Unknown Command here.
-        // Acknowledge only the observed six-byte setup. Its semantics are
-        // unconfirmed: do not change the BD_ADDR or relay vendor data.
-        if (!duo_setup) status = 1;
-        else if (required(6)) duo_expected = 0xff0b;
-        break;
-      case 0xff0b:
-        if (!duo_setup || expected != opcode) status = 1;
-        else if (required(16)) duo_expected = 0xfe44;
-        break;
-      case 0xfe44:  // observed immediately after ff0b on both 1516 boots
-        if (!duo_setup || expected != opcode) status = 1;
-        else required(24);
-        break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
         else { memcpy(data, p, n); event[2] += n; }
@@ -286,12 +265,7 @@ struct Controller {
       case 0xfe3b:
         if (required(1)) event[2] += 248;
         break;
-      default: {
-        if (trace->unknown.fetch_add(1, std::memory_order_relaxed) < 32)
-          logf("ikernel: bt unknown HCI opcode=0x%04x len=%u", opcode, n);
-        status = 1;  // Unknown HCI Command
-        break;
-      }
+      default: status = 1;  // Unknown HCI Command
     }
     return 3u + event[2];
   }
@@ -299,6 +273,14 @@ struct Controller {
   bool discovering() const { return scanning && meta_events && reports; }
   bool inquiring() const { return inquiry != never && results[inquiry_mode]; }
 };
+
+// Every panel socket is SOCK_SEQPACKET: a send either transfers the whole
+// datagram or fails with no partial write, so EINTR is safe to retry.
+ssize_t send_panel(int fd, const void* p, size_t n) {
+  ssize_t k;
+  do { k = send(fd, p, n, MSG_NOSIGNAL); } while (k < 0 && errno == EINTR);
+  return k;
+}
 
 // Separate connections for power, each scan, Classic pairing and GATT.
 // A closing peer ends a scan. Android never sends HCI commands.
@@ -321,7 +303,7 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   ssize_t length = notice == 'C' ? 7 : target ? 8 : 1;
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
-      (notice && send(fd, request, length, MSG_NOSIGNAL) != length)) {
+      (notice && send_panel(fd, request, length) != length)) {
     close(fd);
     return -1;
   }
@@ -464,7 +446,7 @@ struct ClassicPairing {
     // The sink reserves CID 0x40 for SDP. Media channels require an
     // Encryption Change in addition to the verified physical transport.
     if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) return finish(events);
-    return send(panel, pdu, total, MSG_NOSIGNAL) == total || finish(events);
+    return send_panel(panel, pdu, total) == static_cast<ssize_t>(total) || finish(events);
   }
 
   bool receive(int events, int panel) {
@@ -488,8 +470,8 @@ struct ClassicPairing {
       stage = Audio;
       deadline = never;
     } else if (!finish(events, true)) return false;
-    return stage != Audio || !info[0] || send(panel, info, sizeof info, MSG_NOSIGNAL) == sizeof info
-           || finish(events);
+    return stage != Audio || !info[0] ||
+           send_panel(panel, info, sizeof info) == static_cast<ssize_t>(sizeof info) || finish(events);
   }
 
   bool connected(int events) {
@@ -706,9 +688,11 @@ struct ClassicPairing {
       // Guest consent or a saved guest key. Recheck the same Android bond.
       // Do not accept a reply already queued before this request.
       uint8_t extra;
-      if (recv(panel, &extra, 1, MSG_PEEK) >= 0 || errno != EAGAIN) return finish(events);
+      ssize_t peek;
+      do { peek = recv(panel, &extra, 1, MSG_PEEK); } while (peek < 0 && errno == EINTR);
+      if (peek >= 0 || errno != EAGAIN) return finish(events);
       stage = Verify;
-      if (send(panel, "?", 1, MSG_NOSIGNAL) == 1) return true;
+      if (send_panel(panel, "?", 1) == 1) return true;
     }
     return finish(events);  // negative reply, existing guest key or lost panel
   }
@@ -815,7 +799,7 @@ struct Central {
     if ((p[2] != 0 && p[2] != 0x20) || p[3] < 5 || p[3] > 27 ||
         p[5] + 4 != p[3] || p[6]) return end(events, 0x13);
     if (p[7] != 4 || p[8]) return true;
-    return send(panel, p + 9, p[5], MSG_NOSIGNAL) == p[5] || end(events, 0x13);
+    return send_panel(panel, p + 9, p[5]) == static_cast<ssize_t>(p[5]) || end(events, 0x13);
   }
 };
 
@@ -826,9 +810,6 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
-  bool traced_setup = false;
-  unsigned trace_left = 0, command_count = 0, last_op = 0, last_status = 0;
-  const auto started = Clock::now();
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -855,7 +836,7 @@ void* serve(void* opaque) {
         state.inquiry = never;
         // The system prompt takes focus away from the panel, which stops
         // scans. Let the first Inquiry finish before inviting the prompt.
-        if (waiting && send(visibility, "D", 1, MSG_NOSIGNAL) != 1) end_offer();
+        if (waiting && send_panel(visibility, "D", 1) != 1) end_offer();
         waiting = false;
       } else timeout = std::chrono::ceil<std::chrono::milliseconds>(state.inquiry - now).count();
     }
@@ -883,14 +864,8 @@ void* serve(void* opaque) {
     int r = poll(fds, 6, timeout);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 || fds[2].revents) break;
-    // A resumed route has no second Connection Complete. If its confirmation
-    // and the next HCI command are both queued, consume the confirmation first
-    // so Set Connection Encryption sees the verified link. Keep other traffic
-    // behind HCI as before (in particular, paging is still cancellable).
-    const bool confirming = classic.resume && classic.stage == ClassicPairing::Verify &&
-                            (fds[4].revents & POLLIN) && (fds[0].revents & POLLIN);
-    if (!fds[0].revents || confirming) {
-      if (!confirming && fds[5].revents && !central.receive(events)) break;
+    if (!fds[0].revents) {
+      if (fds[5].revents && !central.receive(events)) break;
       if (fds[4].revents && classic.stage == ClassicPairing::Audio) {
         if (!classic.receive(events, visibility)) break;
         if (classic.stage == ClassicPairing::Idle) end_offer();
@@ -929,7 +904,6 @@ void* serve(void* opaque) {
           if (!classic.finish(events, approved && Clock::now() < classic.deadline)) break;
         }
       }
-      if (confirming) continue;
       if (fds[3].revents) {
         uint8_t record[10 + 248], result[258]{};
         ssize_t n = recv(inquiry, record, sizeof record, MSG_TRUNC);
@@ -976,7 +950,6 @@ void* serve(void* opaque) {
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
-    if (op != state.duo_expected) state.duo_expected = 0;  // includes commands handled outside Controller
     if (op == 0x0405) {  // Create Connection from the guest's Classic device row
       uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
       if (packet[3] != 13) status[3] = 0x12;
@@ -1018,24 +991,6 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
-    if (duo_setup && op == 0xfc06 && !traced_setup) {
-      traced_setup = true;
-      // Capture the first two boots through vendor setup, without payloads.
-      // The 1518 crash occurred beyond the nine-command log window.
-      const unsigned session = trace->sessions.fetch_add(1, std::memory_order_relaxed) + 1;
-      trace_left = session <= 2 ? 128 : 0;
-      if ((session & (session - 1)) == 0) logf("ikernel: bt Duo session=%u", session);
-    }
-    if (duo_setup) {
-      ++command_count;
-      last_op = op;
-      last_status = event[1] == 0x0f ? event[3] : event[6];
-    }
-    if (trace_left) {
-      --trace_left;
-      logf("ikernel: bt Duo setup opcode=0x%04x len=%u status=%u seq=%u replyBytes=%u",
-           unsigned(op), unsigned(packet[3]), last_status, command_count, size);
-    }
     bool reset = op == 0x0c03 && !event[6];
     if (reset) {
       central.reset();
@@ -1086,10 +1041,6 @@ void* serve(void* opaque) {
   if (inquiry >= 0) close(inquiry);
   if (accessory >= 0) close(accessory);
   if (visibility >= 0) close(visibility);
-  if (duo_setup && traced_setup)
-    logf("ikernel: bt Duo close after %lld ms controller_commands=%u last=0x%04x status=%u scan=%d inquiry=%d",
-         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count(),
-         command_count, last_op, last_status, int(state.discovering()), int(state.inquiring()));
   central.reset();
   close(commands);
   close(events);
@@ -1117,16 +1068,10 @@ int open_endpoint(bool commands, int flags) {
     errno = error;
     return -1;
   }
-  auto opened = [commands](int fd) {
-    if (trace->opens.fetch_add(1, std::memory_order_relaxed) < 16) {
-      logf("ikernel: bt open_endpoint %s -> fd %d", commands ? "in" : "out", fd);
-    }
-    return fd;
-  };
   if (commands) {
     if (pending >= 0) close(pending);
     pending = fds[0];
-    return opened(fds[1]);
+    return fds[1];
   }
   auto* transport = new Transport{std::exchange(pending, -1), fds[1]};
   pthread_t t;
@@ -1140,7 +1085,7 @@ int open_endpoint(bool commands, int flags) {
     return -1;
   }
   pthread_detach(t);
-  return opened(fds[0]);
+  return fds[0];
 }
 
 }  // namespace idroid::bluetooth

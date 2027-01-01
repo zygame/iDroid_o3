@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,10 +19,12 @@
 #include <string>
 
 #include "aks.h"
+#include "amfi.h"
 #include "avc.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
+#include "calendar.h"
 #include "cellular.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -29,11 +34,11 @@
 #include "fsevents.h"
 #include "sensors.h"
 #include "gpu.h"
-#include "duo_cadence.h"
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "isa_compat.h"
+#include "start_boost.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -41,12 +46,16 @@
 #include "log.h"
 #include "path.h"
 #include "signals.h"
+#include "start_order.h"
 #include "threads.h"
 #include "tcp_endpoints.h"
 #include "ipc.h"
+#include "kcdata.h"
+#include "launch_services.h"
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
+#include "sysv_msg.h"
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "proc.h"
@@ -67,7 +76,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel2 WxH] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -104,6 +113,20 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
   _exit(126);
 }
 
+// Whether the host lets this process ask for fast cores (start_boost.h): its seccomp filter may
+// reject the call, which then has to read as a refusal and not end the process.
+void probe_start_boost() {
+  struct sigaction sa{}, old{};
+  sa.sa_sigaction = [](int, siginfo_t*, void* uc) {
+    static_cast<ucontext_t*>(uc)->uc_mcontext.regs[0] = static_cast<uint64_t>(-ENOSYS);
+  };
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSYS, &sa, &old);
+  start_boost::begin(start_boost::kExecNs);
+  start_boost::end();
+  sigaction(SIGSYS, &old, nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -113,8 +136,10 @@ int main(int argc, char** argv) {
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, nullptr);
   }
+  probe_start_boost();
   const char* root = nullptr;
   const char* device_model = nullptr;
+  bool spin_given = false;
   const char* display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
@@ -193,13 +218,6 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--carplay")) g_carplay = true;
     else if (!strcmp(argv[i], "--carplay-bluetooth")) bluetooth::wireless_iap = true;
-    else if (!strcmp(argv[i], "--panel2") && i + 1 < argc) {
-      unsigned pw = 0, ph = 0;
-      if (sscanf(argv[++i], "%ux%u", &pw, &ph) == 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
-        iokit::g_panel2_width = pw;
-        iokit::g_panel2_height = ph;
-      }
-    }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
@@ -226,9 +244,12 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // Keep the guest heartbeat and virtual panel at the requested physical
-      // rate. exec_image_impl handles Duo's fixed-rate APT override once the
-      // model and all per-program environment options have been resolved.
+      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
+      // Animation takes its display's beat from its default (60 a second) or from this
+      // variable of its render server's environment; its clients learn the rate from the
+      // server. Where the screen tells when each swap was on the glass, the beat keeps this
+      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
+      // frame info).
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -253,6 +274,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
+      spin_given = true;
       const int us = atoi(argv[++i]);
       shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
     }
@@ -281,6 +303,8 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (!spin_given && identity::phone()) shm::g_spin_cap_us = std::min(shm::g_spin_cap_us, shm::kPhoneSpinCapUs);
+  path::g_path_of_id = trap::path_of_id;
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();
@@ -289,7 +313,6 @@ int main(int argc, char** argv) {
     for (int j = 0; j < proc::g_nguest_env; ++j)
       if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
         bluetooth::socket_path = nullptr;
-    bluetooth::duo_setup = bluetooth::socket_path && !strcmp(model.machine, "iPhone19,4");
   }
   if (g_carplay) {
     g_carplay = bluetooth::socket_path && wifi_socket && !scratch && identity::phone() &&
@@ -308,6 +331,7 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  darwin::g_ios_documents = identity::ios();
   if (fold_volume && !trap::set_casefold_volume(fold_volume)) {
     logf("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
     return 2;
@@ -360,29 +384,34 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
-  if (!strcmp(identity::get().machine, "iPhone19,4")) {
-    cd_page = cd_map(getenv("FOLDORA_CADENCE"));
-    if (cd_page) {
-      cd_write(&cd_page->kernel_hz, hostlink::g_refresh_hz);
-      logf("Duo cadence: CA_HEARTBEAT_RATE=%d trial=%c", hostlink::g_refresh_hz,
-           (int)('A' + cd_read(&cd_page->trial)));
-    }
-  }
-  if (bluetooth::duo_setup) bluetooth::trace = shm::make<bluetooth::TraceBudget>();
-  home_cores::continuous_drag = home_placement && !strcmp(identity::get().machine, "iPhone19,4");
   path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
+  start_order::began = shm::make<std::atomic<int64_t>>();
+  start_order::began->store(start_order::coarse_ms(), std::memory_order_relaxed);
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   hostlink::init();
+  trap::init_locked_files();
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
+  // Likewise only by iOS's own boot: the mark of an lsd ended while it loaded its database.
+  if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd") &&
+      launch_services::forget_interrupted_load(path::root()) > 0)
+    logf("ikernel: removed the mark of an unfinished LaunchServices database load");
   trap::init_boot_session();
+  {
+    const std::string amfi_path = amfi::state_path_for(path::root(), scratch);
+    if (!amfi::init_state(shm::make<amfi::State>(), amfi_path.c_str(),
+                          strcmp(program, "/sbin/launchd") == 0)) {
+      logf("ikernel: cannot read or clear AMFI boot mode state at %s (errno %d)",
+           amfi_path.c_str(), errno);
+    }
+  }
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards
@@ -402,13 +431,16 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  sysv_msg::init();
   sysv_sem::init();
   sysv_shm::init();
   proc::load_tweak_daemons();
   fileport::init();
   fsevents::init();
+  calendar::watch();  // after fileport::init, whose descriptors have fixed places
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
+  kcdata::init();
   if (first_pid == 1) memobj::start_collector();
   iosurface::init();
   iokit::init_input();

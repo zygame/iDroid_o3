@@ -1,22 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Start on the guest Home Screen. Use up/down for a sideways guest on a locked host.
-# Report GPU host deliveries to
+# Start on the guest Home Screen in portrait. Report GPU host deliveries to
 # the app, excluding the first log interval which includes time before touch.
 set -euo pipefail
 case ${1:-home} in
     home|widgets) ;;
-    *) echo "usage: $0 [home|widgets] [left|up|down] [auto|phone|duo]" >&2; exit 2 ;;
+    *) echo "usage: $0 [home|widgets]" >&2; exit 2 ;;
 esac
-case ${2:-left} in
-    left|up|down) ;;
-    *) echo "Expected left, up or down as the direction toward the next page" >&2; exit 2 ;;
-esac
-case ${3:-auto} in
-    phone|duo|auto) ;;
-    *) echo "Expected phone, duo or auto" >&2; exit 2 ;;
-esac
-adb shell -T sh -s "${1:-home}" "${2:-left}" "${3:-auto}" <<'ANDROID' | awk '
+adb shell -T sh -s "${1:-home}" <<'ANDROID' | awk '
 # SurfaceFlinger keeps a short rolling history. Only count new presentations.
 $1 == "battery" { printf "Battery temperature %.1f C\n", $2 / 10 }
 $1 == "before" || $1 == "present" {
@@ -87,41 +78,16 @@ END {
     for (name in shaders) printf "%d pipeline binds: %s\n", shaders[name], name
 }'
 set -e
-# wm size can be the unrotated natural size. Prefer the default display's current bounds.
-size=$(dumpsys window displays | awk '
-    /mDisplayId=/ {main=($0 ~ /mDisplayId=0([^0-9]|$)/)}
-    main && match($0, /cur=[0-9]+x[0-9]+/) {print substr($0, RSTART+4, RLENGTH-4); exit}')
-if [ -z "$size" ]; then
-    size=$(wm size | awk '/size: [0-9]+x[0-9]+$/ {s=$NF} END {print s}')
-fi
+size=$(wm size | awk '/size: [0-9]+x[0-9]+$/ {s=$NF} END {print s}')
 w=${size%x*}
 h=${size#*x}
-[ "$w" -gt 0 ] && [ "$h" -gt 0 ] || { echo "Missing display dimensions" >&2; exit 1; }
-axis=$2
-case "$3" in
-    phone) path=files/gpu-host.log ;;
-    duo) path=files/duo/gpu-host.log ;;
-    auto) path=$(run-as dev.idroid.o3 ls -t files/gpu-host.log files/duo/gpu-host.log 2>/dev/null | head -1) ;;
-esac
-case "$path" in
-    files/gpu-host.log|files/duo/gpu-host.log) ;;
-    *) echo "No GPU host log" >&2; exit 1 ;;
-esac
-log() { run-as dev.idroid.o3 "$@" "$path"; }
+[ "$w" -gt 0 ] && [ "$h" -gt "$w" ] || { echo "Expected portrait dimensions" >&2; exit 1; }
+log() { run-as dev.idroid.panel "$@" files/gpu-host.log; }
 drag() {
-    dumpsys window | grep mCurrentFocus | grep -qE 'dev[.]idroid[.]o3/(dev[.]idroid[.]panel|dev[.]foldora[.]o3)?[.]MainActivity([^[:alnum:]_]|$)' ||
+    dumpsys window | grep mCurrentFocus | grep -qE 'dev[.]idroid[.]panel/(dev[.]idroid[.]panel)?[.]MainActivity' ||
         { echo "iDroid lost focus" >&2; exit 1; }
-    case "$axis" in
-        left) input swipe "$1" "$y" "$2" "$y" 850 ;;
-        up) input swipe "$y" "$1" "$y" "$2" 850 ;;
-        down) input swipe "$y" "$2" "$y" "$1" 850 ;;
-    esac
+    input swipe "$1" "$y" "$2" "$y" 850
 }
-if [ "$axis" != left ]; then
-    tmp=$w
-    w=$h
-    h=$tmp
-fi
 left=$((w * 18 / 100))
 right=$((w - left))
 y=$((h * 58 / 100))
