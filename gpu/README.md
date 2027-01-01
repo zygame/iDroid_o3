@@ -540,6 +540,9 @@ and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
   present time, so a picture that is early waits for its refresh. The cap remains two
   sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz, none at 50 Hz
   or slower). `ikernel --no-frame-pace` shows every picture as soon as it can be.
+  For a timed A/B run, add `--split-deadlines` to ikernel.args and restart. This separates CPU
+  send time from GPU readiness and defers a depth reduction until targets have room. It is off
+  by default. Untimed Duo modes bypass target selection, so test with timed presentation.
 - **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
   layer's place, order and visibility and the cursor's go to SurfaceFlinger only when they
   change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work

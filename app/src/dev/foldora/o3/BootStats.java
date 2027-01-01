@@ -4,6 +4,13 @@ package dev.foldora.o3;
 
 /** One local boot. All timestamps are elapsedRealtime milliseconds. */
 final class BootStats {
+    // Pacing switches leave the normal Duo display, camera and cadence setup intact.
+    static boolean customDuoArgs(java.util.List<String> args) {
+        for (String arg : args)
+            if (!"--bound-swaps".equals(arg) && !"--split-deadlines".equals(arg)) return true;
+        return false;
+    }
+
     final long start;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
     long sampled = -1, fps = -1;
