@@ -564,25 +564,25 @@ public final class NetworkVpnTransitionReplay {
         // 1. VPN callback delivers authoritative LinkProperties and capabilities first.
         vpnCb.onLinkPropertiesChanged(vpn, initial);
         vpnCb.onCapabilitiesChanged(vpn, unmeteredVpn);
-        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32);
+        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32 | 128);
         expectDns(dns, "198.51.100.1\n");
         check(cm.lpQueries == 0, "unexpected sync getLinkProperties on VPN setup");
         cm.capQueries = 0;
 
         // 2. Promoting VPN to default clears defaultProperties; cached VPN properties/caps must survive.
         link.onAvailable(vpn);
-        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32);
+        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32 | 128);
         expectDns(dns, "198.51.100.1\n");
         check(cm.lpQueries == 0 && cm.capQueries == 0, "unexpected sync CM query on onAvailable(vpn)");
 
         // 3. Subsequent defaultCallback LinkProperties supersedes the cached VPN snapshot.
         link.onLinkPropertiesChanged(vpn, vpnProps("10.8.0.3", "10.8.0.1", "198.51.100.2"));
-        expectRoute(v4, "10.8.0.3", "10.8.0.1", 1 | 4 | 32);
+        expectRoute(v4, "10.8.0.3", "10.8.0.1", 1 | 4 | 32 | 128);
         expectDns(dns, "198.51.100.2\n");
 
         // 4. Losing default status while VPN remains tracked preserves cached VPN snapshot and flags.
         link.onLost(vpn);
-        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32);
+        expectRoute(v4, "10.8.0.2", "10.8.0.1", 1 | 4 | 32 | 128);
         expectDns(dns, "198.51.100.1\n");
         check(cm.lpQueries == 0 && cm.capQueries == 0, "unexpected sync CM query on default onLost(vpn)");
 
@@ -619,7 +619,7 @@ class NetworkVpnTransitionTest(unittest.TestCase):
             (classes / "NetworkVpnTransitionReplay.java").write_text(
                 VPN_TRANSITION_DRIVER, encoding="utf-8")
             subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-d", classes,
-                            *classes.glob("*.java"), PANEL / "NetworkLink.java"], check=True)
+                            *classes.glob("*.java"), PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java"], check=True)
             result = subprocess.run(["java", "-cp", classes, "dev.foldora.o3.NetworkVpnTransitionReplay",
                                      home], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
