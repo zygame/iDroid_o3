@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vphoned_session.h"
 
+#include "../../installer/pkg_spawn.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -55,6 +57,15 @@ static void vp_keep_from_children(int descriptor) {
     if (descriptor < 0) return;
     int flags = fcntl(descriptor, F_GETFD);
     if (flags >= 0) fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static int vp_set_nonblocking(int descriptor) {
+    if (descriptor < 0) return 0;
+    int flags = fcntl(descriptor, F_GETFL);
+    if (flags < 0) return errno;
+    if ((flags & O_NONBLOCK) == 0 && fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0)
+        return errno;
+    return 0;
 }
 
 // MARK: - Buffers
@@ -152,6 +163,10 @@ static int vp_pump_lines(int input_fd, const char *input, int output_fd, struct 
         close(input_fd);
         input_fd = -1;
     }
+    if ((result = vp_set_nonblocking(input_fd)) != 0 ||
+        (result = vp_set_nonblocking(output_fd)) != 0 ||
+        (result = vp_set_nonblocking(errors_fd)) != 0)
+        goto done;
     double deadline = timeout > 0 ? vp_now() + timeout : 0;
 
     while (input_fd >= 0 || output_fd >= 0 || errors_fd >= 0) {
@@ -285,16 +300,13 @@ int vp_spawn_collect_lines(const char *path, const char *const *argv, const char
     vp_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
     vp_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
     vp_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
-    posix_spawnattr_t attributes;
-    vp_spawnattr_init(&attributes);
+
     // Only the three descriptors above reach the child: vphoned holds the
     // VSOCK listener and every client connection.
-    vp_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
-
     pid_t child = -1;
-    int failure = vp_spawn(&child, path, &actions, &attributes, (char *const *)argv, environ);
+    int failure = pkgSpawn(&child, path, &actions, POSIX_SPAWN_CLOEXEC_DEFAULT,
+                           (char *const *)argv, environ);
     vp_spawn_file_actions_destroy(&actions);
-    vp_spawnattr_destroy(&attributes);
     close(in[0]);
     close(out[1]);
     close(err[1]);
@@ -452,15 +464,12 @@ char *vp_session_evaluate(const char *source, double timeout, int *status) {
     // The session keeps vphoned's stderr: a crash report from a script belongs
     // in the guest log, and its stdout carries nothing but the reply.
     vp_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDERR_FILENO);
-    posix_spawnattr_t attributes;
-    vp_spawnattr_init(&attributes);
-    vp_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
 
     char *arguments[] = {executable, "--session", "eval", NULL};
     pid_t child = -1;
-    int failure = vp_spawn(&child, executable, &actions, &attributes, arguments, environ);
+    int failure = pkgSpawn(&child, executable, &actions, POSIX_SPAWN_CLOEXEC_DEFAULT,
+                           arguments, environ);
     vp_spawn_file_actions_destroy(&actions);
-    vp_spawnattr_destroy(&attributes);
     close(in[0]);
     close(out[1]);
     if (failure != 0) {
@@ -472,16 +481,16 @@ char *vp_session_evaluate(const char *source, double timeout, int *status) {
 
     struct vp_buffer collected = {0};
     int pumped = vp_pump(in[1], source, out[0], &collected, -1, NULL, timeout);
-    if (pumped == ETIMEDOUT) {
+    if (pumped != 0) {
         // The group, so a program the script started dies with it rather
-        // than outliving the session as an orphan.
+        // than outliving the session as an orphan (and reap cannot hang).
         kill(child, SIGKILL);
         kill(-child, SIGKILL);
     }
     vp_reap(child, status);
-    if (pumped == ETIMEDOUT) {
+    if (pumped != 0) {
         free(collected.data);
-        errno = ETIMEDOUT;
+        errno = pumped;
         return NULL;
     }
     return vp_buffer_finish(&collected);
