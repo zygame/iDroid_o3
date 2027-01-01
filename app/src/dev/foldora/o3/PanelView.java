@@ -2127,6 +2127,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Whether battery saver is on now. */
     private boolean saverOnNow() {
+        if (Gpu.fast(getContext())) return false;
         PowerManager pm = getContext().getSystemService(PowerManager.class);
         return pm != null && pm.isPowerSaveMode();
     }
@@ -2226,8 +2227,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             int mode = best.getModeId();
             if (duo && renewChild) {
                 MainActivity owner = getContext() instanceof MainActivity ? (MainActivity) getContext() : null;
-                if (owner == null || !owner.canCheckRate() || !DuoDisplay.onUnfoldedScreen(owner)) return;
-                mode = DuoRecovery.windowMode(mode, true, DuoCadence.interactive(), true, Math.round(rate));
+                if (owner == null || !owner.canCheckRate()) return;
+                // Keep the cover's resolution-specific mode and renew both layer votes.
+                mode = DuoRecovery.windowMode(mode, true, DuoCadence.interactive(),
+                        DuoDisplay.onUnfoldedScreen(owner), Math.round(rate));
             }
             if (attrs.preferredDisplayModeId == mode && attrs.preferredRefreshRate == rate) return;
             if (duo) android.util.Log.i("iDroidDisplay", "Duo mode " + attrs.preferredDisplayModeId
@@ -2385,12 +2388,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         velocity = null;
     }
 
+    private long tapLiftNs;
+    private final Runnable checkWarmTap = () -> {
+        if (getContext() instanceof MainActivity && ((MainActivity) getContext()).canCheckRate())
+            DisplayLink.checkWarmTap(this, tapLiftNs);
+    };
+
     // Pace single-finger scrolling past touch slop. Drag pacing expires when the
     // finger stops moving. Never delay a new touch behind a previous fling.
     private void trackScroll(MotionEvent e) {
         if (mac || watch || !DisplayLink.LOADED || Build.VERSION.SDK_INT < 31) return;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (duo) removeCallbacks(checkWarmTap);
             if (velocity != null) velocity.recycle();
             DisplayLink.press(this, !saverOn && hasWindowFocus() ? requestedHz : 0);
             velocity = VelocityTracker.obtain();
@@ -2413,7 +2423,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     config.getScaledMinimumFlingVelocity());
             boolean isTap = !isFling && scroll.tap(e.getX(), e.getY(), e.getEventTime());
             DisplayLink.fling(this, isFling);
-            if (isTap && !saverOn && hasWindowFocus()) DisplayLink.tap(this);
+            if (isTap && !saverOn && hasWindowFocus()) {
+                // trackScroll runs before the guest receives UP.
+                if (duo && DuoCadence.interactive()) {
+                    tapLiftNs = timeOf(e);
+                    postDelayed(checkWarmTap, 200);
+                }
+                DisplayLink.tap(this);
+            }
             velocity.recycle();
             velocity = null;
         }
@@ -2524,7 +2541,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frames = DisplayLink.frames() + linkFrames;
         }
         if (DisplayLink.LOADED && duoRecovery.diagnose(now, frames)) DisplayLink.stallDump(frames);
-        if (!down || !duoRecovery.stalled(now, frames)) return;
+        long pending = DisplayLink.LOADED ? DisplayLink.pendingBegin() : 0;
+        if (!duoRecovery.retryPending(now, frames, pending)
+                && (!down || !duoRecovery.stalled(now, frames))) return;
         android.util.Log.w("iDroidDisplay", "Duo stalled frames=" + frames + " ms=" + System.nanoTime()/1000000
                 + (DisplayLink.LOADED ? DisplayLink.frameSummary() : ""));
         if (DisplayLink.LOADED) DisplayLink.stallDump(frames);

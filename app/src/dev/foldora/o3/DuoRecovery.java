@@ -38,7 +38,27 @@ final class DuoRecovery {
         return true;
     }
 
+    private long pending, pendingFrames, pendingSince, pendingLast, retried;
+
+    // Require repeated interaction on the same unfinished swap. Do not replay touches.
+    boolean retryPending(long now, long count, long begin) {
+        if (begin == 0 || count <= 0 || begin != pending || count != pendingFrames
+                || now < pendingLast || now - pendingLast > 4000) {
+            pending = begin;
+            pendingFrames = count;
+            pendingSince = now;
+        }
+        pendingLast = now;
+        if (begin == 0 || count <= 0 || begin == retried || now < cooldown
+                || now - pendingSince < 2000) return false;
+        retried = begin;
+        cooldown = now + 15000;
+        downs = 0;
+        return true;
+    }
+
     void reset() {
+        pending = retried = 0;
         samples = 0;
         downs = 0;
         cooldown = 0;
@@ -65,6 +85,21 @@ final class DuoRecovery {
     // fallback let the system choose a compatible mode for the inner panel.
     static int windowMode(int best, boolean retry, boolean interactive, boolean inner, int hz) {
         return retry && interactive && inner && hz >= 115 ? 0 : best;
+    }
+
+    // The panels have independent mode IDs. Retrying one must not suppress the
+    // other after a fold. Preserve the control boot's inner-only behavior.
+    static final class RateRetry {
+        private long innerAfter, coverAfter;
+
+        boolean allow(long now, boolean inner, boolean interactive, int request,
+                      float live, float ceiling, long min, long max) {
+            if ((!inner && !interactive) || now < (inner ? innerAfter : coverAfter)
+                    || !stableFallback(request, live, ceiling, min, max)) return false;
+            if (inner) innerAfter = now + 10_000;
+            else coverAfter = now + 10_000;
+            return true;
+        }
     }
 
     static boolean stableFallback(int request, float live, float ceiling, long min, long max) {

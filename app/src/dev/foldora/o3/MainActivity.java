@@ -143,7 +143,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPowerState() {
-        powerSave = powerManager != null && powerManager.isPowerSaveMode();
+        powerSave = !Gpu.fast(this) && powerManager != null && powerManager.isPowerSaveMode();
         thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
     }
 
@@ -199,6 +199,10 @@ public class MainActivity extends Activity {
                 ? mode.getAlternativeRefreshRates() : null;
         float modeHz = mode != null ? displayModeCeilingHz(mode.getRefreshRate(), altRates) : 0f;
         float liveHz = d.getRefreshRate();
+        // A successful high-rate probe may still have several seconds of cooldown
+        // left when the display falls back. Probe again at the next interaction.
+        if (duo && DuoCadence.interactive() && reportedHz >= 115 && liveHz < 65)
+            nextRateCheck = 0;
         reportedHz = liveHz;
         if (observedHz > liveHz && modeHz >= observedHz - 1 && !isDisplayRateCapped())
             liveHz = Math.min(modeHz, observedHz);
@@ -218,6 +222,10 @@ public class MainActivity extends Activity {
         lastRefreshModeHz = modeHz;
         lastRefreshLiveHz = liveHz;
         lastRefreshCapped = capped;
+        if (!unchanged && Gpu.o3())
+            android.util.Log.i("iDroidDisplay", "O3 fast=" + Gpu.fast(this) + " modeHz=" + modeHz
+                    + " panelHz=" + reportedHz + " effectiveHz=" + liveHz + " observedHz=" + observedHz
+                    + " thermal=" + thermalStatus + " capped=" + capped);
         DisplayLink.displayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
@@ -1533,7 +1541,8 @@ public class MainActivity extends Activity {
         a.runOnUiThread(a::applyPanelBrightness);
     }
 
-    private long nextRateCheck, nextInnerRenew;
+    private long nextRateCheck;
+    private final DuoRecovery.RateRetry rateRetry = new DuoRecovery.RateRetry();
     private int rateLogs;
     private final RateCheck rateCheck = new RateCheck();
 
@@ -1589,16 +1598,16 @@ public class MainActivity extends Activity {
             // faster cadence until Android or a new VSync sample confirms it.
             long now = android.os.SystemClock.uptimeMillis();
             boolean interactive = DuoCadence.interactive();
-            if (now >= nextInnerRenew && DuoRecovery.stableFallback(request, live, lastRefreshModeHz,
-                    shortest, longest) && canCheckRate() && DuoDisplay.onUnfoldedScreen(MainActivity.this)) {
-                nextInnerRenew = now + 10_000;
+            boolean inner = DuoDisplay.onUnfoldedScreen(MainActivity.this);
+            if (canCheckRate() && rateRetry.allow(now, inner, interactive, request, live,
+                    lastRefreshModeHz, shortest, longest)) {
                 panel.retryDuoRate(request);
                 if (interactive) {
                     panel.removeCallbacks(verifyDuoRate);
                     panel.postDelayed(verifyDuoRate, 500);
                 }
                 DuoCadence.noteRenewal();
-                android.util.Log.i("iDroidDisplay", "Duo inner retry at 60 Hz");
+                android.util.Log.i("iDroidDisplay", "Duo retry at 60 Hz inner=" + inner);
             }
             nextRateCheck = now + DuoRecovery.interactionDelay(request, lastRefreshLiveHz, interactive);
         }
@@ -1955,7 +1964,7 @@ public class MainActivity extends Activity {
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
-            powerSave = powerManager != null && powerManager.isPowerSaveMode();
+            powerSave = !Gpu.fast(MainActivity.this) && powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
         }
     };

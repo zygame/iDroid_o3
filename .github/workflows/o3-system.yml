@@ -1,0 +1,120 @@
+name: O3 System 1536
+on:
+  push:
+    branches: [perf/o3-g2-r12]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: SDK
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;29.0.14206865"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v6
+        id: runtime
+        with:
+          path: build/gpu/dist
+          key: o3-system-v1-${{ hashFiles('gpu/sources.lock','gpu/patches/metal2vulkan/**','gpu/patches/reims-vgpu/**','scripts/build-gpu.sh','gpu/env.sh') }}
+      - name: Build Metal runtime
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android)
+          scripts/build-gpu.sh lib
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+      - uses: actions/cache/save@v6
+        if: steps.runtime.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.runtime.outputs.cache-primary-key }}
+      - name: Build Android UI and GPU host
+        run: |
+          python3 -m unittest discover -s tests/host -p test_duo_recovery.py
+          python3 tests/host/test_display_retouch.py
+          g++ -std=gnu++20 -O2 -pthread tests/host/memwarmtest.cpp -o /tmp/memwarmtest
+          /tmp/memwarmtest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tests/host/swapschedtest.cpp -o /tmp/swapschedtest
+          /tmp/swapschedtest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tests/host/surfaceidlepolicytest.cpp -o /tmp/surfaceidlepolicytest
+          /tmp/surfaceidlepolicytest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/gpuperftest.cpp -o /tmp/gpuperftest
+          /tmp/gpuperftest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/framehinttest.cpp -o /tmp/framehinttest
+          /tmp/framehinttest
+          python3 -m unittest discover -s tests/host -p test_gpu_block_return.py
+          python3 -m unittest discover -s tests/host -p test_gpu_surface_release.py
+          python3 -m unittest discover -s tests/host -p test_gpu_surface_retire.py
+          scripts/build-gpu.sh host
+          O3_SHELL_ONLY=1 VERSION_CODE=1536 VERSION_NAME=0.13.0-1536-system-g2-r12 scripts/build-apk.sh
+          strip="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -O2 -Wall -Wextra -shared -fPIC -o build/apk/libidroidpanel.so app/jni/display.c app/jni/video.c -landroid -lnativewindow -llog -ldl
+          grep -aFq 'Java_dev_foldora_o3_DisplayLink_checkWarmTapNative' build/apk/libidroidpanel.so
+          "$strip" -o build/apk/libgpuhost.so build/gpu/host/bin/gpu-host
+          "$strip" -o build/apk/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
+          "$strip" -o build/apk/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+      - name: GPU driver selection and guest failure diagnostics
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -d build/panel-tests tests/android/stubs/android/util/Log.java
+          for test in GpuDriver ExitArchive; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.foldora.o3.${test}Test"
+          done
+
+      - name: Verify and reuse 1536 payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/zygame/iDroid_o3/actions/artifacts/18254584876/zip > original.zip
+          echo '565659991848f2c04f5dc9dea5aee24dde17003a51f44c5a2cf9de0f6e327655  original.zip' | sha256sum -c -
+          unzip -p original.zip '*.apk' > original.apk
+          python3 scripts/o3-system-pack.py "$GITHUB_SHA"
+      - name: Sign and check
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          set -eu
+          cd build/apk
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools"|sort -V|tail -1)"
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/test.ks"
+          "$BT/zipalign" -P 16 4 base.apk aligned.apk
+          mkdir out
+          apk=out/iDroid-1536-System.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/test.ks" --ks-pass pass:android --key-pass pass:android --out "$apk" aligned.apk
+          grep -aFq "O3 R3 single_form_requests=" libreims_vgpu.so
+          grep -aFq "O3 R3 hot_translations=" libreims_vgpu.so
+          "$BT/apksigner" verify --print-certs "$apk" > signed.txt
+          "$BT/apksigner" verify --print-certs ../../original.apk > original.txt
+          diff <(grep 'certificate SHA-256' original.txt) <(grep 'certificate SHA-256' signed.txt)
+          (cd out && sha256sum *.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: O3-1536-System
+          path: |
+            build/apk/out/*.apk
+            build/apk/out/SHA256SUMS
+      # Short-lived transport for clients with a 32 MiB attachment limit.
+      - run: split -n 2 build/apk/out/iDroid-1536-System.apk chunk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: system-part-a
+          retention-days: 1
+          compression-level: 0
+          path: |
+            chunkaa
+            build/apk/out/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: system-part-b
+          retention-days: 1
+          compression-level: 0
+          path: chunkab

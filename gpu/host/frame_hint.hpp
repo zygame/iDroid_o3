@@ -170,7 +170,8 @@ class FrameHint {
         strncmp(comm, "rvg-surfaces-", 13) == 0 || matches_indexed(comm, "rvg-views-", 10) ||
         strncmp(comm, "rvg-into-pages-", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
         strncmp(comm, "reims-vgpu.page", 15) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
-        strncmp(comm, "mali-event-hand", 15) == 0 || matches_indexed(comm, "gpu-client-", 11))
+        strncmp(comm, "mali-event-hand", 15) == 0 || strncmp(comm, "m2v-blocks", 10) == 0 ||
+        strncmp(comm, "m2v-reaper", 10) == 0 || matches_indexed(comm, "gpu-client-", 11))
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -315,7 +316,7 @@ class FrameHint {
     if (unsupported_ || threads_at_ < 0 || (!session_ && !guest_session_) || (kind != 1 && kind != 2))
       return;
     const int64_t now = seams_.now();
-    const int64_t cooldown = (kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs;
+    const int64_t cooldown = ((kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs) / (fast_ ? 2 : 1);
     int64_t& last = (kind == 1) ? last_press_boost_at_ : last_tap_boost_at_;
     if (last >= 0 && now >= last && now - last < cooldown) return;
     last = now;
@@ -347,7 +348,8 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
-    const int64_t effective_target = (period_ns * 3) / 4;
+    // Reserve 40% for composition and scheduling in the O3 foreground profile.
+    const int64_t effective_target = (period_ns * 3) / (fast_ ? 5 : 4);
     // Record the panel-derived target before session creation so APerformanceHint_createSession
     // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
     // on Android PowerHAL implementations that anchor session target on create.
@@ -514,6 +516,7 @@ class FrameHint {
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
+  const bool fast_ = getenv("O3_FAST") != nullptr;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr int64_t kLaunchBoostCooldownNs = 100000000;
@@ -607,9 +610,9 @@ class FrameHint {
   // `reims-vgpu.rt-handed-on`), the parallel page-copy pool (`reims-vgpu.page`, truncated from
   // `reims-vgpu.page-copy.*`), the `AImageReader` output listener (`ImageReader-*`), and the
   // Mali CSF event handler (`mali-event-hand`, spawned internally by `libGLES_mali.so` during
-  // `vkCreateDevice`) form their own tier below core frame threads so early TIDs cannot evict
-  // them on capped devices; the rest of the library's `rvg-*` / `reims-vgpu*` threads are
-  // background workers.
+  // `vkCreateDevice`), and the memory block/reaper workers (`m2v-blocks`, `m2v-reaper`) form
+  // their own tier below core frame threads so early TIDs cannot evict them on capped devices;
+  // the rest of the library's `rvg-*` / `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;

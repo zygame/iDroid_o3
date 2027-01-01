@@ -112,7 +112,9 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "surface_idle_policy.hpp"
 #include "surface_writes.hpp"
+#include "swap_sched.hpp"
 #include "queue_waiters.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
@@ -349,12 +351,25 @@ bool peer_gone(int fd) {
 }
 
 struct Queue {
+  struct CbMark {
+    uint64_t seqno = 0;
+    uint64_t commit_ns = 0;
+    uint8_t source = 0;  // 1 = submit-ring publish/doorbell, 2 = CB_SUBMITTED fallback
+  };
+  static constexpr size_t kCbMarks = 64;
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // every command buffer up to this one is complete
   std::set<uint64_t> ahead;    // those past it that finished alone: a failure can come ahead of
                                // earlier buffers that still run, and says nothing of them
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
+  uint64_t trace_submit_seen = 0;
+  std::array<CbMark, kCbMarks> cb_marks{};
+  void record_cb_commit(uint64_t seqno, uint64_t now_ns, uint8_t source) {
+    auto& slot = cb_marks[seqno & (kCbMarks - 1)];
+    if (slot.seqno == seqno && slot.commit_ns != 0 && slot.source == 1 && source != 1) return;
+    slot = {seqno, now_ns, source};
+  }
 };
 
 // A surface's block in place: the region block that names its pages, and who holds it.
@@ -409,6 +424,7 @@ struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
+  bool is_backboard = false;
   int connections = 0;
   int calls = 0;  // in flight
   std::atomic<bool> closed{false};  // its close has begun: no call starts
@@ -706,6 +722,7 @@ class Host {
   void serve(int fd) {
     bool display = false;
     SwapTimes swaps;
+    SwapSchedTracker swap_sched;
     Client* client = nullptr;
     auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
@@ -862,6 +879,7 @@ class Host {
           if (result == gpulink::SwapResult::Panel && unwaited) result = gpulink::SwapResult::WaitFailed;
           rp.out[0] = static_cast<uint64_t>(result);
           cd_trace("gpuDone", swap_id, rp.out[0], rq.in[6], rq.in[7]);
+          if (cd_page && swap_id) swap_sched.note_swap(cd_page, static_cast<uint32_t>(swap_id));
           // Read -v's end before any log write and finish the frame trace before the -v
           // summary, so neither log's formatting is charged to a release interval.
           const double end = g_verbose && result == gpulink::SwapResult::Released ? trace_now_ms() : 0;
@@ -1243,6 +1261,7 @@ class Host {
     uint32_t seed_order;
     std::condition_variable changed;
     std::vector<uint8_t> reply;
+    uint64_t release_ack_ns = 0;
     bool done = false;
   };
 
@@ -1416,10 +1435,12 @@ class Host {
                   continue;
                 }
                 if (it->second.type == msg.type) {
+                  const bool release = it->second.sent_type == RGFX_CMD_BLOCK_RELEASE;
+                  if (release && cd_page) it->second.release_ack_ns = cd_clock_ns();
                   it->second.reply = std::move(msg.bytes);
                   it->second.done = true;
                   it->second.changed.notify_one();
-                  if (it->second.sent_type == RGFX_CMD_BLOCK_RELEASE) returns_changed_.notify_one();
+                  if (release) returns_changed_.notify_one();
                 }
                 continue;
               }
@@ -1617,7 +1638,7 @@ class Host {
 
   // post_lock_ held. Even a deferred release publishes its record before the guest returns.
   uint64_t submit_control(ControlMessage message, uint32_t reply_type, bool is_seed = false,
-                          uint32_t seed_order = 0) {
+                          uint32_t seed_order = 0, uint64_t* published_ns = nullptr) {
     const uint64_t seqno = ++seqno_;
     const uint64_t pad = wait_ring0_room(message.size);
     const uint32_t type = write_ring0_record(message, seqno, pad);
@@ -1625,19 +1646,21 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       waiters_.try_emplace(seqno, reply_type, type, is_seed, seed_order);
     }
+    if (published_ns) *published_ns = cd_clock_ns();
     publish_ring0();
     return seqno;
   }
 
   template <typename Gone>
   int32_t await_control(uint64_t seqno, std::vector<uint8_t>* reply, const std::atomic<bool>* closed,
-                        Gone gone) {
+                        Gone gone, uint64_t* release_ack_ns = nullptr) {
     std::unique_lock<std::mutex> hold(lock_);
     // Only this caller erases its stable node, after the final wait.
     auto it = waiters_.find(seqno);
     Waiter& waiter = it->second;
     const bool answered = wait_for_control_reply(hold, waiter.changed, waiter.done, closed, gone);
     if (answered && reply) *reply = std::move(waiter.reply);
+    if (answered && release_ack_ns) *release_ack_ns = waiter.release_ack_ns;
     waiters_.erase(it);
     return answered ? kIOReturnSuccess : kIOReturnAborted;
   }
@@ -1848,6 +1871,10 @@ class Host {
   Client* new_client(int peer) {
     auto c = std::make_unique<Client>();
     c->name = peer_name(peer);
+    constexpr const char kBackboard[] = " backboardd";
+    constexpr size_t kBackboardLen = sizeof(kBackboard) - 1;
+    c->is_backboard = c->name.size() >= kBackboardLen &&
+                      c->name.compare(c->name.size() - kBackboardLen, kBackboardLen, kBackboard) == 0;
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -1980,10 +2007,15 @@ class Host {
     Client* owner;
     uint64_t seqno, offset, bytes;
     int dmabuf_fd = -1;
+    uint64_t published_ns = 0;
   };
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
-  static constexpr size_t kReturnSlots = 8;
+  static constexpr size_t kRegularReturnSlots = 8;
+  static constexpr size_t kReturnSlots = kRegularReturnSlots + 2;
+  static constexpr uint64_t kO3DeferredBlock = 64ull << 20;
+  static constexpr uint64_t kO3DeferredBytes = 128ull << 20;
+  static constexpr uint64_t kO3FreeSpanReserve = 128ull << 20;
   static constexpr size_t kMaxSurfaceReturns = 32;
 
   struct PendingSurfaceBlock {
@@ -1996,21 +2028,35 @@ class Host {
   // than the budget for waiting on unrelated releases. Use the last free span
   // as a cheap sufficient test, leaving room for a full batch and alignment.
   // The offset's low bit is at least as large as the original alignment.
-  bool room_to_defer(uint64_t offset) const {
-    if (free_.empty() || !offset) return false;
-    const uint64_t align = offset & -offset;
-    const uint64_t spare = free_.rbegin()->second;
-    return spare >= align - 1 && spare - (align - 1) >= returns_.size() * kDeferredBlock;
+  bool room_to_defer(const BlockReturn& block) const {
+    if (returns_count_ == kReturnSlots || free_.empty() || !block.offset) return false;
+    const uint64_t align = block.offset & -block.offset;
+    if (block.bytes <= kDeferredBlock && returns_count_ < kRegularReturnSlots) {
+      const uint64_t spare = free_.rbegin()->second;
+      return spare >= align - 1 && spare - (align - 1) >= kRegularReturnSlots * kDeferredBlock;
+    }
+    // Expand the existing deferred path for O3 Duo compositor blocks. Keep
+    // enough contiguous region space for new work while these blocks are held.
+    // Only the compositor can use the additional slots when the queue backs up.
+    if (!block.owner->is_backboard || !cd_page || !getenv("O3_MEASURE") || cd_read(&cd_page->tight) ||
+        block.bytes > kO3DeferredBlock ||
+        (block.bytes > kDeferredBlock && block.bytes > kO3DeferredBytes - large_returns_bytes_))
+      return false;
+    return std::any_of(free_.rbegin(), free_.rend(), [align](const auto& span) {
+      const uint64_t padding = -span.first & (align - 1);
+      return span.second >= kO3FreeSpanReserve + padding;
+    });
   }
 
-  void finish_return(const BlockReturn& block) {
+  void finish_return(const BlockReturn& block, bool deferred = false) {
     const uint64_t start = cd_page ? cd_clock_ns() : 0;
     std::vector<uint8_t> reply;
+    uint64_t reply_ns = 0;
     bool asked = false;
     await_control(block.seqno, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a block's release waits", block.offset);
       return false;
-    });
+    }, start ? &reply_ns : nullptr);
     const uint64_t ack = start ? cd_clock_ns() : 0;
     const auto status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
@@ -2028,6 +2074,10 @@ class Host {
       cd_trace("freeDone", block.seqno, block.offset, status, done - start);
       if (done - start >= 50000000ULL)
         cd_panel("freeWait", block.seqno, block.offset, ack - start, done - ack);
+      if (block.published_ns && reply_ns >= block.published_ns && ack >= reply_ns &&
+          done - block.published_ns >= 50000000ULL)
+        cd_panel(deferred ? "freeAckQ" : "freeAckS", block.seqno, block.bytes,
+                 reply_ns - block.published_ns, ack - reply_ns);
     }
   }
 
@@ -2037,7 +2087,8 @@ class Host {
     BlockReturn block{&c, 0, release.offset, release.size, dmabuf_fd};
     {
       std::lock_guard<std::mutex> posting(post_lock_);
-      block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+      block.seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE, false, 0,
+                                   start ? &block.published_ns : nullptr);
     }
     if (start) {
       const uint64_t elapsed = cd_clock_ns() - start;
@@ -2045,14 +2096,18 @@ class Host {
       if (elapsed >= 50000000ULL) cd_panel("freePost", block.seqno, block.offset, block.bytes, elapsed);
     }
     // Never hold the producer lock while taking the allocator lock or waiting.
-    if (surfaces_in_place_ && !had_queue && block.bytes <= kDeferredBlock) {
+    if (surfaces_in_place_ && !had_queue &&
+        (block.bytes <= kDeferredBlock || (c.is_backboard && block.bytes <= kO3DeferredBlock))) {
       std::lock_guard<std::mutex> blocks(blocks_lock_);
-      if (room_to_defer(block.offset)) {
+      if (room_to_defer(block)) {
         std::lock_guard<std::mutex> hold(lock_);
-        if (!c.closed && returns_count_ < returns_.size()) {
+        if (!c.closed) {
           ++c.calls;  // Pin this context through the reply, including across detach().
           returns_[returns_count_] = block;
           ++returns_count_;
+          if (block.bytes > kDeferredBlock) large_returns_bytes_ += block.bytes;
+          if (block.bytes > kDeferredBlock || returns_count_ > kRegularReturnSlots)
+            cd_trace("freeQ", block.seqno, block.offset, block.bytes, large_returns_bytes_);
           returns_changed_.notify_one();
           return;
         }
@@ -2074,6 +2129,7 @@ class Host {
   // must never overtake an answered release while a context is closing.
   void pop_return(size_t i) {
     Client& owner = *returns_[i].owner;
+    if (returns_[i].bytes > kDeferredBlock) large_returns_bytes_ -= returns_[i].bytes;
     std::move(returns_.begin() + i + 1, returns_.begin() + returns_count_, returns_.begin() + i);
     --returns_count_;
     blocks_changed_.notify_all();  // A refused reply also changes which spans can become free.
@@ -2098,7 +2154,7 @@ class Host {
       }
       const BlockReturn block = returns_[i];
       hold.unlock();
-      finish_return(block);
+      finish_return(block, true);
       // Publish removal under the allocator's wait mutex too.
       std::lock_guard<std::mutex> blocks(blocks_lock_);
       hold.lock();
@@ -2296,7 +2352,24 @@ class Host {
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const uint64_t cd_start = (cd_page && rq.selector != kRgfxAccelMethodWaitCompletions) ? record_now_ns() : 0;
     int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd, close_pass_fd);
+    if (cd_start) {
+      const uint64_t cd_end = record_now_ns();
+      if (cd_end >= cd_start && cd_end - cd_start >= 10000000ULL) {
+        uint32_t sub_type = 0;
+        if (rq.selector == kRgfxAccelMethodSubmit && rq.struct_in_size >= sizeof(uint32_t)) {
+          memcpy(&sub_type, struct_in, sizeof sub_type);
+        }
+        const uint64_t key =
+            (uint64_t{c.is_backboard ? 1u : 0u} << 63) | (uint64_t{rq.op} << 32) | rq.selector;
+        const uint64_t dt = cd_end - cd_start;
+        cd_trace("gpuRpc", key, sub_type, dt, static_cast<uint32_t>(r));
+        if (dt >= 40000000ULL) {
+          cd_panel("gpuRpc", key, sub_type, dt, static_cast<uint32_t>(r));
+        }
+      }
+    }
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -2639,6 +2712,7 @@ class Host {
           Queue q;
           q.create = open;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
+          q.trace_submit_seen = load64(region_ + open.submit_offset + kProducer);
           c.queues.push_back(q);
         }
         std::vector<uint8_t> reply;
@@ -2992,6 +3066,7 @@ class Host {
             if (it != c.queues.end() && it->create.submit_offset <= UINT32_MAX) {
               Ring ring = {region_ + it->create.submit_offset};
               kept = true;
+              if (cd_page) scan_submit_seqnos_locked(*it, in[1], record_now_ns());
               rings = rgfxQueuePublish(ring, static_cast<uint32_t>(it->create.submit_offset), in[1], in[2], &word);
             }
           }
@@ -3009,6 +3084,16 @@ class Host {
         if (n_in != 1 || in[0] > UINT32_MAX) return kIOReturnBadArgument;
         // A queue's ring, never the control ring, which is this process's alone.
         if (in[0] == RGFX_CONTROL_RING_ID) return kIOReturnBadArgument;
+        if (cd_page) {
+          const uint64_t now_ns = record_now_ns();
+          std::lock_guard<std::mutex> hold(lock_);
+          for (Queue& q : c.queues) {
+            if (q.create.submit_offset == in[0]) {
+              scan_submit_seqnos_locked(q, load64(region_ + q.create.submit_offset + kProducer), now_ns);
+              break;
+            }
+          }
+        }
         if (g_trace) say("bell %s: %llu at %.2f", c.name.c_str(), (unsigned long long)in[0], trace_now_ms());
         write_reg(RGFX_REG_DOORBELL, static_cast<uint32_t>(in[0]));
         return kIOReturnSuccess;
@@ -3475,6 +3560,33 @@ class Host {
   }
   static constexpr size_t kAheadMost = 1024;  // (a queue whose every buffer fails)
 
+  void scan_submit_seqnos_locked(Queue& q, uint64_t producer, uint64_t now_ns) {
+    volatile uint8_t* ring = region_ + q.create.submit_offset;
+    const uint64_t data = q.create.submit_data_size;
+    if (!data || producer < q.trace_submit_seen || producer - q.trace_submit_seen > data) {
+      q.trace_submit_seen = producer;
+      return;
+    }
+    uint64_t at = q.trace_submit_seen;
+    for (int steps = 0; steps < 64 && at + 8 <= producer; ++steps) {
+      const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
+      uint32_t words[2];
+      memcpy(words, entry, sizeof words);
+      if (words[1] < 8 || (words[1] & 7u) != 0 || words[1] > data - (at % data) ||
+          words[1] > producer - at)
+        break;
+      if ((words[0] == RGFX_CMD_COMMAND_BUFFER ||
+           words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION) &&
+          words[1] >= sizeof(RgfxMsgHeader)) {
+        RgfxMsgHeader mh{};
+        memcpy(&mh, entry, sizeof mh);
+        q.record_cb_commit(mh.seqno, now_ns, 1);
+      }
+      at += words[1];
+    }
+    q.trace_submit_seen = producer;
+  }
+
   // The highest of the buffers whose completion is new, 0 where none is.
   uint64_t note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
                           std::vector<std::string>* deferred_logs) {
@@ -3493,7 +3605,30 @@ class Host {
             words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" :
             words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms()));
       }
-      if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
+      if (cd_page && words[0] == RGFX_EVT_CB_SUBMITTED && words[1] >= sizeof(RgfxMsgHeader)) {
+        RgfxMsgHeader h;
+        memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
+        q.record_cb_commit(h.seqno, record_now_ns(), 2);
+      } else if (cd_page && words[0] == RGFX_EVT_CB_SCHEDULED && words[1] >= sizeof(RgfxMsgHeader)) {
+        RgfxMsgHeader h;
+        memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
+        const auto& slot = q.cb_marks[h.seqno & (Queue::kCbMarks - 1)];
+        if (slot.seqno == h.seqno && slot.commit_ns) {
+          const uint64_t now_ns = record_now_ns();
+          if (now_ns >= slot.commit_ns) {
+            const uint64_t sched_dt = now_ns - slot.commit_ns;
+            if (sched_dt >= 20000000ULL) {
+              const uint64_t cid = (uint64_t{c.is_backboard ? 1u : 0u} << 63) |
+                                   (uint64_t{slot.source == 1 ? 1u : 0u} << 62) |
+                                   (c.id & ((1ull << 62) - 1));
+              cd_trace("cbSched", cid, h.seqno, sched_dt, static_cast<uint32_t>(q.create.obj_id));
+              if (sched_dt >= 40000000ULL) {
+                cd_panel("cbSched", cid, h.seqno, sched_dt, static_cast<uint32_t>(q.create.obj_id));
+              }
+            }
+          }
+        }
+      } else if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
         uint32_t status = 0;
@@ -3501,9 +3636,40 @@ class Host {
           memcpy(&status, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data) +
                               offsetof(RgfxCbComplete, status), sizeof status);
         if (finished(q, status == RGFX_CB_OK ? h.seqno : 0, h.seqno)) moved = std::max(moved, h.seqno);
-        RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        RgfxCbComplete done{};
+        const bool have_done = (g_verbose || cd_page) && words[1] >= sizeof done;
+        if (have_done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+        }
+        if (cd_page && have_done && done.gpu_end_ns > done.gpu_start_ns) {
+          const uint64_t gpu_dt = done.gpu_end_ns - done.gpu_start_ns;
+          if (gpu_dt >= 20000000ULL) {
+            const uint64_t cid = (uint64_t{c.is_backboard ? 1u : 0u} << 63) | c.id;
+            cd_trace("cbSlow", cid, h.seqno, gpu_dt, done.status);
+            if (gpu_dt >= 50000000ULL) {
+              cd_panel("cbSlow", cid, h.seqno, gpu_dt, done.status);
+            }
+          }
+        }
+        if (cd_page && have_done) {
+          const auto& slot = q.cb_marks[h.seqno & (Queue::kCbMarks - 1)];
+          if (slot.seqno == h.seqno && slot.commit_ns) {
+            const uint64_t now_ns = record_now_ns();
+            const uint64_t wall_dt = now_ns >= slot.commit_ns ? now_ns - slot.commit_ns : 0;
+            const uint64_t pre_gpu_dt =
+                done.gpu_start_ns > slot.commit_ns ? done.gpu_start_ns - slot.commit_ns : 0;
+            if (wall_dt >= 30000000ULL || pre_gpu_dt >= 20000000ULL) {
+              const uint64_t cid = (uint64_t{c.is_backboard ? 1u : 0u} << 63) |
+                                   (uint64_t{slot.source == 1 ? 1u : 0u} << 62) |
+                                   (c.id & ((1ull << 62) - 1));
+              cd_trace("cbWall", cid, h.seqno, wall_dt, pre_gpu_dt);
+              if (wall_dt >= 50000000ULL || pre_gpu_dt >= 40000000ULL) {
+                cd_panel("cbWall", cid, h.seqno, wall_dt, pre_gpu_dt);
+              }
+            }
+          }
+        }
+        if (g_verbose && have_done) {
           note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
           if (g_trace) {
@@ -3891,6 +4057,7 @@ class Host {
         if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) targets.add(w);
     }
     if (targets.empty()) return true;
+    const uint64_t cd_start = cd_page ? record_now_ns() : 0;
     std::unique_lock<std::mutex> queues(lock_);
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(500);
@@ -3905,6 +4072,17 @@ class Host {
         // Completion can beat detach and the periodic peer check. Honor the
         // dispatch's watched peer before posting a view for a blocked reader.
         queues.unlock();
+        if (cd_start) {
+          const uint64_t cd_end = record_now_ns();
+          if (cd_end >= cd_start && cd_end - cd_start >= 5000000ULL) {
+            const uint64_t dt = cd_end - cd_start;
+            const uint64_t cid = (uint64_t{c.is_backboard ? 1u : 0u} << 63) | c.id;
+            cd_trace("surfWait", surface, cid, dt, pending ? 1ULL : 0ULL);
+            if (dt >= 30000000ULL) {
+              cd_panel("surfWait", surface, cid, dt, pending ? 1ULL : 0ULL);
+            }
+          }
+        }
         return !gone();
       }
       queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_check), c.id);
@@ -3933,6 +4111,28 @@ class Host {
         ram_offset > ram_size_ || length > ram_size_ - ram_offset)
       return kIOReturnUnsupported;
     const bool with_layout = struct_in_size >= sizeof(RgfxSurfacePagesLayout);
+    const uint64_t cd_start = cd_page ? record_now_ns() : 0;
+    uint64_t sb_flags = c.is_backboard ? (1ull << 4) : 0;
+    uint64_t sb_rpc_ns = 0;
+    struct SbTraceGuard {
+      uint64_t start;
+      uint32_t surf;
+      uint64_t* flags;
+      uint64_t* rpc_ns;
+      ~SbTraceGuard() {
+        if (!start) return;
+        const uint64_t end = record_now_ns();
+        if (end < start) return;
+        const uint64_t total = end - start;
+        if (total >= 10000000ULL) {
+          const uint64_t wait_ns = total > *rpc_ns ? total - *rpc_ns : 0;
+          cd_trace("sbSlow", surf, *flags, wait_ns, *rpc_ns);
+          if (total >= 30000000ULL) {
+            cd_panel("sbSlow", surf, *flags, wait_ns, *rpc_ns);
+          }
+        }
+      }
+    } sb_guard{cd_start, surface, &sb_flags, &sb_rpc_ns};
     std::unique_lock<std::mutex> hold(surface_lock_);
     uint64_t offset = 0;
     BlockDeadline deadline{};
@@ -3953,12 +4153,14 @@ class Host {
           evict = collect_idle_evictions_locked(0, 0, std::chrono::steady_clock::now(), false);
         hold.unlock();
         if (!evict.empty()) {
+          sb_flags |= (1ull << 1);
           blocks.unlock();
           enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/true);
           if (gone()) return kIOReturnAborted;
           hold.lock();
           continue;
         }
+        sb_flags |= (1ull << 2);
         if (!wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, kPage)) return kIOReturnNoResources;
         blocks.unlock();
         if (gone()) return kIOReturnAborted;
@@ -3967,6 +4169,7 @@ class Host {
       }
       SurfaceBlock& b = it->second;
       if (b.making || b.releasing) {
+        sb_flags |= (1ull << 0);
         ++surface_retire_waiters_;
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
         --surface_retire_waiters_;
@@ -3977,6 +4180,7 @@ class Host {
         if (b.idle && b.holds.empty()) {
           // Evict the cached idle block with normal writeback (never mark unheld without
           // explicit kSurfacePoll/kSurfaceGone confirmation from ikernel), then retry.
+          sb_flags |= (1ull << 1);
           clear_idle_locked(b);
           b.releasing = true;
           SurfaceReturn item{nullptr, b.last_context, b.surface, b.offset, 0};
@@ -3988,6 +4192,7 @@ class Host {
         return kIOReturnBadArgument;
       }
       if (b.idle) {
+        sb_flags |= (1ull << 5);
         clear_idle_locked(b);
         ++surface_idle_hits_;
       }
@@ -4040,7 +4245,13 @@ class Host {
     auto bytes = bytes_of(message);
     if (!with_layout) bytes.size = RGFX_SURFACE_PAGES_LAYOUT_OFFSET;
     std::vector<uint8_t> reply;
+    sb_flags |= (1ull << 3);
+    const uint64_t rpc_t0 = cd_start ? record_now_ns() : 0;
     const int32_t r = post(bytes, RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+    if (rpc_t0) {
+      const uint64_t rpc_t1 = record_now_ns();
+      if (rpc_t1 >= rpc_t0) sb_rpc_ns = rpc_t1 - rpc_t0;
+    }
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       {
@@ -4229,11 +4440,13 @@ class Host {
     };
     std::vector<Candidate> keep_pres, keep_other;
     uint64_t pres_bytes = 0, other_bytes = 0;
-    const size_t max_other_blocks = max_presented_blocks ? kMaxIdleOtherBlocks : 0;
-    const uint64_t max_other_bytes = max_presented_bytes ? kMaxIdleOtherBytes : 0;
+    uint64_t max_pres_len = 0, max_other_len = 0;
+    const bool tight = cd_page && cd_read(&cd_page->tight);
+    const auto pres_ttl = surface_idle::presented_ttl(kIdlePolicy, tight);
+    const auto oth_ttl = surface_idle::other_ttl(kIdlePolicy, tight);
     for (auto& [id, b] : surfaces_) {
       if (!b.idle || b.making || b.releasing) continue;
-      const auto ttl = b.presented ? kIdlePresentedTtl : kIdleOtherTtl;
+      const auto ttl = b.presented ? pres_ttl : oth_ttl;
       if (b.unheld || (expire_ttl && now >= b.idle_since && (now - b.idle_since) >= ttl)) {
         clear_idle_locked(b);
         b.releasing = true;
@@ -4241,15 +4454,19 @@ class Host {
       } else if (b.presented) {
         keep_pres.push_back({&b, b.idle_since});
         pres_bytes += b.length;
+        max_pres_len = std::max(max_pres_len, b.length);
       } else {
         keep_other.push_back({&b, b.idle_since});
         other_bytes += b.length;
+        max_other_len = std::max(max_other_len, b.length);
       }
     }
+    const auto limits = surface_idle::compute_limits(
+        kIdlePolicy, max_presented_blocks, max_presented_bytes, max_pres_len, max_other_len, tight);
     auto trim = [&](std::vector<Candidate>& keep, uint64_t bytes, size_t max_blocks, uint64_t max_bytes,
-                    bool tight = false) {
-      const size_t blocks = tight ? max_blocks / 2 : max_blocks;
-      const uint64_t limit = tight ? max_bytes / 2 : max_bytes;
+                    bool tight_trim = false) {
+      const size_t blocks = tight_trim ? max_blocks / 2 : max_blocks;
+      const uint64_t limit = tight_trim ? max_bytes / 2 : max_bytes;
       if (keep.size() <= blocks && bytes <= limit) return;
       std::sort(keep.begin(), keep.end(), [](const Candidate& a, const Candidate& b) {
         return a.since < b.since;
@@ -4257,7 +4474,7 @@ class Host {
       size_t remain = keep.size();
       for (const auto& cand : keep) {
         if (remain <= blocks && bytes <= limit) break;
-        if (tight && remain <= max_blocks && bytes <= max_bytes) cd_add(&cd_page->trims, 1);
+        if (tight_trim && remain <= max_blocks && bytes <= max_bytes) cd_add(&cd_page->trims, 1);
         SurfaceBlock& b = *cand.b;
         clear_idle_locked(b);
         b.releasing = true;
@@ -4266,9 +4483,9 @@ class Host {
         bytes -= b.length;
       }
     };
-    trim(keep_pres, pres_bytes, max_presented_blocks, max_presented_bytes);
+    trim(keep_pres, pres_bytes, limits.presented_blocks, limits.presented_bytes);
     // Keep the presented tier warm. Only the idle, never-presented tier shrinks.
-    trim(keep_other, other_bytes, max_other_blocks, max_other_bytes, cd_page && cd_read(&cd_page->tight));
+    trim(keep_other, other_bytes, limits.other_blocks, limits.other_bytes, tight);
     return out;
   }
 
@@ -4341,7 +4558,10 @@ class Host {
         std::unique_lock<std::mutex> hold(lock_);
         if (surface_returns_.empty() && !idle_evict_pending_.load(std::memory_order_acquire)) {
           if (idle_short_surfaces_.load(std::memory_order_acquire) > 0) {
-            surface_returns_changed_.wait_for(hold, std::chrono::milliseconds(25), [&] {
+            const auto short_wait =
+                (cd_page && cd_read(&cd_page->tight)) ? std::chrono::milliseconds(25)
+                                                      : std::chrono::milliseconds(50);
+            surface_returns_changed_.wait_for(hold, short_wait, [&] {
               return !surface_returns_.empty() ||
                      idle_evict_pending_.load(std::memory_order_acquire);
             });
@@ -4429,11 +4649,24 @@ class Host {
     std::vector<uint8_t> reply;
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
+    const uint64_t cd_start = cd_page ? cd_clock_ns() : 0;
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
     const uint32_t status = status_of(reply);
+    if (cd_start) {
+      const uint64_t cd_end = cd_clock_ns();
+      if (cd_end >= cd_start) {
+        const uint64_t dt_ns = cd_end - cd_start;
+        if (dt_ns >= 15000000ULL) {
+          cd_trace("sbRel", surface, unheld ? 1ULL : 0ULL, dt_ns, status);
+          if (dt_ns >= 40000000ULL) {
+            cd_panel("sbRel", surface, unheld ? 1ULL : 0ULL, dt_ns, status);
+          }
+        }
+      }
+    }
     if (status == RGFX_STATUS_OK) {
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
@@ -4515,6 +4748,7 @@ class Host {
   // written to the pages where one of them wrote it since, and a lock to write moves the
   // surface's CPU generation, which has the device read the pages again at their next use.
   int32_t surface_lock(int fd, uint32_t surface, bool read_only) {
+    const uint64_t cd_start = cd_page ? record_now_ns() : 0;
     std::unique_lock<std::mutex> hold(surface_lock_);
     constexpr auto kSurfacePeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kSurfacePeerCheck;
@@ -4576,6 +4810,7 @@ class Host {
         }
       }
     }
+    const uint64_t cd_after_wait = cd_start ? record_now_ns() : 0;
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
       download.header.type = RGFX_CMD_SURFACE_DOWNLOAD;
@@ -4584,6 +4819,18 @@ class Host {
       result = post(bytes_of(download), RGFX_EVT_COMPLETE, &reply, nullptr, [&] { return peer_gone(fd); });
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK && ++surface_downloads_refused_ <= 8)
         say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
+    }
+    if (cd_start) {
+      const uint64_t cd_done = record_now_ns();
+      if (cd_done >= cd_start && cd_done - cd_start >= 5000000ULL) {
+        const uint64_t flags = (uint64_t{read_only ? 1u : 0u} << 1) | uint64_t{written ? 1u : 0u};
+        const uint64_t wait_ns = cd_after_wait >= cd_start ? cd_after_wait - cd_start : 0;
+        const uint64_t dl_ns = cd_done >= cd_after_wait ? cd_done - cd_after_wait : 0;
+        cd_trace("sLock", surface, flags, wait_ns, dl_ns);
+        if (cd_done - cd_start >= 30000000ULL) {
+          cd_panel("sLock", surface, flags, wait_ns, dl_ns);
+        }
+      }
     }
     hold.lock();
     auto it = surfaces_.find(surface);
@@ -4930,6 +5177,8 @@ class Host {
       }
     }
     const uint64_t notified = entering ? record_now_ns() : 0;
+    const auto reply_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
     const CopyState state = pending->second.state;
     if (rebuilding || state == CopyState::kPending)
       cd_panel("drawWait", swap, drawn_ms, state == CopyState::kDrawn, notified - posted);
@@ -4967,6 +5216,26 @@ class Host {
     // Placement also needs the measured work when performance hints are disabled.
     const uint64_t now = since_ns ? record_now_ns() : 0;
     const int64_t actual_ns = now > since_ns ? static_cast<int64_t>(now - since_ns) : 0;
+    // CPU wall times, including scheduling. These are not Vulkan timestamps.
+    if (actual_ns > 0 && period_ns && getenv("O3_MEASURE")) {
+      struct Sample {
+        unsigned frames = 0, missed = 0, late = 0;
+        long long total = 0, wait = 0, worst = 0;
+      };
+      static thread_local Sample block;
+      ++block.frames;
+      if (!drawn) ++block.missed;
+      if (static_cast<uint64_t>(actual_ns) > period_ns) ++block.late;
+      block.total += actual_ns / 1000;
+      block.wait += reply_us;
+      block.worst = std::max(block.worst, static_cast<long long>(actual_ns / 1000));
+      if (block.frames == 120) {
+        say("O3 fast=%d presents=120 swap_us=%lld reply_us=%lld worst_us=%lld over_period=%u no_draw=%u",
+            getenv("O3_FAST") != nullptr, block.total / 120, block.wait / 120, block.worst,
+            block.late, block.missed);
+        block = {};
+      }
+    }
     if (perf_.refresh_due(actual_ns)) {
       if (placement_fd_ < 0) {
         apply_placement();
@@ -5287,6 +5556,7 @@ class Host {
   // Changes take blocks_lock_ then lock_. Either lock suffices for reading.
   std::array<BlockReturn, kReturnSlots> returns_{};
   size_t returns_count_ = 0;
+  uint64_t large_returns_bytes_ = 0;  // Held until the reply is handled and reclaim has finished.
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
@@ -5387,12 +5657,9 @@ class Host {
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
   SurfaceWrites surface_writes_;
-  static constexpr size_t kMaxIdlePresentedBlocks = 6;
-  static constexpr uint64_t kMaxIdlePresentedBytes = 80ull << 20;
-  static constexpr auto kIdlePresentedTtl = std::chrono::seconds(3);
-  static constexpr size_t kMaxIdleOtherBlocks = 4;
-  static constexpr uint64_t kMaxIdleOtherBytes = 56ull << 20;
-  static constexpr auto kIdleOtherTtl = std::chrono::milliseconds(50);
+  static constexpr surface_idle::Config kIdlePolicy{};
+  static constexpr size_t kMaxIdlePresentedBlocks = kIdlePolicy.presented_blocks;
+  static constexpr uint64_t kMaxIdlePresentedBytes = kIdlePolicy.presented_bytes_floor;
   std::thread surface_worker_;
   std::deque<SurfaceReturn> surface_returns_;  // under lock_
   std::condition_variable surface_returns_changed_;
@@ -5507,7 +5774,11 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
-  MemWarm warm_{say};
+  MemWarm warm_{say, [] {
+    MemWarm::Policy p;
+    p.adaptive_resume = cd_page && getenv("O3_MEASURE") != nullptr;
+    return p;
+  }()};
   const int placement_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   PeerWatcher peers_;
 };

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhao Ying <zygame@gmail.com>
+Date: Thu, 31 Dec 2026 11:12:28 +0800
+Subject: [PATCH] Runtime: double resident cache entry limits on fast O3 G2
+
+Upstream-Status: Pending
+Signed-off-by: Zhao Ying <zygame@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs  | 10 ++++++++++
+ crates/metal2vulkan-runtime/src/device.rs |  3 +++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 635fff5db0247edd97928bf6117651eafcc0ddc0..041c3f25e181c9bf1c36c6308d8f9c776babf948 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -2457,6 +2457,16 @@ impl Caches {
+         lock(&self.hot_records).remove(&(*content, extended));
+     }
+ 
++    // Change only residency, leaving prefetch depth and on-disk formats alone.
++    pub(crate) fn o3_expand_hot_cache(&self) {
++        if self.store.is_some() {
++            lock(&self.hot_translations).cap = HOT_TRANSLATIONS_CAP * 2;
++            lock(&self.hot_records).cap = HOT_RECORDS_CAP * 2;
++            eprintln!("O3 R3 hot_translations={} hot_records={}",
++                HOT_TRANSLATIONS_CAP * 2, HOT_RECORDS_CAP * 2);
++        }
++    }
++
+     pub(crate) fn hot_translation(&self, key: &Hash256) -> Option<CacheHit<CompiledFunction>> {
+         if self.store.is_none() {
+             return None;
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 17ee5b58dbede41700c7ce34464254227ac53104..e3cc01a327a7bcdd0d91c2ab4a251bd4a7c97c09 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1655,6 +1655,9 @@ impl Device {
+         if std::env::var_os("O3_MEASURE").is_some() {
+             eprintln!("O3 R3 G2 lazy_forms={o3_lazy_forms}");
+         }
++        if o3_lazy_forms {
++            caches.o3_expand_hot_cache();
++        }
+         let core = Arc::new(Core {
+             o3_lazy_forms,
+             instance,

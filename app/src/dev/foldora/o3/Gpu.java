@@ -72,6 +72,30 @@ final class Gpu {
         Driver(String id, String label) { this.id = id; this.label = label; }
     }
 
+    static boolean o3() {
+        return android.os.Build.VERSION.SDK_INT >= 31
+                && "O3".equalsIgnoreCase(android.os.Build.SOC_MODEL)
+                && "XRing".equalsIgnoreCase(android.os.Build.SOC_MANUFACTURER);
+    }
+
+    static boolean fast(Context c) {
+        return o3() && Device.current(c).ios() && DriverMode.current(c) == DriverMode.SYSTEM
+                && WatchSettings.flag(c, "o3_fast", true);
+    }
+
+    static final int BLUR = 1, COPY = 2, DOWN = 4;
+
+    private static int effects(Context c) {
+        if (!fast(c)) return 0;
+        return (WatchSettings.flag(c, "o3_blur", false) ? BLUR : 0)
+                | (WatchSettings.flag(c, "o3_copy", false) ? COPY : 0)
+                | (WatchSettings.flag(c, "o3_down", false) ? DOWN : 0);
+    }
+
+    static boolean colorCompat(Context c) {
+        return o3() && WatchSettings.flag(c, "o3_r4_no_afbc", false);
+    }
+
     enum DriverMode {
         AUTO(R.string.settings_gpu_driver_auto),
         TURNIP(R.string.settings_gpu_driver_turnip),
@@ -86,13 +110,14 @@ final class Gpu {
         }
 
         static DriverMode current(Context c) {
-            String saved = WatchSettings.string(c, PREF, AUTO.name());
+            String saved = o3() ? WatchSettings.string(c, "o3_system_trial_driver", SYSTEM.name())
+                    : WatchSettings.string(c, PREF, AUTO.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
 
         void save(Context c) {
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(o3() ? "o3_system_trial_driver" : PREF, name()).apply();
         }
     }
 
@@ -231,6 +256,7 @@ final class Gpu {
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, policy);
+            if (o3()) LogShare.saveTail(home, "gpu-host.log", "gpu-host.previous.log");
             log.delete();
             boolean prepDone = false;
             if (beforeOptions != null && needsIdentityPanel(device, display)) {
@@ -268,7 +294,7 @@ final class Gpu {
                 String socket = newSocket(false);
                 cmd.add(socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small, cadenceFile);
+                Process p = launch(c, a, cmd, dir, log, a.small, cadenceFile);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, socket)) {
                     Probe probe = a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -404,7 +430,7 @@ final class Gpu {
                 String socket = newSocket(true);
                 Collections.addAll(cmd, "-v", socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small, null);
+                Process p = launch(c, a, cmd, dir, log, a.small, null);
                 boolean up = listens(p, log, from, socket);
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -679,7 +705,9 @@ final class Gpu {
     static String driverSummary(Context c, File home) {
         DriverMode mode = DriverMode.current(c);
         File file = new File(home, DRIVER);
-        String prefix = "preference " + mode.name() + ", cached ";
+        String prefix = "preference " + mode.name() + (o3() ? ", O3 fast=" + fast(c)
+                + " effectsMask=" + effects(c)
+                + " noAFBC=" + colorCompat(c) : "") + ", cached ";
         if (!file.isFile()) return prefix + "none";
         if (file.length() > 4096) return prefix + "invalid";
         return prefix + cachedDriver(Kernel.lines(file), stamp(c, mode));
@@ -731,7 +759,8 @@ final class Gpu {
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             Log.w(TAG, "no package info", e);
         }
-        return driverStamp(installed + " " + android.os.Build.FINGERPRINT, mode);
+        return driverStamp(installed + " " + android.os.Build.FINGERPRINT
+                + (o3() ? " o3-" + fast(c) + "-" + colorCompat(c) : ""), mode);
     }
 
     /**
@@ -746,8 +775,16 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small,
+    private static Process launch(Context c, Attempt attempt, List<String> cmd, File dir, File log, boolean small,
                                   String cadenceFile) throws IOException {
+        if (o3()) {
+            try (FileOutputStream out = new FileOutputStream(log, true)) {
+                String line = "O3 R4 driver=" + attempt.driver + " fast=" + fast(c)
+                        + " effectsMask=" + (supportsRenderBoxGpu(attempt) && attempt.driver == Driver.SYSTEM ? effects(c) : 0)
+                        + " noAFBC=" + colorCompat(c) + "\n";
+                out.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException ignored) {}
+        }
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -760,6 +797,9 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (cadenceFile != null) b.environment().put("FOLDORA_CADENCE", cadenceFile);
+        if (o3() && attempt.driver == Driver.SYSTEM) b.environment().put("O3_MEASURE", "1");
+        if (supportsRenderBoxGpu(attempt) && fast(c)) b.environment().put("O3_FAST", "1");
+        if (attempt.driver == Driver.SYSTEM && colorCompat(c)) b.environment().put("O3_NO_COLOR_AFBC", "1");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
@@ -826,6 +866,10 @@ final class Gpu {
 
     /** The rendering options shared with scripts/boot-gpu.sh. */
     static void addRenderingEnvironment(List<String> o, Device device, Attempt a) {
+        addRenderingEnvironment(o, device, a, 0);
+    }
+
+    static void addRenderingEnvironment(List<String> o, Device device, Attempt a, int effects) {
         if (device != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
@@ -835,17 +879,19 @@ final class Gpu {
         if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
-        Collections.addAll(o, "--system-env", rbDisable,
-                "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
-                "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
-                "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
+        Collections.addAll(o, "--system-env", rbDisable);
+        if (!device.ios() || !supportsRenderBoxGpu(a) || a.driver != Driver.SYSTEM) effects = 0;
+        // Backdrop capture stays on the render path in every combination.
+        if ((effects & BLUR) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_BLUR=1");
+        Collections.addAll(o, "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        if ((effects & COPY) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1");
+        if ((effects & DOWN) == 0) Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
     }
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a,
                                         boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
-        addRenderingEnvironment(o, device, a);
+        addRenderingEnvironment(o, device, a, effects(c));
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
@@ -939,7 +985,7 @@ final class Gpu {
         if (now == null) return 0;
         float active = now.getRefreshRate();
         if (external) return saver ? Math.min(active, 60f) : active;
-        float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        float peak = !saver && fast(c) ? 0 : Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as

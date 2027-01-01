@@ -152,6 +152,12 @@ final class DisplayLink {
 
     private static native void onTap();
 
+    static synchronized void checkWarmTap(PanelView view, long lift) {
+        if (view == owner) checkWarmTapNative(lift);
+    }
+
+    private static native void checkWarmTapNative(long lift);
+
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
@@ -181,6 +187,7 @@ final class DisplayLink {
     static long[] cadenceCounts() {
         return LOADED ? cadenceCountsNative() : null;
     }
+    static native long pendingBegin();
     static native void stallDump(long frames);
     static native String duoTrace(String path, int bank);
 

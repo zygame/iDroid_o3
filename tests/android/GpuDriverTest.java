@@ -500,6 +500,19 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        for (int mask = 0; mask < 8; mask++) {
+            for (boolean reduced : new boolean[]{false, true}) {
+                Gpu.Attempt a = new Gpu.Attempt(Gpu.Driver.SYSTEM, reduced, false, Gpu.Probe.YES);
+                List<String> argsList = new java.util.ArrayList<>();
+                Gpu.addRenderingEnvironment(argsList, Device.DUO, a, mask);
+                if (!argsList.contains("CA_DISABLE_BACKDROP_COMPUTE=1")
+                        || argsList.contains("CA_DISABLE_COMPUTE_COPY_BASE_MIP=1") != ((mask & 2) == 0 || reduced)
+                        || argsList.contains("CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1") != ((mask & 4) == 0 || reduced)
+                        || argsList.contains("CA_DISABLE_COMPUTE_BLUR=1") != ((mask & 1) == 0 || reduced)
+                        || !argsList.contains("CA_VIBRANT_CLAMP_LIMIT=1"))
+                    throw new AssertionError("O3 compute selection");
+            }
+        }
         checkDriverPolicy();
         checkProbeMessages();
         checkAttempts();
