@@ -21,6 +21,7 @@
 #include "../../kernel/host_thread.h"
 
 namespace idroid {
+uint32_t g_log_mask = 0;
 void logf(const char*, ...) {}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
@@ -111,6 +112,7 @@ int main() {
   send_bytes(tx, {3, 12, 0, 1, 1, 16, 0});  // fragmented Reset and Local Version
   assert(event(rx) == Bytes({4, 14, 4, 1, 3, 12, 0}));
   assert(event(rx).size() == 15);
+  assert(command(0xfd73, {}, 1).size() == 7);
   command(0xfc06, Bytes(6), 1);  // PHONE retains its original vendor command set
   command(0xff0b, Bytes(16), 1);
   command(0xfe44, Bytes(24), 1);
@@ -792,14 +794,16 @@ int main() {
   const std::pair<unsigned, unsigned> sequence[] = {
     {0xfff8,0},{0xfdf3,1},{0xfe01,4},{0xfe85,3},{0xffa3,0},{0xff71,8},
     {0xfda3,4},{0xff69,1},{0xffea,4},{0xff4a,7},{0xff4b,4},{0xff4c,3},
-    {0xfeec,33},{0xfe8a,1},{0xfdad,1},{0xfd10,9},{0xfd10,2},{0xfd73,0}
+    {0xfeec,33},{0xfe8a,1},{0xfdad,1},{0xfd10,9},{0xfd10,2}
   };
   for (auto [opcode, length] : sequence) {
     // A successful status without the expected reply can abort bluetoothd.
     assert(command(opcode, Bytes(length, 0xa5), 1).size() == 7);
     command(0x1001);  // standard commands still work after Unknown Command
   }
-  command(0xfd73, {}, 1);
+  // Duo must receive a body even for an unsupported TAS query.
+  assert(command(0xfd73, {}, 1) == Bytes({4,14,5,1,0x73,0xfd,1,0}));
+  assert(command(0xfd73, {1}, 1).size() == 7);
   command(0xfff8, {}, 1);
   assert(command(0x1009) == original);
   command(0xfc07, Bytes(6), 1);
