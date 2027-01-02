@@ -23,7 +23,8 @@ class FramePace {
 
   // Retain the target as it was at issue. Feedback can arrive several swaps
   // later, after a phase change, or after a different queue depth was chosen.
-  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period) {
+  uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period,
+                      bool interactive = false, bool immediate = false) {
     if (!period || !asked || !lead) return 0;
     if (period != period_ || given < given_ || given - given_ >= 120 * period) {
       *this = {};
@@ -49,8 +50,17 @@ class FramePace {
         clear_votes();
       }
     }
+    // A gesture can start with a deep idle queue. Apply its limit before
+    // recording the target, so delayed feedback sees the depth actually sent.
+    // After release, require fresh misses to rebuild the normal queue.
+    const unsigned limit = immediate ? 0u : interactive ? std::min(1u, most(period)) : most(period);
+    if (limit != limit_) {
+      limit_ = limit;
+      later_ = std::min(later_, limit_);
+      clear_votes();
+    }
     given_ = given;
-    pending_[swap % kSlots] = {swap, later_, ++issued_, asked, given, lead, 0};
+    pending_[swap % kSlots] = {swap, later_, limit_, ++issued_, asked, given, lead, 0};
     const uint64_t target = asked + later_ * period;
     last_target_ = target;
     return target > period / 4 ? target - period / 4 : 0;
@@ -94,7 +104,7 @@ class FramePace {
     } else if (++missing_ >= kWindow) {
       budget_ = next_ = count_ = 0;
     }
-    if (f.kept != later_) return;  // in flight before the last step
+    if (f.kept != later_ || f.limit != limit_) return;  // issued before a depth or policy change
 
     const int64_t period = period_;
     const int64_t target = f.asked + later_ * period_;
@@ -155,7 +165,7 @@ class FramePace {
     gpu_miss_needs_[vote_slot_] = gpu_need;
     vote_slot_ = (vote_slot_ + 1) % kVotes;
     spare_ = !miss && spare ? std::min(spare_ + 1, 16u) : 0;
-    if (later_ < most(period_) && __builtin_popcount(votes_) >= 3) {
+    if (later_ < limit_ && __builtin_popcount(votes_) >= 3) {
       uint64_t strongest = 0;
       for (uint64_t n : gpu_miss_needs_) strongest = std::max(strongest, n);
       if (strongest > gpu_lead_) gpu_lead_ = std::min(strongest, f.lead);
@@ -175,7 +185,7 @@ class FramePace {
     for (auto& n : gpu_miss_needs_) n = 0;
   }
   struct Pending {
-    uint32_t swap, kept;
+    uint32_t swap, kept, limit;
     uint64_t seq, asked, given, lead, reply;
   };
   static constexpr unsigned kSlots = 32, kWindow = 32, kVotes = 6;
@@ -185,7 +195,7 @@ class FramePace {
   uint64_t period_ = 0, given_ = 0, last_ = 0, last_target_ = 0, budget_ = 0, gpu_lead_ = 0;
   uint64_t issued_ = 0, last_seq_ = 0;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_slot_ = 0;
-  uint32_t later_ = 0, votes_ = 0, spare_ = 0;
+  uint32_t limit_ = 0, later_ = 0, votes_ = 0, spare_ = 0;
 };
 
 }  // namespace idroid

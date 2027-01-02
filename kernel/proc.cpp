@@ -6,6 +6,9 @@
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
 #include "bsd_aio.h"
+#include "duo_cadence.h"
+#include "duo_camera.h"
+#include "duo_dump.h"
 #include "fileport.h"
 #include "fsevents.h"
 #include "gpu.h"
@@ -770,6 +773,16 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
+static bool duo_camera_adapter(const char* adapter) {
+  const auto& model = identity::get();
+  char host[path::kMax];
+  struct stat st;
+  return duo_camera::preview_enabled(getenv("IDROID_DUO_CAMERA_PREVIEW"), model.machine, model.target_type,
+                                     model.os_build, gpu::has_host() && !gpu::kept_from("cameracaptured")) &&
+         path::resolve(adapter, false, host) == 0 && lstat(host, &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_size > 0 && access(host, R_OK) == 0;
+}
+
 // The strings added to a program's environment, into `out` (room for 20): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
@@ -791,6 +804,26 @@ int guest_env(const char* gpath, const char** out) {
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;
+  }
+  // Match the camera service's GPU gate in iokit.cpp. Keep explicit
+  // developer overrides, non-Duo roots and unprepared boots untouched.
+  if (!strcmp(gpath, duo_camera::kDaemon)) {
+    const auto& model = identity::get();
+    const bool capture = gpu::has_host() && !gpu::kept_from("cameracaptured");
+    if (duo_camera::eligible(gpath, model.machine, model.os_build, capture, out, n)) {
+      const char* ready = getenv("FOLDORA_DUO_ISP_READY");
+      char standard[path::kMax], alternate[path::kMax];
+      if (path::resolve(duo_camera::kStandard, false, standard) == 0 &&
+          path::resolve(duo_camera::kProvider, false, alternate) == 0 &&
+          duo_camera::prepared(ready, standard, alternate)) {
+        const bool preview = duo_camera_adapter(duo_camera::kPreview);
+        out[n++] = preview ? duo_camera::kCaptureEnvironment : duo_camera::kEnvironment;
+        logf("ikernel: camera Duo provider requested from %s preview=%d", duo_camera::kProvider, preview);
+      } else {
+        logf("ikernel: camera Duo provider skipped: %s",
+             ready && strcmp(ready, "1") ? "not prepared this boot" : "missing or mismatched copies");
+      }
+    }
   }
   // Keep IDROID_CAMERA_HOLE in SpringBoard's environment so the status bar library sees it.
   if (identity::phone() &&
@@ -821,8 +854,15 @@ int guest_env(const char* gpath, const char** out) {
     char identifier[64], host[path::kMax];
     if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
         std::string_view(identifier) == (stock_camera ? "com.apple.camera" : "com.apple.Magnifier") &&
-        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+        path::resolve(duo_camera::kZoom, true, host) == 0 && access(host, R_OK) == 0) {
+      if (stock_camera) {
+        const bool view = duo_camera_adapter(duo_camera::kView);
+        out[n++] = view ? duo_camera::kViewEnvironment : duo_camera::kZoomEnvironment;
+        if (view) logf("ikernel: camera Duo rear preview orientation requested");
+      } else {
+        out[n++] = duo_camera::kZoomEnvironment;
+      }
+    }
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
@@ -1542,6 +1582,28 @@ static void* resume_warm_main(void*) {
   return nullptr;
 }
 
+static void* duo_dump_main(void*) {
+  pthread_setname_np(pthread_self(), "duo-dump");
+  cd_watch_dumps([](unsigned gen, unsigned sample) {
+    const auto tid = cd_read(&cd_page->swap_tid);
+    char path[96], wchan[80] = "unavailable";
+    snprintf(path, sizeof path, "/proc/self/task/%llu/wchan", (unsigned long long)tid);
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      const ssize_t n = ::read(fd, wchan, sizeof wchan - 1);
+      if (n > 0) wchan[n] = 0;
+      ::close(fd);
+    }
+    const int rc = ::kill(getpid(), kDumpSignal);
+    const int error = rc ? errno : 0;
+    cd_trace("dump", gen, error, sample, tid);
+    logf("ikernel: Duo dump gen=%u sample=%u host=%d requested_ms=%llu error=%d display-swap=%llu wchan=%s",
+         gen, sample, getpid(), (unsigned long long)(cd_read(&cd_page->dump_ns) / 1000000),
+         error, (unsigned long long)tid, wchan);
+  });
+  return nullptr;
+}
+
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
   // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
@@ -1616,6 +1678,23 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   else unlink(part_hp);
 }
 
+// Duo's fixed panel heartbeat is already in Hz. Ask Core Animation not to
+// treat it as an adaptive subframe clock. Inspect the final inherited and
+// injected entries together, without consuming a --system-env slot.
+static bool duo_disable_apt(const char* machine, const char* panel, const char* const* env, int count) {
+  if (!panel || strcmp(machine, "iPhone19,4") != 0) return false;
+  bool fixed = false;
+  for (int i = 0; i < count; ++i) {
+    const std::string_view item(env[i]);
+    if (item.starts_with("CA_DISABLE_APT=")) return false;
+    if (item.starts_with("CA_HEARTBEAT_RATE=")) {
+      if (item != panel) return false;  // explicit custom heartbeat
+      fixed = true;
+    }
+  }
+  return fixed;
+}
+
 // Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state. own_responsibility: see
@@ -1632,9 +1711,13 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  const bool disable_apt = duo_disable_apt(identity::get().machine, g_panel_env, envp_in, nenv);
+  char** envp = static_cast<char**>(calloc(nenv + 1 + disable_apt, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  if (disable_apt) {
+    if (char* entry = strdup("CA_DISABLE_APT=1")) envp[nenv++] = entry;
+  }
   diskimage::ExecRequest request;
   const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
   if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
@@ -2010,15 +2093,49 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
-  if (home_cores::until && home_cores::needs_watcher(
+  const bool backboard = !strcmp(resolved, "/usr/libexec/backboardd") ||
+                         !strcmp(resolved, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd");
+  const bool boost_backboard = cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) && backboard;
+  if (cd_page && (backboard || !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    // Record the first heartbeat passed to each process, not just --refresh.
+    constexpr char key[] = "CA_HEARTBEAT_RATE=";
+    unsigned matches = 0, apt_entries = 0;
+    bool apt_override = false;
+    uint64_t rate = 0;
+    for (int i = 0; i < nenv; ++i) {
+      if (std::string_view(envp[i]).starts_with("CA_DISABLE_APT=")) {
+        if (!apt_entries++) apt_override = !strcmp(envp[i], "CA_DISABLE_APT=1");
+      }
+      if (strncmp(envp[i], key, sizeof(key) - 1) != 0) continue;
+      if (!matches++) rate = strtoull(envp[i] + sizeof(key) - 1, nullptr, 10);
+    }
+    cd_write(&cd_page->apt_env_one[backboard], apt_override);
+    cd_write(&cd_page->apt_entries[backboard], apt_entries);
+    cd_write(&cd_page->heartbeat[backboard], rate);
+    cd_write(&cd_page->heartbeat_entries[backboard], matches);
+    static std::atomic<pid_t> watcher{0};
+    const pid_t me = getpid();
+    if (watcher.exchange(me) != me) {
+      pthread_t thread;
+      if (int err = create_host_thread(&thread, nullptr, duo_dump_main, nullptr)) {
+        logf("ikernel: Duo dump watcher failed error=%d", err);
+        watcher.store(0);
+      } else {
+        pthread_detach(thread);
+      }
+    }
+  }
+  if (home_cores::until && home_cores::needs_watcher(boost_backboard ||
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
     auto* placement = new home_cores::Placement;
+    placement->backboard = boost_backboard;
     pthread_t thread;
     if (int err = create_host_thread(&thread, nullptr, home_cores::watch, placement)) {
       logf("home-cores: cannot start the watcher (error %d)", err);
       delete placement;
     } else {
       home_cores::owner = placement;
+      if (boost_backboard) cd_write(&cd_page->backboard, 1);
       pthread_detach(thread);
       ILOG(kFrames, "home-cores: watching for the first swap after a touch");
     }
@@ -3022,6 +3139,82 @@ bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idl
   return false;
 }
 
+// Cumulative Linux counters. -1 distinguishes unreadable procfs on retail
+// Android from a real zero. Read only on the existing pid 1 sampling path.
+static void sample_duo_memory(int64_t now, long total, long avail, long swap, long free_swap) {
+  if (!cd_page) return;
+  const bool was = cd_read(&cd_page->tight);
+  const bool tight = cd_tight(total, avail, was);
+  cd_write(&cd_page->tight, tight);
+  static int64_t last;
+  static uint64_t last_dump;
+  const uint64_t dump = cd_read(&cd_page->dump_ns);
+  const bool recent = dump && (uint64_t)now >= dump && (uint64_t)now - dump < 12000000000ULL;
+  if (dump == last_dump && !recent && tight == was && now - last < (tight ? 2000000000LL : 5000000000LL)) return;
+  last_dump = dump;
+  last = now;
+  long in = -1, out = -1, some = -1, full = -1;
+  char line[320];
+  if (FILE* f = fopen("/proc/vmstat", "re")) {
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "pswpin %ld", &in) == 1) continue;
+      if (sscanf(line, "pswpout %ld", &out) == 1 && in >= 0) break;
+    }
+    fclose(f);
+  }
+  if (FILE* f = fopen("/proc/pressure/memory", "re")) {
+    while (fgets(line, sizeof line, f)) {
+      if (const char* field = strstr(line, " total=")) {
+        if (!strncmp(line, "some ", 5)) sscanf(field, " total=%ld", &some);
+        if (!strncmp(line, "full ", 5)) sscanf(field, " total=%ld", &full);
+      }
+    }
+    fclose(f);
+  }
+  struct Task { int pid = 0; long rss = -1, swapped = -1, major = -1; };
+  Task tasks[3];
+  tasks[0].pid = static_cast<int>(cd_read(&cd_page->gpu_pid));
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0) continue;
+      if (!strcmp(p.path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) tasks[1].pid = p.host_pid;
+      if (!strcmp(p.path, "/usr/libexec/backboardd") ||
+          !strcmp(p.path, "/System/Library/PrivateFrameworks/BackBoard.framework/Support/backboardd"))
+        tasks[2].pid = p.host_pid;
+    }
+  }
+  for (auto& task : tasks) {
+    if (task.pid <= 0) continue;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/status", task.pid);
+    if (FILE* f = fopen(path, "re")) {
+      while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "VmRSS: %ld", &task.rss) == 1) continue;
+        if (sscanf(line, "VmSwap: %ld", &task.swapped) == 1) break;
+      }
+      fclose(f);
+    }
+    snprintf(path, sizeof path, "/proc/%d/stat", task.pid);
+    if (FILE* f = fopen(path, "re")) {
+      if (fgets(line, sizeof line, f)) {
+        if (const char* end = strrchr(line, ')'))
+          sscanf(end + 1, " %*s %*s %*s %*s %*s %*s %*s %*s %*s %ld", &task.major); // field 12
+      }
+      fclose(f);
+    }
+  }
+  cd_trace("mem", avail, swap > 0 && free_swap >= 0 ? swap - free_swap : 0, tight, now);
+  for (const auto& task : tasks)
+    if (task.pid > 0) cd_trace("task", task.pid, task.rss, task.swapped, task.major);
+  logf("ikernel: Duo mem ms=%lld avail_kb=%ld swap_kb=%ld io_pages=%ld/%ld psi_us=%ld/%ld tight=%d "
+       "pid/rss_kb/swap_kb/majflt gpu=%d/%ld/%ld/%ld sb=%d/%ld/%ld/%ld bb=%d/%ld/%ld/%ld",
+       (long long)(now / 1000000), avail, swap > 0 && free_swap >= 0 ? swap - free_swap : -1L,
+       in, out, some, full, int(tight), tasks[0].pid, tasks[0].rss, tasks[0].swapped, tasks[0].major,
+       tasks[1].pid, tasks[1].rss, tasks[1].swapped, tasks[1].major,
+       tasks[2].pid, tasks[2].rss, tasks[2].swapped, tasks[2].major);
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3049,6 +3242,7 @@ void shed_under_pressure() {
     g->pressure.store(pressure);
     return;
   }
+  sample_duo_memory(now, total_kb, avail_kb, swap_total_kb, seen == 4 ? swap_free_kb : -1);
   static std::atomic<int64_t> first_ns{0};
   int64_t booted_at = first_ns.load(std::memory_order_relaxed);
   if (!booted_at) {
@@ -3092,8 +3286,10 @@ void shed_under_pressure() {
   const int idle_budget = effective_idle_exit_budget(iep, sp);
   constexpr int64_t kTightIdleNs = 30000000000LL;
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const bool unfolding = sp.shed_idle_daemons &&
+                         cd_unfold_limit(now, hidden_since != 0, pct, levels.ondemand_pct);
   const int swap_tier0_cap =
-      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+      (!unfolding && sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
           ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
           : 0;
   const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
@@ -3240,6 +3436,14 @@ void shed_under_pressure() {
   // 1b. Shed excess stale suspended user apps (LRU: oldest suspended first), always sparing the
   // `keep_suspended_apps` most recently suspended user apps for instant warm resume with snapshots.
   shed_suspended_lru(susp_apps, nsusp, sp.keep_suspended_apps, /*helper=*/false);
+
+  // Spend at most one additional swap slot on an idle daemon per tick
+  // while unfolding. Never borrow from or reduce the normal pressure budget.
+  if (unfolding) {
+    sp.swap_budget = std::min(sp.swap_budget, swap_killed + 1);
+    cd_add(&cd_page->unfold_limited, 1);
+    cd_trace("foldMem", pct, early_appex, orig_budget, sp.swap_budget - swap_killed);
+  }
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;

@@ -32,6 +32,7 @@ namespace d { constexpr int EFAULT_ = EFAULT, EINVAL_ = EINVAL; }
 struct Sys { static long fail(int err) { return -err; } };
 long host(long n) { return n < 0 ? -errno : n; }
 long transfer(int, bool, long result) { return result; }
+void prepare_file_read(int, const iovec*, int, const off_t*) {}
 
 uint32_t flags;
 enum Phase { None, Copy, Recover } cancel_at;

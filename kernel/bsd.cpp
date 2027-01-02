@@ -65,6 +65,7 @@
 #include "darwin.h"
 #include "readahead.h"
 #include "download.h"
+#include "duo_camera.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
@@ -1435,6 +1436,15 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
   ILOG(kPath, "open %s -> %d", host_path, fd);
+  if (!strcmp(g_exe_path, "/usr/libexec/cameracaptured") && duo_camera::provider_path(gpth)) {
+    const char* copy = std::string_view(host_path).ends_with(duo_camera::kProvider) ? "private" : "standard";
+    if (fd >= 0)
+      logf("ikernel: camera-provider open pid %d (%s) flags %#x -> fd %d copy=%s", proc::self_pid(),
+           g_exe_path, dflags, fd, copy);
+    else
+      logf("ikernel: camera-provider open pid %d (%s) flags %#x -> errno %d copy=%s", proc::self_pid(),
+           g_exe_path, dflags, d::err(errno), copy);
+  }
   return host(fd);
 }
 
@@ -4732,20 +4742,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       return transfer(a[0], true, host(positioned_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel: {
+      const int fd = static_cast<int>(a[0]);
+      const off_t offset = static_cast<off_t>(a[3]);
       int cnt = static_cast<int>(a[2]);
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      const off_t offset = static_cast<off_t>(a[3]);
-      prepare_file_read(static_cast<int>(a[0]), iovs, cnt, &offset);
-      ssize_t r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      prepare_file_read(fd, iovs, cnt, &offset);
+      // Cancellation can arrive during iovec copy or fault recovery. Check at
+      // syscall entry on both attempts. Linux arm64 takes the full offset in x3.
+      auto do_preadv = [&] {
+        return pthread_cancel::use_cancel_syscall()
+                   ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
+                         SYS_preadv, fd, reinterpret_cast<long>(iovs), cnt, offset))
+                   : preadv(fd, iovs, cnt, offset);
+      };
+      ssize_t r = do_preadv();
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
-        if (hit) r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+        if (hit) r = do_preadv();
       }
-      return transfer(a[0], false, host(r));
+      return transfer(fd, false, host(r));
     }
     case B_pwritev: case B_pwritev_nocancel: {
       int cnt = static_cast<int>(a[2]);
