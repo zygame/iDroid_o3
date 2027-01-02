@@ -1326,11 +1326,12 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
-    if (identity::ios() && !identity::older()) restore_metal_compositor();
+    // looks before it writes); an iPhone Duo's (and older iOS's) cache is its own build, and
+    // its words are fwprep's list beside the cache, as a watch's are. macOS has no CPU-only
+    // QuartzCore patches to undo.
     // needs_metal() leaves iOS's own window server out where it is kept from the GPU; the
     // programs that are not need CAMetalContextCreate back, one of its two patches.
-    else if (!identity::mac())
+    if (!identity::mac() && !(identity::ios() && !identity::older() && restore_metal_compositor()))
       apply_cache_words(host, gpu::kept_from("backboardd") && !identity::ios() ? "idroid-restore-apps"
                                                                                : "idroid-restore");
   }
