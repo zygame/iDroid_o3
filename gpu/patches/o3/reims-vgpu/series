@@ -1,0 +1,12 @@
+A-Mac-without-Xcode-s-Metal-toolchain-builds-from-th.patch
+Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
+android-size-the-direct-AHB-ring-from-the-active-nat.patch
+decode-coalesce-consecutive-render-whole-outs-for-un.patch
+decode-defer-whole-out-across-fence-updates.patch
+decode-defer-whole-out-across-fence-waits-narrow-blo.patch
+diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch
+diag1498-count-import-refusal-paths-and-whole-out-bl.patch
+os-graphics-c-support-direct-dma-buf-backing-for-reg.patch
+os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch
+rt_platform-warn-once-on-first-host-pointer-import-r.patch
+surface_cache-keep-shapes-clean-after-whole-out-into.patch

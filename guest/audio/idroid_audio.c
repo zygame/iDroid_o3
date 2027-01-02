@@ -40,6 +40,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <string.h>
 #include <unistd.h>
@@ -85,9 +86,19 @@ static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps g
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
 #if !IDROID_AUDIO_MAC
-static int gMic = -1, gDemand = -1;  // opened once at initialization
-static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
+static int gMic = -1, gDemand = -1;  // mutated only by Initialize/volume_reader when !gMicPublished && gMicReaders == 0
+static atomic_bool gMicPublished = false;  // true while DigitalMic is exposed to CoreAudio
+static atomic_int gMicReaders = 0;         // in-flight StartIO/DoIOOperation readers of gMic and gDemand
+static atomic_int gHaptic = -1;    // /dev/idroid-haptic: published, read by the IO thread unlocked
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
+// Writers that may still be inside a write on a descriptor this file withdrew from publication.
+// Counted before the descriptor is loaded and dropped after the write, as the mic path counts
+// gMicReaders: a withdrawn descriptor is closed only once this is zero, so its number cannot be
+// reused under a write.
+static atomic_int gHapticWriters = 0;
+// Withdrawn descriptors waiting for their writers to leave. Only the volume reader closes them.
+static int gHapticRetired[4];
+static int gHapticRetiredCount;
 #endif
 static int gVolumeDev = -1;        // /dev/idroid-volume: guest volume, one record a change
 #if IDROID_AUDIO_MAC
@@ -127,6 +138,7 @@ static const AudioStreamBasicDescription kStereoFormat = {
 };
 
 static AudioStreamBasicDescription gSpeakerFormat;
+static bool gIsIPad;
 static bool gIsAppleTV;
 static pthread_once_t gSpeakerFormatOnce = PTHREAD_ONCE_INIT;
 
@@ -136,11 +148,17 @@ static void init_speaker_format(void) {
   size_t len = sizeof machine - 1;
   if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0) {
     if (strncmp(machine, "iPad", 4) == 0) {
-      gSpeakerChannels = 4;
-      gSpeakerFormat = kStereoFormat;
-      gSpeakerFormat.mChannelsPerFrame = 4;
-      gSpeakerFormat.mBytesPerFrame = 4 * 2;
-      gSpeakerFormat.mBytesPerPacket = 4 * 2;
+      gIsIPad = true;
+      // When fwprep rewrote the iPad speaker DSP graphs to 2-channel passthrough,
+      // stay on kFormat (48 kHz stereo Float32) like iPhone and tvOS. Keep the
+      // legacy 4-channel PCM16 fallback only for older roots without the stamp.
+      if (access("/Library/Audio/Tunings/.idroid-stereo-speaker", F_OK) != 0) {
+        gSpeakerChannels = 4;
+        gSpeakerFormat = kStereoFormat;
+        gSpeakerFormat.mChannelsPerFrame = 4;
+        gSpeakerFormat.mBytesPerFrame = 4 * 2;
+        gSpeakerFormat.mBytesPerPacket = 4 * 2;
+      }
     } else if (strncmp(machine, "AppleTV", 7) == 0) {
       gIsAppleTV = true;
     }
@@ -152,13 +170,81 @@ static const AudioStreamBasicDescription* speaker_format(void) {
   return &gSpeakerFormat;
 }
 
+static bool is_ipad(void) {
+  pthread_once(&gSpeakerFormatOnce, init_speaker_format);
+  return gIsIPad;
+}
+
 static bool is_apple_tv(void) {
   pthread_once(&gSpeakerFormatOnce, init_speaker_format);
   return gIsAppleTV;
 }
 
-// Publish the input only if the host prepared both endpoints for this boot.
-static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
+// Publish the input while both endpoints are open and linked (at boot or hot-plugged while running).
+static bool mic_available(void) { return atomic_load(&gMicPublished); }
+
+static bool mic_fd_linked(int fd) {
+  struct stat st;
+  return fd >= 0 && fstat(fd, &st) == 0 && st.st_nlink > 0;
+}
+
+static void notify_plugin_devices(void) {
+  if (!gHost) return;
+  static const AudioObjectPropertyAddress addrs[2] = {
+      {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+      {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+  };
+  gHost->PropertiesChanged(gHost, kObjPlugIn, 2, addrs);
+}
+
+static void mic_sync(bool notify) {
+  if (is_apple_tv() || is_ipad()) return;
+  if (atomic_load(&gMicPublished)) {
+    if (mic_fd_linked(gMic) && mic_fd_linked(gDemand)) return;
+    pthread_mutex_lock(&gLock);
+    atomic_store(&gMicPublished, false);
+    pthread_mutex_unlock(&gLock);
+    os_log(gLog, "DigitalMic unplugged (pcm=%d, demand=%d)", gMic, gDemand);
+    if (notify) notify_plugin_devices();
+  }
+  if (gMic >= 0 || gDemand >= 0) {
+    pthread_mutex_lock(&gLock);
+    UInt32 clients = gIOClients[kInput];
+    pthread_mutex_unlock(&gLock);
+    if (clients != 0 || atomic_load(&gMicReaders) != 0) return;
+    if (gMic >= 0) {
+      close(gMic);
+      gMic = -1;
+    }
+    if (gDemand >= 0) {
+      close(gDemand);
+      gDemand = -1;
+    }
+    // Wait one poll interval after all retired StopIO callbacks drain before re-probing.
+    return;
+  }
+  int mic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (mic < 0) return;
+  int dem = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (dem < 0 || !mic_fd_linked(mic)) {
+    if (dem >= 0) close(dem);
+    close(mic);
+    return;
+  }
+  pthread_mutex_lock(&gLock);
+  if (gIOClients[kInput] != 0) {
+    pthread_mutex_unlock(&gLock);
+    close(dem);
+    close(mic);
+    return;
+  }
+  gMic = mic;
+  gDemand = dem;
+  atomic_store(&gMicPublished, true);
+  pthread_mutex_unlock(&gLock);
+  os_log(gLog, "DigitalMic %s (pcm=%d, demand=%d)", notify ? "hot-plugged" : "ready", mic, dem);
+  if (notify) notify_plugin_devices();
+}
 
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
@@ -310,16 +396,38 @@ static void system_volume_set(float v) {
                                               (id)CFSTR("Audio/Video"));
 }
 
+// Closes what earlier ticks withdrew, once no writer can still be inside a write on it.
+static void haptic_retire(void) {  // holds gLock
+  if (gHapticRetiredCount == 0 || atomic_load(&gHapticWriters) != 0) return;
+  for (int i = 0; i < gHapticRetiredCount; ++i) close(gHapticRetired[i]);
+  gHapticRetiredCount = 0;
+}
+
 // The app that plays the haptics comes and goes with the screen: the device is opened as iOS
 // starts the actuator, and tried again while it runs, which can be for as long as a game does.
 static void haptic_open(void) {  // holds gLock
-  if (gHaptic >= 0) close(gHaptic);
-  gHaptic = open("/dev/idroid-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-  atomic_store(&gHapticGone, gHaptic < 0);
+  const int slots = (int)(sizeof gHapticRetired / sizeof gHapticRetired[0]);
+  // A withdrawn descriptor is only closed once its writers have left. If none has, the published
+  // one stays where it is and the next tick tries again: replacing it now would either close a
+  // descriptor still being written or grow the list without bound.
+  if (gHapticRetiredCount >= slots) {
+    haptic_retire();
+    if (gHapticRetiredCount >= slots) return;
+  }
+  // Open before publishing: the IO thread keeps whatever descriptor it loaded, so the old one
+  // must stay open until the writers counted on it have left.
+  int fd = open("/dev/idroid-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  int old = atomic_exchange(&gHaptic, fd);
+  if (old >= 0) gHapticRetired[gHapticRetiredCount++] = old;
+  atomic_store(&gHapticGone, fd < 0);
+  // A restart with no writer is the ordinary case, and the base closed the old descriptor at once:
+  // only an outstanding writer holds one open until it leaves.
+  haptic_retire();
 }
 
 static void haptic_retry(void) {
   pthread_mutex_lock(&gLock);
+  haptic_retire();
   if (gIOClients[kActuator] && atomic_load(&gHapticGone)) haptic_open();
   pthread_mutex_unlock(&gLock);
 }
@@ -330,6 +438,7 @@ static void* volume_reader(void* arg) {
   (void)arg;
   while (true) {
     haptic_retry();
+    mic_sync(true);
     if (gVolumeDev >= 0) {
       struct pollfd p = {gVolumeDev, POLLIN, 0};
       int ready = poll(&p, 1, 500);  // half a second's pace for the preference too
@@ -357,6 +466,7 @@ static void* volume_reader(void* arg) {
     } else {
       struct timespec ts = {0, 500 * 1000 * 1000};
       nanosleep(&ts, NULL);
+      continue;
     }
     float v = system_volume();
     if (v < 0) continue;
@@ -864,14 +974,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   gHost = host;
 #if !IDROID_AUDIO_MAC
   (void)speaker_format();
-  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  if (gMic >= 0) {
-    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (gDemand < 0) {
-      close(gMic);
-      gMic = -1;
-    }
-  }
+  mic_sync(false);
 #endif
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
@@ -897,14 +1000,19 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
       int one = 1;
       setsockopt(gVolumeDev, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // a host that went: EPIPE
     }
+#if IDROID_AUDIO_MAC
     if (gVolumeDev >= 0) {
-#if !IDROID_AUDIO_MAC
-      gVolume = system_volume();
-      if (gVolume >= 0) volume_report(gVolume);  // what iOS has now, before the first change
-#endif
       pthread_t t;
       if (pthread_create(&t, NULL, volume_reader, NULL) == 0) pthread_detach(t);
     }
+#else
+    if (gVolumeDev >= 0) {
+      gVolume = system_volume();
+      if (gVolume >= 0) volume_report(gVolume);  // what iOS has now, before the first change
+    }
+    pthread_t t;
+    if (pthread_create(&t, NULL, volume_reader, NULL) == 0) pthread_detach(t);
+#endif
   }
 #if IDROID_AUDIO_MAC
   os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
@@ -955,14 +1063,24 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
   const int i = device_index(device);
   if (i < 0) return kAudioHardwareBadObjectError;
   pthread_mutex_lock(&gLock);
+#if !IDROID_AUDIO_MAC
+  if (i == kInput && !mic_available()) {
+    pthread_mutex_unlock(&gLock);
+    return kAudioHardwareBadObjectError;
+  }
+#endif
   if (gIOClients[i]++ == 0) {
     gPeriods[i] = 0;
     gAnchorHostTime[i] = mach_absolute_time();
 #if !IDROID_AUDIO_MAC
     if (i == kInput) {
       // Bound the work spent draining stale audio from the previous recording.
-      char stale[4096];
-      for (int j = 0; j < 16 && read(gMic, stale, sizeof stale) > 0; ++j) {}
+      atomic_fetch_add(&gMicReaders, 1);
+      if (atomic_load(&gMicPublished)) {
+        char stale[4096];
+        for (int j = 0; j < 16 && read(gMic, stale, sizeof stale) > 0; ++j) {}
+      }
+      atomic_fetch_sub(&gMicReaders, 1);
     }
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
 #endif
@@ -975,6 +1093,18 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
 
 static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
   const int i = device_index(device);
+#if !IDROID_AUDIO_MAC
+  if (i < 0 && device == kObjInput) {
+    pthread_mutex_lock(&gLock);
+    if (gIOClients[kInput] > 0) {
+      UInt32 n = --gIOClients[kInput];
+      pthread_mutex_unlock(&gLock);
+      os_log(gLog, "device %u: IO stopped after unplug (client %u, %u running)", device, client, n);
+      return kAudioHardwareNoError;
+    }
+    pthread_mutex_unlock(&gLock);
+  }
+#endif
   if (i < 0) return kAudioHardwareBadObjectError;
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]) --gIOClients[i];
@@ -1038,10 +1168,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     // Never wait for the host on the real-time thread. Missing frames stay silent.
     size_t size = (size_t)frames * kStereoFormat.mBytesPerFrame;
     memset(mainBuffer, 0, size);
-    if (mic_available()) {
+    atomic_fetch_add(&gMicReaders, 1);
+    if (atomic_load(&gMicPublished)) {
       write(gDemand, "R", 1);
       read(gMic, mainBuffer, size);
     }
+    atomic_fetch_sub(&gMicReaders, 1);
     return kAudioHardwareNoError;
   }
 #endif
@@ -1049,9 +1181,15 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
 #if !IDROID_AUDIO_MAC
   if (stream == kObjActuatorStream) {
     // A cycle the app has no room for is lost; where there is no app, volume_reader looks for it.
-    if (!atomic_load(&gHapticGone) &&
-        write(gHaptic, mainBuffer, (size_t)frames * kActuatorFormat.mBytesPerFrame) < 0 && errno != EAGAIN)
+    // Counted before the descriptor is loaded: the volume reader withdraws one and waits for this
+    // count to reach zero before closing it, so the number cannot be reused under a write. One
+    // load for both the check and the write, for the same reason.
+    atomic_fetch_add(&gHapticWriters, 1);
+    int fd = atomic_load(&gHaptic);
+    if (fd >= 0 &&
+        write(fd, mainBuffer, (size_t)frames * kActuatorFormat.mBytesPerFrame) < 0 && errno != EAGAIN)
       atomic_store(&gHapticGone, true);
+    atomic_fetch_sub(&gHapticWriters, 1);
     return kAudioHardwareNoError;
   }
 #endif

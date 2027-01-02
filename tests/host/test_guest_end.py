@@ -210,6 +210,7 @@ final class Kernel {
         Runnable nothing = () -> {};
         EndListener activity = new EndListener() {
             @Override public void onEnd(boolean restart) { did.add(restart ? "restarted" : "off"); }
+            @Override public boolean asksFirst() { return false; }
             @Override public void onFailure(boolean ran, boolean phantom, String why) {
                 did.add((ran ? "stopped" : "did not start") + (phantom ? ", phantom" : ", " + why));
             }

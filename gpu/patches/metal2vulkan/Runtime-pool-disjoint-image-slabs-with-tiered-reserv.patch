@@ -1,0 +1,1091 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:54:13 +0000
+Subject: [PATCH] Runtime: pool disjoint image slabs with tiered reserves and
+ loose reuse
+
+Consolidate tiered image-only slab pooling (Small 2 MiB cap 1, Medium 8 MiB cap 1, Large 64 MiB cap 2, Huge 128 MiB cap 2, Oversize > 128 MiB cap 0), heap-scaled pressure bounds (loose heap/64 clamped 128..=256 MiB, held heap/8 clamped 1536..=2048 MiB, 500 ms grace), FIFO/LRU loose eviction under pressure, quiet-pass 1-reserve parity, and Sides-checked loose reuse.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs |  18 +
+ crates/metal2vulkan-runtime/src/memory.rs | 297 ++++++++++-
+ crates/metal2vulkan-runtime/src/places.rs | 587 +++++++++++++++++++---
+ 3 files changed, 822 insertions(+), 80 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a9abb466f0f0abbe5a20256bbc02a52453ed7139..9bc12f8317771e786952b3d9fcc6ffb6f3104c6c 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -313,6 +313,10 @@ pub(crate) struct Core {
+     /// texture blocks ([`crate::places`]) pick from these when an image cannot use the buffer
+     /// Private memory type.
+     pub(crate) device_local_non_lazy: u32,
++    /// Heap-scaled loose image-block pressure drain bound (`crate::memory`).
++    pub(crate) loose_image_pressure_bytes: u64,
++    /// Heap-scaled image-only held-bytes pressure bound (`crate::places`).
++    pub(crate) image_pressure_held_bytes: u64,
+     unified_memory: bool,
+     /// The completion side's threads beside its two, each until one after it starts or the teardown
+     /// joins it ([`stand_by`]).
+@@ -1207,6 +1211,18 @@ impl Device {
+                         .property_flags
+                         .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+             });
++        let device_local_heap_bytes: u64 = capabilities
++            .memory
++            .memory_heaps_as_slice()
++            .iter()
++            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
++            .map(|heap| heap.size)
++            .max()
++            .unwrap_or(0);
++        let loose_image_pressure_bytes =
++            memory::loose_image_pressure_bytes(device_local_heap_bytes);
++        let image_pressure_held_bytes =
++            crate::places::image_pressure_held_bytes(device_local_heap_bytes);
+ 
+         let buffer_memory = floor::uncompressed(&capabilities, memory_types);
+ 
+@@ -1264,6 +1280,8 @@ impl Device {
+             device_local,
+             lazily_allocated,
+             device_local_non_lazy,
++            loose_image_pressure_bytes,
++            image_pressure_held_bytes,
+             unified_memory,
+             standbys: Mutex::new(Vec::new()),
+             render_area_granularity,
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 6be73f056fa0409936de49c0ba2c9d63b4364b08..a5475e09ef738996942a5ef807fdaa2acfb467ce 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1948,6 +1948,112 @@ pub(crate) enum Loose {
+     },
+ }
+ 
++/// Floor and ceiling for queued [`Loose::ImageBlock`] bytes past which the block-maker thread
++/// drains them ahead of its make-ahead allocations and idle rule, oldest first ([`loose_pick`]).
++const LOOSE_IMAGE_PRESSURE_BYTES: u64 = 128 * 1024 * 1024;
++const LOOSE_IMAGE_PRESSURE_MAX_BYTES: u64 = 256 * 1024 * 1024;
++/// How long an emptied [`Loose::ImageBlock`] waits in the loose queue for reuse before the
++/// block-maker thread frees it when below the device's pressure bound and not forced to drain.
++pub(crate) const LOOSE_IMAGE_GRACE_NANOS: u64 = 500_000_000;
++
++pub(crate) fn loose_image_pressure_bytes(device_local_heap_bytes: u64) -> u64 {
++    (device_local_heap_bytes / 64).clamp(LOOSE_IMAGE_PRESSURE_BYTES, LOOSE_IMAGE_PRESSURE_MAX_BYTES)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LooseFreeReason {
++    Pressure,
++    ForceDrain,
++    Other,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LooseDue {
++    Free(usize, LooseFreeReason),
++    KeepUntil(u64),
++}
++
++/// Which entry of the loose queue the block-maker thread frees next, of `(is_image_block, bytes)`:
++/// oldest overall below `pressure_bytes`, and oldest image block (FIFO/LRU) at or above it.
++fn loose_pick(entries: &[(bool, u64)], pressure_bytes: u64) -> usize {
++    let queued: u64 = entries
++        .iter()
++        .filter(|(image, _)| *image)
++        .map(|(_, bytes)| *bytes)
++        .sum();
++    if queued < pressure_bytes {
++        return 0;
++    }
++    entries.iter().position(|(image, _)| *image).unwrap_or(0)
++}
++
++/// Picks a loose queue entry `(is_image_block, bytes, queued_at)` to free now or reports the
++/// earliest pool clock time when a grace-held [`Loose::ImageBlock`] expires.
++fn loose_pick_due(
++    entries: &[(bool, u64, u64)],
++    clock: u64,
++    force_drain: bool,
++    pressure_bytes: u64,
++) -> Option<LooseDue> {
++    if entries.is_empty() {
++        return None;
++    }
++    let queued: u64 = entries
++        .iter()
++        .filter(|(image, _, _)| *image)
++        .map(|(_, bytes, _)| *bytes)
++        .sum();
++    if queued >= pressure_bytes {
++        let pick_entries: Vec<(bool, u64)> =
++            entries.iter().map(|&(image, bytes, _)| (image, bytes)).collect();
++        return Some(LooseDue::Free(
++            loose_pick(&pick_entries, pressure_bytes),
++            LooseFreeReason::Pressure,
++        ));
++    }
++    if force_drain {
++        return Some(LooseDue::Free(0, LooseFreeReason::ForceDrain));
++    }
++    let mut earliest_due: Option<u64> = None;
++    for (index, &(image, _, queued_at)) in entries.iter().enumerate() {
++        if !image || clock.saturating_sub(queued_at) >= LOOSE_IMAGE_GRACE_NANOS {
++            return Some(LooseDue::Free(index, LooseFreeReason::Other));
++        }
++        let due = queued_at.saturating_add(LOOSE_IMAGE_GRACE_NANOS);
++        earliest_due = Some(earliest_due.map_or(due, |cur| cur.min(due)));
++    }
++    earliest_due.map(LooseDue::KeepUntil)
++}
++
++/// Which queued entry a placement may reuse whole, of `(is_image_block, memory_type, bytes, sides_fit)`:
++/// the smallest image block of `memory_type` holding `block_len` bytes with at most `max_waste`
++/// bytes past it whose `Sides` fit the new placement, stopping at the first exact fit.
++fn loose_reuse_pick(
++    entries: impl IntoIterator<Item = (bool, u32, u64, bool)>,
++    memory_type: u32,
++    block_len: u64,
++    max_waste: u64,
++) -> Option<usize> {
++    let mut best = None;
++    for (index, (image, mt, bytes, sides_fit)) in entries.into_iter().enumerate() {
++        if !image
++            || !sides_fit
++            || mt != memory_type
++            || bytes < block_len
++            || bytes - block_len > max_waste
++        {
++            continue;
++        }
++        if bytes == block_len {
++            return Some(index);
++        }
++        if best.is_none_or(|(_, size)| bytes < size) {
++            best = Some((index, bytes));
++        }
++    }
++    best.map(|(index, _)| index)
++}
++
+ impl Loose {
+     /// Its memory's bytes, which count in
+     /// [`Gauges::unfreed_bytes`](crate::Gauges::unfreed_bytes) from its give-back to its free.
+@@ -3749,6 +3855,46 @@ impl Pool {
+         self.wake(&mut state);
+     }
+ 
++    /// Takes a queued [`Loose::ImageBlock`] back whole for a placement of `block_len` bytes in
++    /// `memory_type` where `sides.hold(bytes, fits)` permits reuse. Lock order: callers may hold
++    /// `places`' `image_alloc` but never `image_blocks`.
++    pub(crate) fn take_loose_image_block(
++        &self,
++        memory_type: u32,
++        block_len: u64,
++        max_waste: u64,
++        fits: crate::places::Fits,
++    ) -> Option<(vk::DeviceMemory, u64, u64, crate::places::Sides)> {
++        let mut state = self.lock();
++        let entries = state.loose.iter().map(|(entry, _)| match entry {
++            Loose::ImageBlock {
++                memory_type,
++                bytes,
++                sides,
++                ..
++            } => (true, *memory_type, *bytes, sides.hold(*bytes, fits)),
++            _ => (false, 0, 0, false),
++        });
++        let at = loose_reuse_pick(entries, memory_type, block_len, max_waste)?;
++        let (
++            Loose::ImageBlock {
++                memory,
++                bytes,
++                charged,
++                sides,
++                ..
++            },
++            _,
++        ) = state.loose.remove(at)?
++        else {
++            return None;
++        };
++        drop(state);
++        self.counters.fall(Gauge::ReleasesWaiting);
++        self.counters.fall_by(Gauge::UnfreedBytes, bytes);
++        Some((memory, bytes, charged, sides))
++    }
++
+     /// Wakes the block-maker thread to weigh what another part of the device made idle: a
+     /// preprocess region ([`crate::indirect`]), or a parameter ring block ([`crate::ring`]).
+     pub(crate) fn nudge(&self) {
+@@ -4426,6 +4572,12 @@ pub(crate) fn run(core: Arc<Core>) {
+         // moment was given back.
+         let mut polling = false;
+         let mut waiting: Option<u64> = None;
++        let mut loose_wake_at: Option<u64> = None;
++        let held_pressure =
++            core.counters.live(Gauge::TextureBlockHeldBytes) > core.image_pressure_held_bytes;
++        let force_drain = quiet || held_pressure || state.inline_short != 0;
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        let force_drain = force_drain || state.short_asked;
+         let moment = core.submit_calls.moment();
+         let full = core.counters.live(Gauge::UnfreedBytes) > MOMENT_BYTES
+             || state.owned.len() + state.loose.len() > MOMENT_PIECES;
+@@ -4459,18 +4611,36 @@ pub(crate) fn run(core: Arc<Core>) {
+                     waiting = Some(at);
+                 }
+             }
+-            let Some(&(_, at)) = state.loose.front() else {
+-                break 'given false;
++            let loose_due = {
++                let entries: Vec<(bool, u64, u64)> = state
++                    .loose
++                    .iter()
++                    .map(|(entry, at)| match entry {
++                        Loose::ImageBlock { bytes, .. } => (true, *bytes, *at),
++                        other => (false, other.bytes(), 0),
++                    })
++                    .collect();
++                loose_pick_due(&entries, clock, force_drain, core.loose_image_pressure_bytes)
+             };
+-            if !due(at) {
+-                waiting = Some(waiting.map_or(at, |other| other.min(at)));
+-                break 'given false;
+-            }
+-            if !moment {
+-                core.counters.count(Metric::FreesPastMoment);
++            match loose_due {
++                None => break 'given false,
++                Some(LooseDue::KeepUntil(due_at)) => {
++                    loose_wake_at = Some(due_at);
++                    break 'given false;
++                }
++                Some(LooseDue::Free(at_index, reason)) => {
++                    let at = state.loose[at_index].1;
++                    if reason != LooseFreeReason::Pressure && !due(at) {
++                        waiting = Some(waiting.map_or(at, |other| other.min(at)));
++                        break 'given false;
++                    }
++                    if !moment {
++                        core.counters.count(Metric::FreesPastMoment);
++                    }
++                    (state, _) = loose_step_at(&core, state, at_index);
++                    true
++                }
+             }
+-            (state, _) = loose_step(&core, state);
+-            true
+         };
+         // The idle rule. Quiet, everything idle is due but the reserve of a store that holds a
+         // block.
+@@ -4502,6 +4672,12 @@ pub(crate) fn run(core: Arc<Core>) {
+                 events: None,
+             });
+         }
++        if let Some(at) = loose_wake_at {
++            wake = wake.min(Wake {
++                at: Some(at),
++                events: None,
++            });
++        }
+         // A pass that freed memory given back did something: the next looks again.
+         if gave {
+             continue;
+@@ -4765,6 +4941,15 @@ fn idle_step<'a>(
+         // spans retire in a retirement round, which wakes the thread where `held` is set: stored
+         // before the region's look at the completed work, as `oldest_over` stores it.
+         drop(state);
++        if matches!(pass, Pass::Quiet | Pass::Short) {
++            let freed_images = core.places.free_idle_image_blocks(core, pass == Pass::Quiet);
++            if freed_images > 0 {
++                pool.frees_done
++                    .fetch_add(freed_images as u64, Ordering::Relaxed);
++                let _notify = pool.lock();
++                pool.changed.notify_all();
++            }
++        }
+         pool.awaiting.store(true, Ordering::SeqCst);
+         // The device tests' gate in this window, where they set one.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -4923,10 +5108,18 @@ fn given_step<'a>(
+ /// `state` dropped: true where there was one. On the block-maker thread ([`run`]), and in the pass
+ /// of a call short of memory ([`free_idle_inline`]).
+ fn loose_step<'a>(
++    core: &'a Core,
++    state: MutexGuard<'a, State>,
++) -> (MutexGuard<'a, State>, bool) {
++    loose_step_at(core, state, 0)
++}
++
++fn loose_step_at<'a>(
+     core: &'a Core,
+     mut state: MutexGuard<'a, State>,
++    at_index: usize,
+ ) -> (MutexGuard<'a, State>, bool) {
+-    let Some((loose, _)) = state.loose.pop_front() else {
++    let Some((loose, _)) = state.loose.remove(at_index) else {
+         return (state, false);
+     };
+     let free = Freeing::begin(&core.pool, &mut state);
+@@ -6846,3 +7039,85 @@ mod dmabuf_fit_tests {
+         assert!(!dma_heap_memory_type_compatible(32, u32::MAX, u32::MAX));
+     }
+ }
++
++#[cfg(test)]
++mod loose_pick_tests {
++    use super::*;
++
++    #[test]
++    fn loose_image_pressure_bytes_scales_heap_and_clamps() {
++        let mib = 1024 * 1024;
++        let gib = 1024 * mib;
++        assert_eq!(loose_image_pressure_bytes(0), 128 * mib);
++        assert_eq!(loose_image_pressure_bytes(8 * gib), 128 * mib);
++        assert_eq!(loose_image_pressure_bytes(12 * gib), 192 * mib);
++        assert_eq!(loose_image_pressure_bytes(15_838_535_680), 15_838_535_680 / 64);
++        assert_eq!(loose_image_pressure_bytes(32 * gib), 256 * mib);
++    }
++
++    #[test]
++    fn loose_pick_uses_fifo_lru_under_pressure() {
++        let mib = 1024 * 1024;
++        let bound = LOOSE_IMAGE_PRESSURE_BYTES;
++        assert_eq!(loose_pick(&[(false, 512 * mib), (true, 24 * mib)], bound), 0);
++        let entries = [
++            (false, 512 * mib),
++            (true, 24 * mib),
++            (true, 80 * mib),
++            (true, 24 * mib),
++        ];
++        assert_eq!(loose_pick(&entries, bound), 1);
++        assert_eq!(loose_pick(&[(true, 64 * mib), (true, 64 * mib)], bound), 0);
++    }
++
++    #[test]
++    fn loose_pick_due_respects_grace_force_drain_and_pressure() {
++        let mib = 1024 * 1024;
++        let bound = LOOSE_IMAGE_PRESSURE_BYTES;
++        let g = LOOSE_IMAGE_GRACE_NANOS;
++        assert_eq!(g, 500_000_000);
++        let t0 = 1_000_000_000u64;
++        assert_eq!(loose_pick_due(&[], t0, false, bound), None);
++        let young = [(true, 64 * mib, t0 + 20), (true, 32 * mib, t0)];
++        assert_eq!(
++            loose_pick_due(&young, t0 + 250_000_000, false, bound),
++            Some(LooseDue::KeepUntil(t0 + g))
++        );
++        assert_eq!(
++            loose_pick_due(&young, t0 + g, false, bound),
++            Some(LooseDue::Free(1, LooseFreeReason::Other))
++        );
++        assert_eq!(
++            loose_pick_due(&young, t0 + 20, true, bound),
++            Some(LooseDue::Free(0, LooseFreeReason::ForceDrain))
++        );
++        let pressured = [
++            (false, 256 * mib, 0),
++            (true, 64 * mib, t0),
++            (true, 128 * mib, t0 + 10),
++        ];
++        assert_eq!(
++            loose_pick_due(&pressured, t0 + 10, false, bound),
++            Some(LooseDue::Free(1, LooseFreeReason::Pressure))
++        );
++    }
++
++    #[test]
++    fn loose_reuse_pick_checks_sides_exact_fit_and_waste_bound() {
++        let mib = 1024 * 1024;
++        let entries = [
++            (false, 6, 27 * mib, true),
++            (true, 6, 27 * mib, false),
++            (true, 6, 40 * mib, true),
++            (true, 6, 27 * mib, true),
++            (true, 6, 27 * mib + mib / 2, true),
++            (true, 7, 27 * mib, true),
++        ];
++        assert_eq!(loose_reuse_pick(entries, 6, 27 * mib, mib), Some(3));
++        let near = [(true, 6, 40 * mib, true), (true, 6, 27 * mib + mib / 2, true)];
++        assert_eq!(loose_reuse_pick(near, 6, 27 * mib, mib), Some(1));
++        assert_eq!(loose_reuse_pick(near, 6, 27 * mib, mib / 4), None);
++        let bad = [(true, 6, 27 * mib, false), (true, 7, 27 * mib, true)];
++        assert_eq!(loose_reuse_pick(bad, 6, 27 * mib, mib), None);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 0422f8e0660d0fe7d404dc36ca80bdb923fa7cf3..af4580bff2ad9bc6a474ddbe2f208f6bee791644 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -113,11 +113,163 @@ impl Sides {
+     }
+ }
+ 
++/// Size class for pure image-only texture pool blocks.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ImageTier {
++    Small,
++    Medium,
++    Large,
++    Huge,
++    Oversize,
++}
++
++impl ImageTier {
++    /// Whether this tier sub-allocates multiple images from fixed-size pooled slabs.
++    pub(crate) const fn is_pooled(self) -> bool {
++        !matches!(self, ImageTier::Oversize)
++    }
++
++    /// Maximum idle warm reserve slabs kept per `(memory_type, tier)` below the pressure bound.
++    pub(crate) const fn warm_reserve_cap(self) -> usize {
++        match self {
++            ImageTier::Small | ImageTier::Medium => 1,
++            ImageTier::Large | ImageTier::Huge => 2,
++            ImageTier::Oversize => 0,
++        }
++    }
++}
++
++pub(crate) const IMAGE_SMALL_MAX: u64 = 256 * 1024;
++pub(crate) const IMAGE_SMALL_BLOCK_LEN: u64 = 2 * 1024 * 1024;
++pub(crate) const IMAGE_MEDIUM_MAX: u64 = 4 * 1024 * 1024;
++pub(crate) const IMAGE_MEDIUM_BLOCK_LEN: u64 = 8 * 1024 * 1024;
++pub(crate) const IMAGE_LARGE_MAX: u64 = 64 * 1024 * 1024;
++pub(crate) const IMAGE_LARGE_BLOCK_LEN: u64 = 64 * 1024 * 1024;
++pub(crate) const IMAGE_HUGE_MAX: u64 = 128 * 1024 * 1024;
++pub(crate) const IMAGE_HUGE_BLOCK_LEN: u64 = 128 * 1024 * 1024;
++
++/// Floor and ceiling for the image-only blocks' held bytes past which idle reserves are reclaimed
++/// on an allocation slow path and the block-maker thread force-drains queued loose image blocks.
++pub(crate) const IMAGE_PRESSURE_HELD_BYTES: u64 = 1536 * 1024 * 1024;
++pub(crate) const IMAGE_PRESSURE_HELD_MAX_BYTES: u64 = 2048 * 1024 * 1024;
++
++pub(crate) fn image_pressure_held_bytes(device_local_heap_bytes: u64) -> u64 {
++    (device_local_heap_bytes / 8).clamp(IMAGE_PRESSURE_HELD_BYTES, IMAGE_PRESSURE_HELD_MAX_BYTES)
++}
++
++/// Whether the idle image-only reserves are due a reclaim under held pressure.
++pub(crate) fn idle_reclaim_due(held: u64, idle_bytes: u64, bound: u64) -> bool {
++    held > bound && idle_bytes > 0
++}
++
++/// Whether an emptied image-only block stays as a warm reserve for its `(memory_type, tier)`.
++pub(crate) fn keep_warm_reserve(
++    tier: ImageTier,
++    other_idle_count: usize,
++    held: u64,
++    bound: u64,
++) -> bool {
++    other_idle_count < tier.warm_reserve_cap() && held <= bound
++}
++
++/// Marks which entries of `(memory_type, tier, live)` should be freed in an idle sweep.
++/// When `keep_quiet_reserves` is set while at least one block is live and total held bytes are
++/// within `bound`, at most one idle reserve stays per pooled `(memory_type, tier)`.
++pub(crate) fn idle_blocks_to_free(
++    blocks: &[(u32, ImageTier, usize)],
++    held: u64,
++    bound: u64,
++    keep_quiet_reserves: bool,
++) -> Vec<bool> {
++    let any_live = blocks.iter().any(|(_, _, live)| *live > 0);
++    let retain_one = keep_quiet_reserves && any_live && held <= bound;
++    let mut kept: Vec<(u32, ImageTier)> = Vec::new();
++    blocks
++        .iter()
++        .map(|&(memory_type, tier, live)| {
++            if live > 0 {
++                return false;
++            }
++            if retain_one && tier.is_pooled() && !kept.contains(&(memory_type, tier)) {
++                kept.push((memory_type, tier));
++                return false;
++            }
++            true
++        })
++        .collect()
++}
++
++/// Picks the size tier and slab length for an image-only allocation of `len` bytes.
++pub(crate) fn image_tier(len: u64) -> (ImageTier, u64) {
++    if len <= IMAGE_SMALL_MAX {
++        (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN)
++    } else if len <= IMAGE_MEDIUM_MAX {
++        (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN)
++    } else if len <= IMAGE_LARGE_MAX {
++        (ImageTier::Large, IMAGE_LARGE_BLOCK_LEN)
++    } else if len <= IMAGE_HUGE_MAX {
++        (ImageTier::Huge, IMAGE_HUGE_BLOCK_LEN)
++    } else {
++        (ImageTier::Oversize, len)
++    }
++}
++
++/// The most bytes past `block_len` a queued loose block may hold and still be reused whole:
++/// an eighth of the block, at most 8 MiB.
++pub(crate) fn reuse_max_waste(block_len: u64) -> u64 {
++    (block_len / 8).min(8 * 1024 * 1024)
++}
++
++/// Returns candidate block indices for `(memory_type, tier)`, ordering active blocks (`live > 0`)
++/// fullest-first before idle reserve blocks (`live == 0`). `Oversize` blocks never share.
++pub(crate) fn select_image_block_order(
++    blocks: &[(u32, ImageTier, usize, u64)],
++    memory_type: u32,
++    tier: ImageTier,
++) -> Vec<usize> {
++    if !tier.is_pooled() {
++        return Vec::new();
++    }
++    let mut indices: Vec<usize> = blocks
++        .iter()
++        .enumerate()
++        .filter(|(_, (mt, t, _, _))| *mt == memory_type && *t == tier)
++        .map(|(i, _)| i)
++        .collect();
++    indices.sort_by(|&a, &b| {
++        let (_, _, live_a, placed_a) = blocks[a];
++        let (_, _, live_b, placed_b) = blocks[b];
++        (live_b > 0)
++            .cmp(&(live_a > 0))
++            .then_with(|| placed_b.cmp(&placed_a))
++            .then_with(|| a.cmp(&b))
++    });
++    indices
++}
++
++/// Serialize allocations, but let a single-tenant Oversize block reuse a fitting
++/// retired block before acquiring the allocator lock (even when uncontended).
++fn image_slot<T>(
++    alloc: &Mutex<()>,
++    oversize: bool,
++    take: impl FnOnce() -> Option<T>,
++) -> (Option<std::sync::MutexGuard<'_, ()>>, Option<T>) {
++    if oversize {
++        if let Some(block) = take() {
++            return (None, Some(block));
++        }
++    }
++    (Some(lock(alloc)), None)
++}
++
+ /// One set of blocks: Private pool blocks for images compatible with the buffer Private memory
+-/// type, and pure `VkDeviceMemory` image-only blocks grouped by memory type for images whose
+-/// requirements exclude that type.
++/// type, and pure `VkDeviceMemory` image-only blocks grouped by memory type and size tier for
++/// images whose requirements exclude that type.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
++    /// Serializes only the slow allocation path of `place_image`. Lock order:
++    /// `image_alloc` -> `image_blocks` (never reversed), and `image_alloc` -> `pool`.
++    image_alloc: Mutex<()>,
+     image_blocks: Mutex<ImageBlocks>,
+ }
+ 
+@@ -140,6 +292,7 @@ struct PlaceBlock {
+ struct ImagePlaceBlock {
+     id: u64,
+     memory_type: u32,
++    tier: ImageTier,
+     memory: vk::DeviceMemory,
+     len: u64,
+     charged: u64,
+@@ -306,6 +459,7 @@ impl Places {
+     pub(crate) fn new() -> Places {
+         Places {
+             blocks: Mutex::new(Vec::new()),
++            image_alloc: Mutex::new(()),
+             image_blocks: Mutex::new(ImageBlocks {
+                 next_id: 1,
+                 blocks: Vec::new(),
+@@ -378,84 +532,187 @@ impl Places {
+ 
+     /// A place `fits` asks for in a pure `VkDeviceMemory` block of `memory_type` (with no
+     /// `VkBuffer`), for images whose requirements exclude the buffer Private memory type. Uses
+-    /// Private-unit blocks for placements up to the unit length, or an empty block of at least
+-    /// `len` (allocating one of `len`) for larger placements.
++    /// fixed-size pooled slabs (`Small` 2 MiB, `Medium` 8 MiB, `Large` 64 MiB, `Huge` 128 MiB)
++    /// packed fullest-first, and single-tenant exact-fit blocks for `Oversize` (> 128 MiB).
+     pub(crate) fn place_image(
+         &self,
+         core: &Core,
+         memory_type: u32,
+         fits: Fits,
+     ) -> Result<(Place, vk::DeviceMemory), Error> {
+-        let unit_len = core.pool.store_unit_len(Store::Private);
+         let len = fits.len.next_multiple_of(IMAGE_UNIT);
+         let fits = Fits { len, ..fits };
+-        let serves = |block: &ImagePlaceBlock| {
+-            block.memory_type == memory_type
+-                && match len <= unit_len {
+-                    true => block.len == unit_len,
+-                    false => block.live == 0 && block.len >= len,
++        let (tier, block_len) = image_tier(len);
++        let pooled = tier.is_pooled();
++        let try_existing = |state: &mut ImageBlocks| -> Option<(Place, vk::DeviceMemory)> {
++            let summary: Vec<(u32, ImageTier, usize, u64)> = state
++                .blocks
++                .iter()
++                .map(|b| (b.memory_type, b.tier, b.live, b.placed))
++                .collect();
++            for idx in select_image_block_order(&summary, memory_type, tier) {
++                if let Some(found) = state.blocks[idx].take(&core.counters, fits) {
++                    return Some(found);
+                 }
++            }
++            None
+         };
+-        let mut state = lock(&self.image_blocks);
+-        loop {
+-            for block in state.blocks.iter_mut().filter(|block| serves(block)) {
+-                if let Some(found) = block.take(&core.counters, fits) {
++        if pooled {
++            let mut state = lock(&self.image_blocks);
++            if let Some(found) = try_existing(&mut state) {
++                return Ok(found);
++            }
++        }
++        let max_waste = if pooled { 0 } else { reuse_max_waste(block_len) };
++        let take_loose =
++            || core
++                .pool
++                .take_loose_image_block(memory_type, block_len, max_waste, fits);
++        let (alloc, mut reused) = image_slot(&self.image_alloc, !pooled, take_loose);
++        if reused.is_none() {
++            if pooled {
++                let mut state = lock(&self.image_blocks);
++                if let Some(found) = try_existing(&mut state) {
++                    drop(state);
++                    drop(alloc);
+                     return Ok(found);
+                 }
+             }
+-            drop(state);
+-            let block_len = len.max(unit_len);
+-            let allocate = vk::MemoryAllocateInfo::default()
+-                .allocation_size(block_len)
+-                .memory_type_index(memory_type);
+-            // SAFETY: `memory_type` is a non-lazy device-local type allowed by the image's
+-            // requirements with no dedicated allocation requirement; `bits` names only
+-            // `memory_type`, so no spill is attempted.
+-            let taken = unsafe {
+-                memory::allocate_spilling(
+-                    core,
+-                    MemoryClass::Private,
+-                    1u32 << memory_type,
+-                    &allocate,
+-                    block_len,
+-                    Some(Site::TextureBlock),
+-                )
+-            };
+-            let (memory, took) = match taken {
+-                Ok(made) => made,
+-                Err(Error::Limit(Limit::HostMemory { .. })) => {
+-                    return Err(Error::out_of_device_memory());
+-                }
+-                Err(error) => return Err(error),
++            self.reclaim_idle_under_pressure(core);
++            reused = take_loose();
++        }
++        if let Some((memory, bytes, charged, mut sides)) = reused {
++            let mut free = Ranges::new(bytes);
++            let offset = match fits.depth_stencil {
++                true => free.take_last(len, fits.align, sides.low),
++                false => free.take_below(len, fits.align, sides.high),
+             };
+-            state = lock(&self.image_blocks);
+-            let id = state.next_id;
+-            state.next_id += 1;
+-            core.counters
+-                .rise_by(Gauge::TextureBlockHeldBytes, block_len);
+-            state.blocks.push(ImagePlaceBlock {
+-                id,
+-                memory_type,
+-                memory,
+-                len: block_len,
+-                charged: took.charged,
+-                sides: Sides::new(block_len),
+-                free: Ranges::new(block_len),
+-                live: 0,
+-                placed: 0,
+-            });
++            if let Some(offset) = offset {
++                sides.note(fits, offset);
++                let mut state = lock(&self.image_blocks);
++                let id = state.next_id;
++                state.next_id += 1;
++                // No held-bytes or host-bytes rise: the allocation was never freed.
++                let mut block = ImagePlaceBlock {
++                    id,
++                    memory_type,
++                    tier,
++                    memory,
++                    len: bytes,
++                    charged,
++                    sides,
++                    free,
++                    live: 0,
++                    placed: 0,
++                };
++                block.count(&core.counters, len, true);
++                state.blocks.push(block);
++                drop(state);
++                drop(alloc);
++                let place = Place {
++                    kind: PlaceKind::Image(id),
++                    offset,
++                    len,
++                };
++                return Ok((place, memory));
++            }
++            // Return the block to the queue and fall through to a fresh allocation.
++            // SAFETY: nothing was bound to `memory` since its give-back.
++            unsafe {
++                core.pool.give_back_loose(Loose::ImageBlock {
++                    memory,
++                    bytes,
++                    charged,
++                    memory_type,
++                    sides,
++                });
++            }
+         }
++        let _alloc = alloc.unwrap_or_else(|| lock(&self.image_alloc));
++        let allocate = vk::MemoryAllocateInfo::default()
++            .allocation_size(block_len)
++            .memory_type_index(memory_type);
++        // SAFETY: `memory_type` is a non-lazy device-local type allowed by the image's
++        // requirements with no dedicated allocation requirement; `bits` names only
++        // `memory_type`, so no spill is attempted.
++        let taken = unsafe {
++            memory::allocate_spilling(
++                core,
++                MemoryClass::Private,
++                1u32 << memory_type,
++                &allocate,
++                block_len,
++                Some(Site::TextureBlock),
++            )
++        };
++        let (memory, took) = match taken {
++            Ok(made) => made,
++            Err(Error::Limit(Limit::HostMemory { .. })) => {
++                return Err(Error::out_of_device_memory());
++            }
++            Err(error) => return Err(error),
++        };
++        let mut free = Ranges::new(block_len);
++        let mut sides = Sides::new(block_len);
++        let offset = match fits.depth_stencil {
++            true => free.take_last(len, fits.align, sides.low),
++            false => free.take_below(len, fits.align, sides.high),
++        };
++        let Some(offset) = offset else {
++            // SAFETY: nothing was bound to `memory`.
++            unsafe { core.device.free_memory(memory, None) };
++            core.counters.fall(Gauge::Blocks);
++            core.counters.fall_by(Gauge::HostBytes, took.charged);
++            return Err(Error::out_of_device_memory());
++        };
++        sides.note(fits, offset);
++        let mut state = lock(&self.image_blocks);
++        let id = state.next_id;
++        state.next_id += 1;
++        core.counters
++            .rise_by(Gauge::TextureBlockHeldBytes, block_len);
++        let mut block = ImagePlaceBlock {
++            id,
++            memory_type,
++            tier,
++            memory,
++            len: block_len,
++            charged: took.charged,
++            sides,
++            free,
++            live: 0,
++            placed: 0,
++        };
++        block.count(&core.counters, len, true);
++        state.blocks.push(block);
++        let place = Place {
++            kind: PlaceKind::Image(id),
++            offset,
++            len,
++        };
++        Ok((place, memory))
+     }
+ 
+     /// Frees `place`. Where a pool block empties, it goes back to the pool. Where an image-only
+-    /// block empties, one unit reserve block per `memory_type` stays warm and any others are
+-    /// handed to the block-maker thread to free.
++    /// block empties, up to `tier.warm_reserve_cap()` warm reserves per `(memory_type, tier)` stay
++    /// for pooled tiers; `Oversize` blocks and extra idle reserves go to the block-maker thread.
+     pub(crate) fn release(&self, core: &Core, place: Place) {
+-        self.release_to(&core.counters, &core.pool, place);
++        self.release_with_bound(&core.counters, &core.pool, place, core.image_pressure_held_bytes);
+     }
+ 
+     /// As [`release`](Self::release), to `pool`.
++    #[allow(dead_code)]
+     pub(crate) fn release_to(&self, counters: &Counters, pool: &Pool, place: Place) {
++        self.release_with_bound(counters, pool, place, IMAGE_PRESSURE_HELD_BYTES);
++    }
++
++    fn release_with_bound(
++        &self,
++        counters: &Counters,
++        pool: &Pool,
++        place: Place,
++        pressure_held_bytes: u64,
++    ) {
+         let block_len = pool.store_unit_len(Store::Private);
+         match place.kind {
+             PlaceKind::Pool(block_id) => {
+@@ -487,15 +744,20 @@ impl Places {
+                 block.count(counters, place.len, false);
+                 if block.live == 0 {
+                     let mem_type = block.memory_type;
+-                    let is_unit = block.len == block_len;
+-                    let has_other_idle_unit = is_unit
+-                        && state.blocks.iter().enumerate().any(|(i, other)| {
+-                            i != index
++                    let tier = block.tier;
++                    let other_idle_count = state
++                        .blocks
++                        .iter()
++                        .enumerate()
++                        .filter(|(i, other)| {
++                            *i != index
+                                 && other.memory_type == mem_type
+-                                && other.len == block_len
++                                && other.tier == tier
+                                 && other.live == 0
+-                        });
+-                    if is_unit && !has_other_idle_unit {
++                        })
++                        .count();
++                    let held: u64 = state.blocks.iter().map(|block| block.len).sum();
++                    if keep_warm_reserve(tier, other_idle_count, held, pressure_held_bytes) {
+                         return;
+                     }
+                     let emptied = state.blocks.remove(index);
+@@ -516,19 +778,50 @@ impl Places {
+         }
+     }
+ 
+-    /// Frees every idle image-only reserve block under memory pressure, without holding
+-    /// `core.pool`'s lock, returning how many blocks were freed.
++    fn reclaim_idle_under_pressure(&self, core: &Core) -> usize {
++        let (held, idle_bytes) = {
++            let state = lock(&self.image_blocks);
++            let held: u64 = state.blocks.iter().map(|b| b.len).sum();
++            let idle_bytes: u64 = state
++                .blocks
++                .iter()
++                .filter(|b| b.live == 0)
++                .map(|b| b.len)
++                .sum();
++            (held, idle_bytes)
++        };
++        match idle_reclaim_due(held, idle_bytes, core.image_pressure_held_bytes) {
++            true => self.free_idle_image_blocks(core, false),
++            false => 0,
++        }
++    }
++
++    /// Frees idle image-only reserve blocks without holding `core.pool`'s lock, returning how
++    /// many blocks were freed. When `keep_quiet_reserves` is set while live blocks remain within
++    /// the pressure bound, one idle slab stays per pooled `(memory_type, tier)`.
+     pub(crate) fn free_idle_image_blocks(
+         &self,
+         core: &Core,
+-        _keep_quiet_reserves: bool,
++        keep_quiet_reserves: bool,
+     ) -> usize {
+         let idle: Vec<ImagePlaceBlock> = {
+             let mut state = lock(&self.image_blocks);
++            let held: u64 = state.blocks.iter().map(|block| block.len).sum();
++            let summary: Vec<(u32, ImageTier, usize)> = state
++                .blocks
++                .iter()
++                .map(|b| (b.memory_type, b.tier, b.live))
++                .collect();
++            let free_mask = idle_blocks_to_free(
++                &summary,
++                held,
++                core.image_pressure_held_bytes,
++                keep_quiet_reserves,
++            );
+             let mut kept = Vec::with_capacity(state.blocks.len());
+             let mut freed = Vec::new();
+-            for block in state.blocks.drain(..) {
+-                if block.live == 0 {
++            for (block, should_free) in state.blocks.drain(..).zip(free_mask) {
++                if should_free {
+                     freed.push(block);
+                 } else {
+                     kept.push(block);
+@@ -733,3 +1026,159 @@ mod tests {
+         assert_eq!(seen_default, Some(PRIVATE_ALLOCATION_LEN));
+     }
+ }
++
++#[cfg(test)]
++mod image_tier_tests {
++    use super::*;
++
++    #[test]
++    fn image_tier_segregates_pooled_slabs_and_exact_oversize() {
++        assert_eq!(image_tier(1), (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_SMALL_MAX), (ImageTier::Small, IMAGE_SMALL_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_SMALL_MAX + 1), (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_MEDIUM_MAX), (ImageTier::Medium, IMAGE_MEDIUM_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_MEDIUM_MAX + 1), (ImageTier::Large, IMAGE_LARGE_BLOCK_LEN));
++        assert_eq!(image_tier(11_400_000), (ImageTier::Large, IMAGE_LARGE_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_LARGE_MAX), (ImageTier::Large, IMAGE_LARGE_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_LARGE_MAX + 1), (ImageTier::Huge, IMAGE_HUGE_BLOCK_LEN));
++        assert_eq!(image_tier(116 * 1024 * 1024), (ImageTier::Huge, IMAGE_HUGE_BLOCK_LEN));
++        assert_eq!(image_tier(IMAGE_HUGE_MAX), (ImageTier::Huge, IMAGE_HUGE_BLOCK_LEN));
++        let oversize_len = IMAGE_HUGE_MAX + 4096;
++        assert_eq!(image_tier(oversize_len), (ImageTier::Oversize, oversize_len));
++        assert!(ImageTier::Small.is_pooled());
++        assert!(ImageTier::Medium.is_pooled());
++        assert!(ImageTier::Large.is_pooled());
++        assert!(ImageTier::Huge.is_pooled());
++        assert!(!ImageTier::Oversize.is_pooled());
++    }
++
++    #[test]
++    fn select_image_block_order_packs_pooled_tiers_fullest_first_and_isolates_oversize() {
++        let blocks = [
++            (6, ImageTier::Small, 0, 0),
++            (6, ImageTier::Small, 2, 100_000),
++            (6, ImageTier::Medium, 5, 3_000_000),
++            (12, ImageTier::Small, 4, 500_000),
++            (6, ImageTier::Small, 3, 250_000),
++            (6, ImageTier::Large, 0, 0),
++            (6, ImageTier::Large, 1, 22_000_000),
++            (6, ImageTier::Large, 2, 44_000_000),
++            (6, ImageTier::Huge, 0, 0),
++            (6, ImageTier::Huge, 1, 116_000_000),
++            (6, ImageTier::Oversize, 0, 0),
++        ];
++        assert_eq!(select_image_block_order(&blocks, 6, ImageTier::Small), vec![4, 1, 0]);
++        assert_eq!(select_image_block_order(&blocks, 6, ImageTier::Medium), vec![2]);
++        assert_eq!(select_image_block_order(&blocks, 6, ImageTier::Large), vec![7, 6, 5]);
++        assert_eq!(select_image_block_order(&blocks, 6, ImageTier::Huge), vec![9, 8]);
++        assert_eq!(select_image_block_order(&blocks, 6, ImageTier::Oversize), Vec::<usize>::new());
++    }
++
++    #[test]
++    fn image_pressure_and_reuse_waste_scale_correctly() {
++        let mib = 1024 * 1024;
++        let gib = 1024 * mib;
++        assert_eq!(image_pressure_held_bytes(0), 1536 * mib);
++        assert_eq!(image_pressure_held_bytes(12 * gib), 1536 * mib);
++        assert_eq!(image_pressure_held_bytes(14 * gib), 1792 * mib);
++        assert_eq!(image_pressure_held_bytes(15_838_535_680), 15_838_535_680 / 8);
++        assert_eq!(image_pressure_held_bytes(24 * gib), 2048 * mib);
++        assert_eq!(reuse_max_waste(IMAGE_SMALL_BLOCK_LEN), 256 * 1024);
++        assert_eq!(reuse_max_waste(IMAGE_MEDIUM_BLOCK_LEN), mib);
++        assert_eq!(reuse_max_waste(64 * mib), 8 * mib);
++        assert_eq!(reuse_max_waste(128 * mib), 8 * mib);
++        assert_eq!(reuse_max_waste(0), 0);
++        assert!(!idle_reclaim_due(IMAGE_PRESSURE_HELD_BYTES, 1, IMAGE_PRESSURE_HELD_BYTES));
++        assert!(idle_reclaim_due(IMAGE_PRESSURE_HELD_BYTES + 1, 1, IMAGE_PRESSURE_HELD_BYTES));
++        assert!(!idle_reclaim_due(IMAGE_PRESSURE_HELD_BYTES + 1, 0, IMAGE_PRESSURE_HELD_BYTES));
++    }
++
++    #[test]
++    fn warm_reserves_respect_tier_caps_and_quiet_parity() {
++        let bound = IMAGE_PRESSURE_HELD_BYTES;
++        assert!(keep_warm_reserve(ImageTier::Small, 0, bound, bound));
++        assert!(!keep_warm_reserve(ImageTier::Small, 1, 0, bound));
++        assert!(keep_warm_reserve(ImageTier::Medium, 0, 0, bound));
++        assert!(!keep_warm_reserve(ImageTier::Medium, 0, bound + 1, bound));
++        assert!(keep_warm_reserve(ImageTier::Large, 1, bound, bound));
++        assert!(!keep_warm_reserve(ImageTier::Large, 2, 0, bound));
++        assert!(keep_warm_reserve(ImageTier::Huge, 1, 0, bound));
++        assert!(!keep_warm_reserve(ImageTier::Huge, 2, 0, bound));
++        assert!(!keep_warm_reserve(ImageTier::Oversize, 0, 0, bound));
++
++        let blocks = [
++            (6, ImageTier::Small, 1),
++            (6, ImageTier::Large, 0),
++            (6, ImageTier::Large, 0),
++            (6, ImageTier::Huge, 0),
++            (12, ImageTier::Large, 0),
++            (6, ImageTier::Oversize, 0),
++        ];
++        assert_eq!(
++            idle_blocks_to_free(&blocks, 512 * 1024 * 1024, bound, true),
++            vec![false, false, true, false, false, true]
++        );
++        assert_eq!(
++            idle_blocks_to_free(&blocks, 512 * 1024 * 1024, bound, false),
++            vec![false, true, true, true, true, true]
++        );
++        assert_eq!(
++            idle_blocks_to_free(&blocks, bound + 1, bound, true),
++            vec![false, true, true, true, true, true]
++        );
++        let all_idle = [(6, ImageTier::Large, 0), (6, ImageTier::Huge, 0)];
++        assert_eq!(
++            idle_blocks_to_free(&all_idle, 192 * 1024 * 1024, bound, true),
++            vec![true, true]
++        );
++    }
++
++    #[test]
++    fn image_slot_checks_loose_only_for_oversize() {
++        let mutex = Mutex::new(());
++        let (guard, block) = image_slot(&mutex, true, || Some(9));
++        assert!(guard.is_none());
++        assert_eq!(block, Some(9));
++        let (guard, block) = image_slot::<u32>(&mutex, false, || panic!("pooled"));
++        assert!(guard.is_some() && block.is_none());
++    }
++
++    #[test]
++    fn pooled_large_and_huge_slabs_pack_and_respect_sides() {
++        let align = 64 * 1024;
++        let kib = 1024u64;
++        let mib = 1024 * kib;
++        let mut large = Ranges::new(IMAGE_LARGE_BLOCK_LEN);
++        let a = large.take(21_900 * kib, align).expect("21.9 MiB #1");
++        let b = large.take(21_900 * kib, align).expect("21.9 MiB #2");
++        let c = large.take(18_100 * kib, align).expect("18.1 MiB");
++        assert_ne!(a, b);
++        assert_ne!(b, c);
++        large.give(a, 21_900 * kib);
++        large.give(b, 21_900 * kib);
++        large.give(c, 18_100 * kib);
++        let d = large.take(45 * mib, align).expect("45 MiB");
++        let e = large.take(18_100 * kib, align).expect("18.1 MiB");
++        assert_ne!(d, e);
++
++        let mut sides = Sides::new(IMAGE_HUGE_BLOCK_LEN);
++        let color = Fits {
++            len: 96 * mib,
++            align,
++            depth_stencil: false,
++        };
++        let depth = Fits {
++            len: 48 * mib,
++            align,
++            depth_stencil: true,
++        };
++        sides.note(color, 0);
++        assert!(!sides.hold(IMAGE_HUGE_BLOCK_LEN, depth));
++        let depth_small = Fits {
++            len: 16 * mib,
++            align,
++            depth_stencil: true,
++        };
++        assert!(sides.hold(IMAGE_HUGE_BLOCK_LEN, depth_small));
++    }
++}

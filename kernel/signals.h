@@ -7,8 +7,6 @@
 #include <pthread.h>
 #include <ucontext.h>
 
-#include "host_thread.h"
-
 namespace idroid {
 
 // Darwin arm64 siginfo_t, bsd/sys/signal.h. Shared by signal delivery and waitid.
@@ -47,7 +45,7 @@ struct ThreadHost {
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
   uint32_t guest_sigmask;  // +84: per-thread blocked Darwin signals (checked in entry.S)
-  int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
+  int32_t suspend_count;   // +88: the guest's thread_suspends and ikernel's holds (checked in entry.S)
   uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
   alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
@@ -101,6 +99,9 @@ struct ThreadHost {
   // Per-thread POSIX cancellation flags (XNU bsd/sys/user.h uthread.uu_flag:
   // UT_NOTCANCELPT, UT_CANCEL, UT_CANCELED, UT_CANCELDISABLE). Atomic accesses.
   uint32_t cancel_flags;
+  // How many of suspend_count are ikernel's own holds (thread_get_state, thread_terminate, exec);
+  // the others are the guest's thread_suspends. Under RetiredHold.
+  int32_t suspend_holds;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -134,6 +135,10 @@ struct LiveThread {
 // task_threads. The caller makes the send rights from the keys; a thread that ended since is
 // then simply not found by thread_info and the like.
 uint32_t live_threads(LiveThread* out, uint32_t max);
+// Whether a thread of this process goes by `port`: by the name it has now, or by the one in its
+// TSD, which it has from its start and marks its locks with. The two differ once it has dropped
+// the right to its own port and asked for it again (thread_self_trap).
+bool live_thread_named(uint32_t port);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
@@ -145,6 +150,8 @@ ThreadHost* self_thread();     // valid on any host thread after thread_prepare
 bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx);
 // Same as thread_with_port, also passing the validated stable kThread port key.
 bool thread_with_port_key(uint32_t port, void (*fn)(ThreadHost* th, uint64_t key, void* ctx), void* ctx);
+// Invokes `fn` on every live thread of this task, none of which can go meanwhile.
+void each_live_thread(void (*fn)(ThreadHost* th));
 // Serializes leaving PTHREAD_START_SUSPENDED hold with peer thread_set_mach_voucher.
 void thread_mark_started(ThreadHost* th);
 // Marks a newly created thread as standing in a kernel startup call with its initial
@@ -185,6 +192,8 @@ bool thread_markcancel_port(uint32_t port);
 // pthread's thread (as XNU), and KERN_FAILURE, with nothing changed, if it did not stop in a
 // second (a wait that does not end when interrupted).
 int thread_terminate_port(uint32_t port);
+// This thread is being ended by thread_terminate: a wait should end without taking anything.
+bool thread_ending();
 // Safe points in host waits that do not return through call_leave.
 void end_if_terminating();
 // Request termination of all other guest threads. True once none remain.
@@ -202,6 +211,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+// True when a synchronous SIGSEGV at a null (or PAC-tagged null) PC came from guest execution
+// rather than host code. `from_guest` comes from idroid_signal_entry checking whether the
+// interrupted TPIDR_EL0 matched this thread's ThreadHost*.
+bool is_guest_null_pc_fault(int sig, int si_code, uint64_t pc, uint64_t fault_addr,
+                            const ThreadHost* th, uint64_t sp, uint64_t lr, bool from_guest);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
@@ -224,15 +238,6 @@ inline bool task_held() {
 }
 // Waits out the hold; returns early in a thread that thread_terminate is ending.
 void wait_task_hold();
-// Optional main-thread callback invoked when the process resumes from a TaskHold.
-inline void (*g_task_hold_resumed)() = nullptr;
-inline std::atomic<uint32_t> g_task_hold_seen_seq{0};
-inline void arm_task_hold_resumed(void (*fn)()) {
-  g_task_hold_seen_seq.store(
-      g_task_hold ? g_task_hold->seq.load(std::memory_order_acquire) : 0,
-      std::memory_order_relaxed);
-  g_task_hold_resumed = fn;
-}
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
@@ -249,6 +254,13 @@ int guest_cancelable_poll(ThreadHost* th, pollfd* fds, nfds_t count, int timeout
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
+// Whether a signal the process sends itself goes to the host, which holds it while it is blocked
+// and otherwise runs its handler or takes its default action, as Darwin does. Not one the process
+// ignores, which XNU forgets even where it is blocked (Linux would keep it, and ends a process on
+// SIGIO), nor the signals of a fault, SIGEMT and SIGINFO, which ikernel keeps or Linux has not. And
+// not one whose default is to stop: the host would stop the other threads wherever they are, also
+// with a lock of the shared arena held, for which every other process then waits.
+bool guest_signal_for_host(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
 // The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
 uint32_t guest_sigpending(ThreadHost* th);
@@ -258,7 +270,10 @@ void guest_signals_reset_default(uint32_t dmask);
 void guest_signals_on_fork(ThreadHost* th);
 void guest_signals_on_exec(ThreadHost* th);
 
-// Like create_host_thread for a thread that will run guest code, which sets its own niceness (threads.cpp).
+// pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
+// thread that will run guest code takes it in thread_prepare).
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
+// The same for a thread that will run guest code, which sets its own niceness (threads.cpp).
 int create_guest_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
 
 // Installs the signal handlers (process-wide) and the seccomp filter that traps every
@@ -267,8 +282,7 @@ void install_signal_handlers();
 // --probe ADDR[:HITS[:REG:OFF[:OFF2]]] (hex address and offsets): log the registers when guest code reaches ADDR (in the programs
 // --only names, or all). probes_arm() plants them once the image is mapped.
 // Logs the return addresses of the guest frames from the frame record at fp outwards.
-void log_guest_frames(uint64_t fp, int tid = 0);
-void log_crash_images(uint64_t pc, uint64_t lr, uint64_t fp);
+void log_guest_frames(uint64_t fp);
 // Logs the reasons the process's libraries left for the crash reporter (their __crash_info).
 void log_crash_messages();
 void probe_add(uint64_t addr, int hits, int reg = -1, int64_t off = 0, int64_t off2 = INT64_MIN);
@@ -301,6 +315,10 @@ extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t d
 // Return 0 on success, -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_load_acq(const void* addr, uint64_t* out, unsigned size);
 extern "C" int idroid_guest_store_rel(void* addr, uint64_t val, unsigned size);
+// Fault-contained compare-exchange of 1, 2, 4 or 8 aligned bytes, and of a pair of 4 or 8 bytes each
+// (entry.S). Return 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_cas(void* addr, uint64_t* expected, uint64_t desired, unsigned size);
+extern "C" int idroid_guest_cas_pair(void* addr, uint64_t* expected, const uint64_t* desired, unsigned size);
 extern "C" char idroid_guest_word_fault_lo[];
 extern "C" char idroid_guest_word_fault_hi[];
 extern "C" char idroid_guest_word_recover[];

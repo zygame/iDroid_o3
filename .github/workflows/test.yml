@@ -59,7 +59,7 @@ permissions:
   contents: read
 
 env:
-  NDK_VERSION: 29.0.14206865
+  NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
@@ -117,15 +117,17 @@ jobs:
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
-              tests/host/*Test.java)
+              tests/host/*Test.java|tests/host/firmware-stubs/*)
                 android=true ;;
               tests/host/test_*.py)
+                host_py=true ;;
+              spikes/camera/test-stream.py)
                 host_py=true ;;
               tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
                 host=true ;;
               app/*|tests/android/*|scripts/check-translations.py)
                 android=true ;;
-              scripts/install-ipa.sh|scripts/ipa-preflight.py|tools/panel.py)
+              scripts/install-ipa.sh|scripts/ipa-preflight.py|tools/panel.py|tools/gen_mig_names.py|tools/gen_trap_names.py)
                 host_py=true ;;
               gpu/perf/*)
                 gpu_perf=true ;;
@@ -136,15 +138,20 @@ jobs:
             case "$f" in
               app/src/dev/foldora/o3/MainActivity.java|app/src/dev/foldora/o3/DuoRecovery.java|app/src/dev/foldora/o3/DuoHinge.java|app/src/dev/foldora/o3/DuoHingeState.java|app/src/dev/foldora/o3/PanelLink.java|\
               app/jni/display.c|\
+              app/src/dev/foldora/o3/AndroidFolder.java|\
+              app/src/dev/foldora/o3/DownloadService.java|app/src/dev/foldora/o3/FirmwareDownload.java|app/src/dev/foldora/o3/Setup.java|app/src/dev/foldora/o3/SetupActivity.kt|\
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothPairing.java|\
               app/src/dev/foldora/o3/BluetoothInquiry.java|app/src/dev/foldora/o3/BluetoothDiscovery.java|\
               app/src/dev/foldora/o3/BluetoothCarPlay.java|app/src/dev/foldora/o3/BluetoothRfcomm.java|\
               app/src/dev/foldora/o3/BluetoothHandoff.java|app/src/dev/foldora/o3/BootWait.java|\
               app/src/dev/foldora/o3/BootStats.java|app/src/dev/foldora/o3/Kernel.java|\
+              app/src/dev/foldora/o3/MacControls.java|\
               app/src/dev/foldora/o3/CameraLink.java|app/src/dev/foldora/o3/CarPlay.java|app/src/dev/foldora/o3/CarPlayRoute.java|\
               app/src/dev/foldora/o3/LocalSocketInput.java|app/src/dev/foldora/o3/LocationLink.java|\
               app/src/dev/foldora/o3/Gpu.java|app/src/dev/foldora/o3/NetworkLink.java|app/src/dev/foldora/o3/PanelView.java|\
               app/src/dev/foldora/o3/WifiLink.java|fw/isa_census.py|gpu/host/*|guest/dns/idroid-dns.c|kernel/*|\
+              app/src/dev/foldora/o3/MainActivity.java|\
+              app/src/dev/foldora/o3/SendToAndroid.java|\
               tests/host/queuewaiterstest.cpp|tests/host/surfacewritestest.cpp)
                 host_py=true ;;
             esac
@@ -205,8 +212,12 @@ jobs:
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/foldora/o3/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
+            app/src/dev/foldora/o3/FileWrites.java tests/host/FileWritesTest.java \
+            app/src/dev/foldora/o3/DeviceTier.java tests/android/DeviceTierTest.java \
             app/src/dev/foldora/o3/AudioCatchUp.java tests/android/AudioCatchUpTest.java \
+            app/src/dev/foldora/o3/DesktopShape.java tests/android/DesktopShapeTest.java \
             app/src/dev/foldora/o3/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
+            app/src/dev/foldora/o3/AudioReconnectPolicy.java tests/android/AudioReconnectPolicyTest.java \
             app/src/dev/foldora/o3/AlarmPair.java app/tests/AlarmPairTest.java \
             app/src/dev/foldora/o3/CountdownPair.java app/tests/CountdownPairTest.java \
             app/src/dev/foldora/o3/StopwatchPair.java app/tests/StopwatchPairTest.java \
@@ -215,12 +226,16 @@ jobs:
             tests/host/PackageBootstrapTest.java tests/android/PackageDownloadTest.java \
             app/src/dev/foldora/o3/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/foldora/o3/IconCache.java tests/android/IconCacheTest.java \
+            app/src/dev/foldora/o3/ByteSize.java tests/android/ByteSizeTest.java \
             app/src/dev/foldora/o3/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/foldora/o3/ScrollPacing.java tests/android/ScrollPacingTest.java \
+            app/src/dev/foldora/o3/TouchpadScroll.java tests/android/TouchpadScrollTest.java \
             app/src/dev/foldora/o3/PenState.java tests/android/PenStateTest.java \
+            app/src/dev/foldora/o3/FolderStream.java tests/android/AndroidFolderStreamTest.java \
             app/src/dev/foldora/o3/MacKeyMap.java tests/android/MacKeyMapTest.java \
             tests/host/MacKeyMapCharTest.java \
             app/src/dev/foldora/o3/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
+            app/src/dev/foldora/o3/ExternalTouch.java tests/android/ExternalTouchTest.java \
             app/src/dev/foldora/o3/AvcProtocol.java tests/android/AvcProtocolTest.java \
             app/src/dev/foldora/o3/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
             app/src/dev/foldora/o3/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
@@ -233,7 +248,7 @@ jobs:
             app/src/dev/foldora/o3/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
             app/src/dev/foldora/o3/IpaPayload.java app/src/dev/foldora/o3/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
-            app/src/dev/foldora/o3/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/foldora/o3/InstallJobs.java tests/host/InstallJobsTest.java tests/host/IpaPathContainmentTest.java \
             app/src/dev/foldora/o3/GamepadRumble.java tests/host/GamepadRumbleTest.java \
             app/src/dev/foldora/o3/GamepadTouch.java tests/host/GamepadTouchTest.java \
             app/src/dev/foldora/o3/MotionAxes.java tests/host/MotionAxesTest.java \
@@ -243,8 +258,10 @@ jobs:
             app/src/dev/foldora/o3/PanelOutbox.java tests/host/PanelOutboxTest.java \
             app/src/dev/foldora/o3/PanelOutput.java tests/host/PanelOutputTest.java \
             app/src/dev/foldora/o3/VolumeKeys.java tests/android/VolumeKeysTest.java \
+            app/src/dev/foldora/o3/VolumeSync.java tests/android/VolumeSyncTest.java \
             app/src/dev/foldora/o3/RimTouch.java tests/android/RimTouchTest.java \
             app/src/dev/foldora/o3/TouchSlots.java tests/android/TouchSlotsTest.java \
+            app/src/dev/foldora/o3/VisionPointer.java tests/android/VisionPointerTest.java \
             app/src/dev/foldora/o3/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
             app/src/dev/foldora/o3/IosFileTree.java tests/host/IosFileTreeTest.java \
             app/src/dev/foldora/o3/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
@@ -260,6 +277,7 @@ jobs:
             app/src/dev/foldora/o3/CameraMetering.java tests/android/CameraMeteringTest.java \
             app/src/dev/foldora/o3/CameraFlash.java tests/android/CameraFlashTest.java \
             app/src/dev/foldora/o3/ExitSummary.java tests/android/ExitSummaryTest.java \
+            app/src/dev/foldora/o3/LogTail.java tests/host/LogTailTest.java \
             app/src/dev/foldora/o3/HapticDetector.java tests/android/HapticDetectorTest.java \
             app/src/dev/foldora/o3/RichTapWorker.java tests/android/RichTapWorkerTest.java \
             app/src/dev/foldora/o3/NetworkReport.java tests/android/NetworkReportTest.java \
@@ -271,22 +289,24 @@ jobs:
             app/src/dev/foldora/o3/PhantomGuide.java tests/android/PhantomGuideTest.java \
             app/src/dev/foldora/o3/BatteryPrompt.java tests/android/BatteryPromptTest.java \
             app/src/dev/foldora/o3/LockScreen.java tests/android/LockScreenTest.java \
-            app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java \
+            app/src/dev/foldora/o3/ColorTransformState.java tests/android/ColorTransformStateTest.java \
+            app/src/dev/foldora/o3/CellularMapping.java tests/android/CellularMappingTest.java
+          for cls in PackageBootstrapTest PackageDownloadTest PhoneDisplayTest DeviceTierTest AudioCatchUpTest DesktopShapeTest PosterCacheTest IconCacheTest ByteSizeTest MacDesktopTest ScrollPacingTest TouchpadScrollTest MacKeyMapTest \
+                     AudioIdlePolicyTest AudioReconnectPolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
+                     ExternalTrackpadTest ExternalTouchTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
             app/src/dev/foldora/o3/DuoTurns.java tests/android/DuoTurnsTest.java \
             app/src/dev/foldora/o3/DuoHingeState.java tests/android/DuoHingeStateTest.java
-          for cls in PackageBootstrapTest PackageDownloadTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
-                     ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      GamepadRumbleTest GamepadTouchTest \
-                     InstallJobsTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
-                     VolumeKeysTest RimTouchTest TouchSlotsTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     InstallJobsTest IpaPathContainmentTest MotionAxesTest LocationProvidersTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     VolumeKeysTest VolumeSyncTest RimTouchTest TouchSlotsTest VisionPointerTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \
                      CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
                      BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
-                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest DuoTurnsTest DuoHingeStateTest PinTest; do
+                     UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest ColorTransformStateTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest DuoTurnsTest DuoHingeStateTest PinTest AndroidFolderStreamTest \
+                     LogTailTest FileWritesTest; do
             java -cp build/host/java-classes "dev.foldora.o3.$cls"
           done
           # Against small stand-ins for Android's classes, which are kept out of the other tests.
@@ -296,6 +316,22 @@ jobs:
             app/src/dev/foldora/o3/AirDropProvider.java app/src/dev/foldora/o3/GuestAirDrop.java \
             tests/host/AirDropProviderTest.java
           java -cp build/host/airdrop-classes dev.foldora.o3.AirDropProviderTest
+          mkdir -p build/host/firmware-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/firmware-classes \
+            $(find tests/host/firmware-stubs -name '*.java') \
+            app/src/dev/foldora/o3/FirmwareInstall.java app/src/dev/foldora/o3/FirmwareStaging.java \
+            tests/host/FirmwareInstallTest.java
+          java -cp build/host/firmware-classes dev.foldora.o3.FirmwareInstallTest
+          # The two native clock links' wire, against a peer that only replays a reply.
+          mkdir -p build/host/clock-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/clock-classes \
+            $(find tests/host/clock-stubs -name '*.java') \
+            app/src/dev/foldora/o3/ClockLink.java app/src/dev/foldora/o3/NativeCountdown.java \
+            app/src/dev/foldora/o3/NativeStopwatch.java app/src/dev/foldora/o3/NativeAlarms.java \
+            app/src/dev/foldora/o3/CountdownPair.java app/src/dev/foldora/o3/StopwatchPair.java \
+            app/src/dev/foldora/o3/AlarmPair.java \
+            tests/host/NativeClockProtocolTest.java
+          java -cp build/host/clock-classes dev.foldora.o3.NativeClockProtocolTest
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
@@ -305,11 +341,14 @@ jobs:
           javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
             app/src/dev/foldora/o3/DaemonClient.java \
             tests/host/DaemonClientTest.java \
+            app/src/dev/foldora/o3/BootstrapAccounts.java app/src/dev/foldora/o3/Sha512Crypt.java \
+            tests/host/BootstrapAccountsTest.java \
             app/src/dev/foldora/o3/PrivilegeBinderProvider.java \
             app/src/dev/foldora/o3/PrivilegeRootServer.java \
             app/src/dev/foldora/o3/HostPrivilege.java \
             tests/android/HostPrivilegeTest.java
           java -cp "$PRIV_CP" dev.foldora.o3.DaemonClientTest
+          java -cp "$PRIV_CP" dev.foldora.o3.BootstrapAccountsTest
           java -cp "$PRIV_CP" dev.foldora.o3.HostPrivilegeTest
 
   build-ikernel:

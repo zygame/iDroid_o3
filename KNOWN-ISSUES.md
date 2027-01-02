@@ -22,6 +22,16 @@ can hide the network name and scan results.
 If macOS shows only the connected network even with permission granted, see
 [#3806](https://github.com/tiann/iDroid/issues/3806).
 
+## Glass and blur surfaces on v0.14.0
+
+On v0.14.0 some glass and blur surfaces draw wrong, and a macOS guest can fall to a few frames
+a second while they are on screen. v0.13.0 drew them correctly on the same devices. Reported on
+Mali-G925 with a macOS guest ([#5818](https://github.com/tiann/iDroid/issues/5818)), which
+reproduces with both the system driver and PanVK, and on Mali-G925 and Mali-G615 with iPhone
+guests ([#5817](https://github.com/tiann/iDroid/issues/5817),
+[#5808](https://github.com/tiann/iDroid/issues/5808)). On the macOS guest, turning Reduce
+Transparency off makes it worse. It is being looked into in #5818.
+
 ## Camera closes on v0.10
 
 If `ikernel.previous.log` shows `cameracaptured` stopping on
@@ -31,6 +41,17 @@ If `ikernel.previous.log` shows `cameracaptured` stopping on
 The Metal driver now handles that call ([#2962](https://github.com/tiann/iDroid/pull/2962)).
 If the whole screen freezes, share logs before restarting iDroid and say whether it
 happened when opening Camera, switching lenses or changing modes.
+
+## Apple Account sign-in fails
+
+Signing in to an Apple Account can stop with a "Verification Failed" alert, before the password is
+entered or after it. It is reported on several phones and has no fix yet:
+[#2377](https://github.com/tiann/iDroid/issues/2377) holds what has been traced so far, and #4849
+and #4851 report the same alert. `akd`, the daemon behind it, writes its reason to
+iOS's unified log, which the shared logs do not carry; to capture that log, see
+[Capturing a system daemon's unified log](docs/development.md#capturing-a-system-daemons-unified-log-akd-authkit).
+Add findings to #2377 rather than opening a new issue, and remove your Apple Account's email,
+tokens and serials from anything you post.
 
 ## First boot stuck (v0.1)
 
@@ -93,8 +114,9 @@ with the logs.
 
 ## What a device needs
 
-The first-run guide checks these; a device with a red item cannot run iDroid for now, and needs
-no issue.
+The first-run guide checks these. A red item showing that a device lacks a documented requirement
+needs no issue. If a check itself fails unexpectedly on supported hardware, report that failure
+with its logs.
 
 | Requirement | Notes |
 | --- | --- |
@@ -119,7 +141,7 @@ later, independent of the Linux kernel version.
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), and Mali-G615 MC6 (motorola edge 60 pro, driver r44p1; with the main-branch floor and camera patches the GPU draws and runs without `ERROR_DEVICE_LOST`, #28). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). `logicOp` and `dualSrcBlend` are optional too: a driver without them is above the floor where it meets the rest of it, and only a pipeline that asks for another logic operation, or whose fragment function declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it, is refused (#28). On Mali-G615 the missing `dualSrcBlend` refuses backboardd's `fixed_frag_lph_cph` pipeline, which restarts iOS when an app is killed from the guest's multitasking view (#472). Mali GPUs whose vendor driver is below the floor can use Mesa's PanVK, which the package carries (`JimVulkan/mali-panvk` r11, [docs/gpu/mali-panvk.md](docs/gpu/mali-panvk.md)): choose PanVK in Settings → Display and graphics → GPU Driver, or let Auto fall back to it on Mali's kbase. |
+| Mali | GPU rendering has been tested on Mali-G715 (Pixel 9a and Pixel 9 Pro XL), Mali-G2 Ultra NX (Dimensity 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), and Mali-G615 MC6 (motorola edge 60 pro, driver r44p1; with the main-branch floor and camera patches the GPU draws and runs without `ERROR_DEVICE_LOST`, #28). Drivers without `VK_EXT_robustness2::nullDescriptor` use guarded texture accesses (#103, #541). `logicOp` and `dualSrcBlend` are optional too: a driver without them is above the floor where it meets the rest of it, and only a pipeline that asks for another logic operation, or whose fragment function declares a second colour output (`[[color(0), index(1)]]`), whether or not a blend reads it, is refused (#28). On Mali-G615 the missing `dualSrcBlend` refuses backboardd's `fixed_frag_lph_cph` pipeline, which restarts iOS when an app is killed from the guest's multitasking view (#472). Mali GPUs whose vendor driver is below the floor can use Mesa's PanVK, which the package carries (`JimVulkan/mali-panvk` r11, [docs/gpu/mali-panvk.md](docs/gpu/mali-panvk.md)): choose PanVK in Settings → Display and graphics → GPU Driver, or let Auto fall back to it on Mali's kbase. Users report that Mali-G720 MC8 on MT6899 (POCO X8 Pro, Dimensity 8500 Ultra) draws on the GPU, with open reports of lag and low frame rates (#1479, #2451, #3672). |
 | PowerVR | Supported on the C-Series (driver 26.1, tested on the Pixel 11 Pro XL) and the D-Series (DXT-48-1536 MC1, driver 26.1, tested on the Pixel 10 Pro, [docs/gpu/powervr.md](docs/gpu/powervr.md)): `shaderOutputViewportIndex` is optional (#21) and `BGRA8Unorm` storage goes through an RGBA8 view (#121). A screen opened for the first time can still stall while the driver compiles its pipelines; the pipeline cache (#22) spares the next time. Tracked in #16. |
 
 One PowerVR D-Series limitation is known and accepted (#663): a shader that takes a derivative

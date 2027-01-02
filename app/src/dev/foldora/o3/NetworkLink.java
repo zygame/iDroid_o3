@@ -39,6 +39,8 @@ import java.util.List;
  * Linux's routing tables. Keeps one subscription across panel reconnections and activity recreation.
  */
 final class NetworkLink extends ConnectivityManager.NetworkCallback {
+    // Bit 7 of network-v4, below the interface index. See kernel/network_route.h.
+    private static final int DNS_BRIDGE_ONLY = 0x80;
     private static NetworkLink current;
     private final ConnectivityManager cm;
     private final File file;
@@ -46,6 +48,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
     private boolean lockWarned;
+    private boolean bridgeOnIpv4;
     private Network defaultNetwork;
     private LinkProperties defaultProperties;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
@@ -146,10 +149,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return NetworkSummary.publisherLock(new File(home, "network-dns.lock"));
     }
 
-    static synchronized void start(Context context, File home) {
+    static synchronized void start(Context context, File home, boolean bridgeOnIpv4) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         if (cm == null) return;
         if (current != null && current.file.getParentFile().equals(home)) {
+            current.bridgeOnIpv4 = bridgeOnIpv4;
             // A later boot beside the same publisher: re-take a lock that
             // failed the first time and re-confirm the publication, so the
             // guest is not left with a list the kernel will not trust.
@@ -167,6 +171,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             // Lock before publishing: a list written before the lock is held
             // is one the kernel reads as a dead publisher's stale snapshot.
             current.acquireLock();
+            current.bridgeOnIpv4 = bridgeOnIpv4;
             cm.registerDefaultNetworkCallback(current);
             NetworkRequest vpnReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -174,11 +179,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     .build();
             cm.registerNetworkCallback(vpnReq, current.vpnCallback);
             if (current.defaultNetwork == null) {
-                current.defaultNetwork = cm.getActiveNetwork();
-                if (current.defaultNetwork != null) {
-                    try { current.defaultProperties = cm.getLinkProperties(current.defaultNetwork); }
-                    catch (RuntimeException ignored) { }
-                }
+                // The initial snapshot is optional. Keep both callbacks if either
+                // query fails so the next delivery can still publish routes and DNS.
+                try {
+                    current.defaultNetwork = cm.getActiveNetwork();
+                    if (current.defaultNetwork != null)
+                        current.defaultProperties = cm.getLinkProperties(current.defaultNetwork);
+                } catch (RuntimeException ignored) { }
             }
             current.refreshAll();
         } catch (RuntimeException e) {
@@ -408,6 +415,55 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return halfGateway != null ? halfGateway : new byte[4];
     }
 
+    // A repeated callback must not lose a valid publication to a failed staging write.
+    // Compare the file itself: absence is not an empty policy.
+    private static boolean alreadyPublished(File file, byte[] next) {
+        try {
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || file.length() != next.length
+                    || !Arrays.equals(next, Files.readAllBytes(file.toPath()))) return false;
+            // Same inode and bytes (no rename for watchers to churn on), but say when it was last
+            // confirmed: an untouched mtime reads as a publisher dead since the list last changed.
+            file.setLastModified(System.currentTimeMillis());
+            return true;
+        } catch (IOException ignored) {
+            return false;  // An unreadable publication still needs replacing.
+        }
+    }
+
+    // A direct resolver can return global AAAA records on an IPv4-only LAN. Some
+    // clients wait for a callback even when connect fails synchronously. With the
+    // workaround enabled, advertise the guest's IPv4 bridge on that LAN only.
+    private boolean useDnsBridge(LinkSnapshot link, boolean hasDefault) {
+        if (!bridgeOnIpv4 || !hasDefault || defaultNetwork == null || !vpnNetworks.isEmpty())
+            return false;
+        // flags() reports the transport only for known non-VPN networks.
+        int transport = link.flags & (2 | 8 | 16);
+        if (transport != 2 && transport != 16) return false;
+        LinkProperties lp = link.properties;
+        if (privateDnsActive(lp)) return false;
+        boolean ipv4 = false;
+        for (LinkAddress address : lp.getLinkAddresses()) {
+            InetAddress ip = address.getAddress();
+            if (ip.isAnyLocalAddress() || ip.isLoopbackAddress() || ip.isLinkLocalAddress()
+                    || ip.isMulticastAddress()) continue;
+            if (!(ip instanceof Inet4Address)) return false;
+            byte[] b = ip.getAddress();
+            // Leave stacked 464XLAT links (192.0.0.0/29) alone.
+            if ((b[0] & 255) == 192 && b[1] == 0 && b[2] == 0 && (b[3] & 248) == 0) return false;
+            ipv4 = true;
+        }
+        if (!ipv4) return false;
+        for (RouteInfo route : lp.getRoutes()) {
+            if (!isUsableRoute(route)) continue;
+            InetAddress dst = route.getDestination().getAddress();
+            if (!(dst instanceof Inet4Address) && !dst.isLinkLocalAddress()
+                    && !dst.isLoopbackAddress() && !dst.isMulticastAddress()) return false;
+        }
+        for (InetAddress server : lp.getDnsServers())
+            if (!(server instanceof Inet4Address)) return false;
+        return true;
+    }
+
     // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
         ensureLock();
@@ -415,12 +471,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         List<LinkProperties> allProps = new ArrayList<>();
         for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        byte[] next = null;
         try {
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
-            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
                 for (LinkSnapshot snapshot : snapshots) {
                     LinkProperties properties = snapshot.properties;
                     boolean hasDefault = hasFullV4Default(properties);
+                    int routeFlags = snapshot.flags | (hasDefault ? 1 : 0);
+                    if (useDnsBridge(snapshot, hasDefault)) routeFlags |= DNS_BRIDGE_ONLY;
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
@@ -433,15 +493,30 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         out.write(addrBytes);
                         out.writeInt(mask);
                         out.write(gateway);
-                        out.writeInt(snapshot.flags | (hasDefault ? 1 : 0));
+                        out.writeInt(routeFlags);
                     }
                 }
             }
+            next = bytes.toByteArray();
+            // Both files can remain empty when an IPv6-only link gains a CLAT route
+            // with Private DNS. The rename wakes ikernel to probe the new source.
+            boolean publish = next.length == 0 || !alreadyPublished(file, next);
+            if (publish) {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(next);
+                }
+            }
+            // DNS and Wi-Fi can change even when the IPv4 records stay the same.
             writeDns(allProps);
-            if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
+            if (publish && !tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
+            if (next != null && alreadyPublished(file, next)) {
+                writeDns(allProps);
+                WifiLink.refresh();
+                return;
+            }
             file.delete();
             // No routes were published, so no DNS servers of this network either:
             // clear the previous network's list rather than leave it stale.
@@ -493,21 +568,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
             }
             byte[] next = bytes.toByteArray();
-            // A duplicate callback must not lose a valid publication to a failed
-            // staging write. Compare the file itself: absence is not an empty policy.
-            try {
-                if (Files.isRegularFile(dns.toPath(), LinkOption.NOFOLLOW_LINKS) && dns.length() == next.length
-                        && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) {
-                    // Unchanged list, same inode (no rename for watchers to
-                    // churn on), but say when it was last confirmed: an
-                    // untouched mtime read as a publisher dead since the
-                    // list last changed, days before the boot beside it.
-                    dns.setLastModified(System.currentTimeMillis());
-                    return;
-                }
-            } catch (IOException ignored) {
-                // An unreadable publication still needs replacing.
-            }
+            if (alreadyPublished(dns, next)) return;
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(next);
             }

@@ -160,6 +160,7 @@ STUBS = {
         static float filterSpeed(boolean h, float v) { return v; }
         static float filterCourse(boolean hb, float b, boolean hs, float s) { return b; }
     """,
+    "dev.foldora.o3.PanelLink": "\n        boolean stopped() { return false; }\n        android.content.Context get() { return null; }\n    ",
 }
 
 DRIVER = """package dev.foldora.o3;
@@ -202,7 +203,7 @@ public class LocationFilterTest {
         android.os.SystemClock.elapsedNs = t0;
         CarPlay.active = null;
         BatteryLink.posted.clear();
-        Object link1 = new Object();
+        PanelLink link1 = new PanelLink();
         LocationLink.attach(app, link1);
         LocationLink.setDemand(app, link1, LocationLink.DEMAND_OFF);
         LocationLink.start(app);
@@ -266,7 +267,7 @@ public class LocationFilterTest {
                 "re-entering foreground while demanded must re-register");
         // A retired PanelLink delivering a late positive update and cleanup after a replacement
         // attaches must neither reclaim ownership nor clear the replacement's demand.
-        Object link2 = new Object();
+        PanelLink link2 = new PanelLink();
         LocationLink.attach(app, link2);
         LocationLink.setDemand(app, link2, LocationLink.DEMAND_BALANCED);
         LocationLink.setDemand(app, link1, LocationLink.DEMAND_HIGH);
@@ -371,7 +372,7 @@ class LocationLinkTest(unittest.TestCase):
                 (folder / (name + ".java")).write_text(
                     f"package {package}; public {kind} {name}{base.get(name, '')} {{{body}}}\n")
             (folder / "LocationFilterTest.java").write_text(DRIVER)
-            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
+            subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-sourcepath", str(folder), "-d", tmp,
                             *folder.glob("*.java"),
                             PANEL / "LocationLink.java",
                             PANEL / "LocationProviders.java"], check=True)

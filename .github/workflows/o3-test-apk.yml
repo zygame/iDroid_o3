@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: O3 v0.15.2 APK (1538)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: o3-test-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  VERSION_NAME: 0.15.2-1538-o3
+  VERSION_CODE: "1538"
+  V0152_APK_URL: https://github.com/tiann/iDroid/releases/download/v0.15.2/iDroid-v0.15.2.apk
+  V0152_APK_SHA256: 3d123f3dabefcaa2dd514305bf894dc46200836b91f527258bb9d42c387570ff
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Toolchains
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          test -f "$JAR"
+          if [ ! -d "$ANDROID_HOME/build-tools" ] || [ -z "$(ls -A "$ANDROID_HOME/build-tools")" ]; then
+            yes | "$SDKMANAGER" "build-tools;37.0.0" >/dev/null
+          fi
+          missing=""
+          command -v ninja >/dev/null || missing="$missing ninja-build"
+          command -v zip >/dev/null || missing="$missing zip"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q $missing
+          fi
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - uses: actions/cache/restore@v6
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - uses: actions/cache/restore@v6
+        id: gpu
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: gpu-linux-
+
+      - uses: actions/cache/restore@v6
+        id: gradle-deps
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: gradle-deps-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'settings.gradle.kts', 'build.gradle.kts', 'app/build.gradle.kts', 'app/hidden-api/build.gradle.kts') }}
+          restore-keys: gradle-deps-
+
+      - name: GPU sources
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            for d in work/src/reims-vgpu work/src/metal2vulkan; do
+              [ -d "$d" ] && git -C "$d" status --short | head -20 || true
+              [ -d "$d" ] && git -C "$d" log --oneline -30 | cat || true
+            done
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+
+      - uses: actions/cache/save@v6
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v6
+        if: steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu.outputs.cache-primary-key }}
+
+      - name: GPU host
+        run: scripts/build-gpu.sh host
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - name: Stage verified upstream v0.15.2 bundles, guest binaries, and Vulkan drivers
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/v0152.apk" "$V0152_APK_URL"
+          echo "$V0152_APK_SHA256  $RUNNER_TEMP/v0152.apk" | sha256sum -c -
+          python3 - "$RUNNER_TEMP/v0152.apk" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          apk_path = sys.argv[1]
+          build = Path("build")
+
+          prefix_map = [
+              ("assets/gpu/reims-graphics.bundle/", "gpu/bundle/reims-graphics.bundle/"),
+              ("assets/gpu-watch/reims-graphics.bundle/", "gpu/bundle-watch/reims-graphics.bundle/"),
+              ("assets/gpu-mac/reims-graphics.bundle/", "gpu/bundle-mac/reims-graphics.bundle/"),
+              ("assets/audio/iDroidAudio.driver/", "guest-audio/iDroidAudio.driver/"),
+              ("assets/audio-mac/iDroidAudio.driver/", "guest-audio-mac/iDroidAudio.driver/"),
+              ("assets/gamepad/GamepadOutput.plugin/", "guest-gamepad/GamepadOutput.plugin/"),
+              ("assets/share/Payload/", "guest-installer/share/Payload/"),
+          ]
+
+          exact_map = {
+              "lib/arm64-v8a/libidroid_vulkan.so": "gpu/driver/libidroid_vulkan.so",
+              "lib/arm64-v8a/libvulkan_freedreno.so": "gpu/driver/libvulkan_freedreno.so",
+              "lib/arm64-v8a/libvulkan_panfrost.so": "gpu/driver/libvulkan_panfrost.so",
+              "lib/arm64-v8a/libfile_redirect_hook.so": "gpu/driver/libfile_redirect_hook.so",
+              "lib/arm64-v8a/libgsl_alloc_hook.so": "gpu/driver/libgsl_alloc_hook.so",
+              "lib/arm64-v8a/libhook_impl.so": "gpu/driver/libhook_impl.so",
+              "lib/arm64-v8a/libmain_hook.so": "gpu/driver/libmain_hook.so",
+              "assets/camera/ISP.mediacapture": "camera/ISP.mediacapture",
+              "assets/daemons/idroid-camera-zoom.dylib": "camera/idroid-camera-zoom.dylib",
+              "assets/airplay/H264H7.videoencoder": "guest-airplay/H264H7.videoencoder",
+              "assets/daemons/idroid-daemon": "guest-daemon/idroid-daemon",
+              "assets/daemons-tv/idroid-daemon": "guest-daemon/idroid-daemon-tvos",
+              "assets/daemons/idroid-airdrop.dylib": "guest-installer/idroid-airdrop.dylib",
+              "assets/daemons/idroid-map-snapshot.dylib": "guest-installer/idroid-map-snapshot.dylib",
+              "assets/daemons/idroid-sensors.dylib": "guest-installer/idroid-sensors.dylib",
+              "assets/daemons/idroid-status-bar.dylib": "guest-installer/idroid-status-bar.dylib",
+              "assets/hooks-ios/launchdhook-idroid.dylib": "guest-hooks/ios/launchdhook-idroid.dylib",
+              "assets/hooks-ios/SystemHook-idroid.dylib": "guest-hooks/ios/SystemHook-idroid.dylib",
+              "assets/hooks-tvos/launchdhook-idroid.dylib": "guest-hooks/tvos/launchdhook-idroid.dylib",
+              "assets/hooks-tvos/SystemHook-idroid.dylib": "guest-hooks/tvos/SystemHook-idroid.dylib",
+              "assets/native-clock-phone/idroid-stopwatch.dylib": "guest-stopwatch/native-clock-phone/idroid-stopwatch.dylib",
+              "assets/native-clock-watch/idroid-stopwatch.dylib": "guest-stopwatch/native-clock-watch/idroid-stopwatch.dylib",
+              "assets/daemons-mac/idroid-dns": "guest-dns/idroid-dns-mac",
+              "assets/daemons-mac/idroid-mac-input": "guest-installer/idroid-mac-input",
+              "assets/daemons-mac/idroid-location": "guest-location/idroid-location-mac",
+          }
+
+          found_exact = set()
+          found_prefix = {src: 0 for src, _ in prefix_map}
+          with ZipFile(apk_path) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.endswith("/"):
+                      continue
+                  rel_dst = exact_map.get(name)
+                  if rel_dst is not None:
+                      found_exact.add(name)
+                  else:
+                      for src_prefix, dst_prefix in prefix_map:
+                          if name.startswith(src_prefix):
+                              rel_dst = dst_prefix + name[len(src_prefix):]
+                              found_prefix[src_prefix] += 1
+                              break
+                  if rel_dst is None:
+                      continue
+                  dst = build / rel_dst
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  data = zf.read(info)
+                  dst.write_bytes(data)
+                  mode = (info.external_attr >> 16) & 0o777
+                  if mode:
+                      os.chmod(dst, mode)
+
+              missing_exact = sorted(set(exact_map) - found_exact)
+              if missing_exact:
+                  raise SystemExit(f"Missing exact entries from v0.15.2 APK: {missing_exact}")
+              empty_prefixes = sorted(k for k, v in found_prefix.items() if v == 0)
+              if empty_prefixes:
+                  raise SystemExit(f"Missing prefix entries from v0.15.2 APK: {empty_prefixes}")
+
+              notices = zf.read("assets/NOTICES.txt").decode("utf-8")
+              start = notices.find("== Mesa ")
+              end = notices.find("== RikkaApps/", start) if start >= 0 else -1
+              if start < 0 or end <= start:
+                  raise SystemExit("Could not locate Mesa..RikkaApps license block in v0.15.2 NOTICES.txt")
+              licenses = notices[start:end]
+              for token in ("Mesa", "PanVK", "libadrenotools"):
+                  if token not in licenses:
+                      raise SystemExit(f"Missing {token} in extracted LICENSES.txt")
+              lic_path = build / "gpu/driver/LICENSES.txt"
+              lic_path.parent.mkdir(parents=True, exist_ok=True)
+              lic_path.write_text(licenses, encoding="utf-8")
+              print(f"Staged {len(found_exact)} exact files, {sum(found_prefix.values())} bundle/tree files, and {len(licenses)} bytes of driver licenses")
+          PY
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::ANDROID_KEYSTORE secret is required so this test APK can overwrite-install over Foldora O3 1537"
+            exit 1
+          fi
+          mkdir -p build
+          echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+          test -s build/debug.keystore
+
+      - name: Build and verify APK
+        env:
+          GRADLE_OPTS: -Dorg.gradle.caching=true
+        run: |
+          set -euo pipefail
+          sh tests/host/apk-version.sh
+          python3 -m unittest tests/host/test_o3_apk.py
+          VERSION_NAME="$VERSION_NAME" VERSION_CODE="$VERSION_CODE" scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/aapt2" dump badging build/apk/idroid.apk | grep '^package:' | tee build/badging.txt
+          grep -q "name='dev.idroid.o3'" build/badging.txt
+          grep -q "versionCode='1538'" build/badging.txt
+          grep -q "versionName='0.15.2-1538-o3'" build/badging.txt
+
+          "$BT/apksigner" verify --verbose --print-certs build/apk/idroid.apk | tee build/apksigner.txt
+
+          python3 - build/apk/idroid.apk <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          checks = {
+              "lib/arm64-v8a/libreims_vgpu.so": [b"O3_NO_COLOR_AFBC", b"O3_FAST"],
+              "lib/arm64-v8a/libgpuhost.so": [b"O3_FAST"],
+              "lib/arm64-v8a/libidroidpanel.so": [
+                  b"Java_dev_foldora_o3_DisplayLink_bakedColorNative",
+                  b"Java_dev_foldora_o3_DisplayLink_commitNativeTx",
+                  b"Java_dev_foldora_o3_DisplayLink_checkWarmTapNative",
+                  b"idroid-display",
+                  b"%s-%u",
+              ],
+              "lib/arm64-v8a/libidroidrelay.so": [b"idroid-display", b"%s-%u"],
+              "lib/arm64-v8a/libikernel.so": [b"--panel2"],
+          }
+          with ZipFile(sys.argv[1]) as zf:
+              for entry, needles in checks.items():
+                  data = zf.read(entry)
+                  for needle in needles:
+                      if needle not in data:
+                          raise SystemExit(f"Missing {needle!r} in {entry}")
+          print("All binary feature/symbol assertions passed")
+          PY
+
+          mkdir -p out
+          cp build/apk/idroid.apk out/iDroid-0.15.2-1538-o3.apk
+          (cd out && sha256sum iDroid-0.15.2-1538-o3.apk | tee SHA256SUMS)
+
+      - name: Host and Android unit tests
+        run: |
+          set -euo pipefail
+          g++ -std=gnu++20 -O2 -Wall -Wextra -Werror -I . tests/host/framepacetest.cpp -o /tmp/framepacetest
+          /tmp/framepacetest
+          g++ -std=gnu++20 -O2 -Wall -Wextra -Werror -I . tests/host/displaysockettest.cpp -o /tmp/displaysockettest
+          /tmp/displaysockettest
+          g++ -std=gnu++20 -O2 -pthread tests/host/memwarmtest.cpp -o /tmp/memwarmtest
+          /tmp/memwarmtest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tests/host/swapschedtest.cpp -o /tmp/swapschedtest
+          /tmp/swapschedtest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tests/host/surfaceidlepolicytest.cpp -o /tmp/surfaceidlepolicytest
+          /tmp/surfaceidlepolicytest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/gpuperftest.cpp -o /tmp/gpuperftest
+          /tmp/gpuperftest
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I . tests/host/framehinttest.cpp -o /tmp/framehinttest
+          /tmp/framehinttest
+          python3 -m unittest tests/host/test_display_retouch.py tests/host/test_duo_recovery.py \
+            tests/host/test_gpu_block_return.py tests/host/test_gpu_surface_release.py tests/host/test_gpu_surface_retire.py
+
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -d build/panel-tests tests/android/stubs/android/util/Log.java
+          for test in GpuDriver ExitArchive DuoHingeState DuoTurns Locales SendActivity SendActivityStream TvRemote; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.foldora.o3.${test}Test"
+          done
+
+      - name: End Gradle
+        run: ./gradlew --stop
+
+      - uses: actions/cache/save@v6
+        if: steps.gradle-deps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: O3-0.15.2-1538-test
+          path: |
+            out/iDroid-0.15.2-1538-o3.apk
+            out/SHA256SUMS
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-0.15.2-1538-o3
+          path: build/android/ikernel
+          if-no-files-found: error

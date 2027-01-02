@@ -21,6 +21,10 @@
 # that) `ios` is skipped and `build` takes the kept parts. A new image of the Mac runner (its
 # macOS, its Xcode's build) is only met when one of those files next changes.
 #
+# Gradle's work is kept too. What it downloads is kept per version of the build's files. What it
+# compiled is kept by every build of main, and a pull request takes it: R8, lint and Kotlin then
+# run only where the app changed. Main and a release compile everything themselves.
+#
 # Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
 # project's key, so a build installs over the last one. Without it (pull requests from forks)
 # a key made for the run signs it; neither a tag nor the beta is released that way.
@@ -46,12 +50,8 @@ concurrency:
 permissions:
   contents: read
 
-# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
-# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
-# paths and times differ from runner to runner (gpu/README.md).
 env:
-  RVG_COMMITTED_METALLIBS: 1
-  NDK_VERSION: 29.0.14206865
+  NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
 
 jobs:
@@ -104,8 +104,18 @@ jobs:
             build/gpu/bundle-watch/reims-graphics.bundle
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+      # The unified daemon as well: it takes most of this job (Swift, for iOS and for tvOS), and
+      # most changes that bring a run here are to other parts. The key has every directory it
+      # includes a file from, which scripts/test_daemon_cache_key.py checks.
+      - uses: actions/cache@v6
+        id: daemon
+        with:
+          path: |
+            build/guest-daemon/idroid-daemon
+            build/guest-daemon/idroid-daemon-tvos
+          key: daemon-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('guest/daemon/**', 'guest/cellular/**', 'guest/dns/**', 'guest/installer/**', 'guest/location/**', 'scripts/build-daemon.sh') }}
 
-      - name: Guest hooks, unified daemon, camera provider, mirroring encoder, speaker driver, and helpers
+      - name: Guest hooks, camera provider, mirroring encoder, speaker driver, and helpers
         run: |
           scripts/build-camera.sh
           scripts/build-airplay.sh
@@ -115,7 +125,9 @@ jobs:
           scripts/build-dns.sh
           scripts/build-location.sh
           scripts/build-hooks.sh
-          scripts/build-daemon.sh
+      - name: Unified daemon
+        if: steps.daemon.outputs.cache-hit != 'true'
+        run: scripts/build-daemon.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -232,7 +244,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/libadrenotools/**', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -333,8 +345,47 @@ jobs:
             echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
           fi
 
+      # Gradle's downloads (its plugins, the libraries, what it makes of them): some 500 MB, kept
+      # by main alone. Main takes its own only where nothing in the key changed, so that what an
+      # older version needed is not carried along.
+      - uses: actions/cache/restore@v6
+        id: gradle-deps
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: gradle-deps-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'settings.gradle.kts', 'build.gradle.kts', 'app/build.gradle.kts', 'app/hidden-api/build.gradle.kts') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && 'gradle-deps-' || '' }}
+      # What main's newest build compiled (some 35 MB), and the version it had.
+      - uses: actions/cache/restore@v6
+        id: gradle-build
+        if: github.event_name == 'pull_request'
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+            build/apk/version.properties
+          key: gradle-build-${{ github.sha }}
+          restore-keys: gradle-build-
+      # R8 and lint read the manifest, which has the version: with one of its own, every commit
+      # would run both again. A pull request's APK has main's version instead; its commit is in
+      # assets/revision.txt and in the logs the app shares. Not a version from before the last
+      # release, over which Android would not install the APK.
+      - name: The version of main's newest build
+        if: steps.gradle-build.outputs.cache-matched-key != ''
+        run: |
+          NAME=$(sed -n 's/^name=//p' build/apk/version.properties)
+          CODE=$(sed -n 's/^code=//p' build/apk/version.properties)
+          RELEASE=$(git rev-list --count "$(git describe --tags --abbrev=0 --match 'v[0-9]*')")
+          if [ "$CODE" -ge "$RELEASE" ]; then
+            printf 'VERSION_NAME=%s\nVERSION_CODE=%s\n' "$NAME" "$CODE" | tee -a "$GITHUB_ENV"
+          else
+            echo "version code $CODE is older than the last release's, $RELEASE: not taken"
+          fi
+
       - name: APK
         id: apk
+        env:
+          GRADLE_OPTS: -Dorg.gradle.caching=true
         run: |
           sh tests/host/apk-version.sh
           scripts/build-apk.sh | tee build/apk.log
@@ -364,6 +415,25 @@ jobs:
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
+      # Gradle's daemon still writes to what is kept: it ends first.
+      - name: End Gradle
+        if: github.ref == 'refs/heads/main'
+        run: ./gradlew --stop
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+            build/apk/version.properties
+          key: gradle-build-${{ github.sha }}
+
       - name: Android HID tests
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
@@ -373,15 +443,22 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.foldora.o3.${test}Test"
           done
 
-      - name: GPU driver selection and guest failure diagnostics
+      - name: GPU driver selection, guest failure diagnostics, locales and Send to iOS
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
           javac --release 8 -Xlint:-options -d build/panel-tests tests/android/stubs/android/util/Log.java
-          for test in GpuDriver ExitArchive; do
+          for test in GpuDriver ExitArchive Locales SendActivity; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.foldora.o3.${test}Test"
           done
+
+      - name: Send to iOS copy
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/android/SendActivityStreamTest.java
+          java -cp "build/panel-tests:$CP" dev.foldora.o3.SendActivityStreamTest
 
       - name: TV remote
         run: |
@@ -394,6 +471,13 @@ jobs:
         with:
           name: ${{ env.NAME }}
           path: out/
+          if-no-files-found: error
+      # ikernel with its debug information, which the APK's has not: gives the lines of the host
+      # frames in a log from this build (llvm-addr2line).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-${{ env.NAME }}
+          path: build/android/ikernel
           if-no-files-found: error
 
   # Both publishing jobs say build's result themselves: the implicit success() looks at every job
