@@ -16,21 +16,35 @@ spec.loader.exec_module(gen_logo)
 
 
 class GenLogoTest(unittest.TestCase):
-    def test_logo_svg_is_valid_and_matches_committed_asset(self):
+    def test_logo_svg_is_valid_and_matches_committed_assets(self):
         svg = gen_logo.logo_svg()
         root = ET.fromstring(svg)
         self.assertTrue(root.tag.endswith("svg"))
-        committed = (ROOT / "assets" / "idroid-logo.svg").read_text(encoding="utf-8")
-        self.assertEqual(svg, committed)
+        for rel in ("assets/idroid-logo.svg", "site/idroid-logo.svg"):
+            committed = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(svg, committed, rel)
 
-    def test_boot_svg_is_valid_smil_and_matches_committed_asset(self):
+    def test_boot_svg_is_valid_smil_and_matches_committed_assets(self):
         svg = gen_logo.boot_svg()
         root = ET.fromstring(svg)
         self.assertTrue(root.tag.endswith("svg"))
         self.assertNotIn("<script", svg.lower())
         self.assertIn("animate", svg)
-        committed = (ROOT / "assets" / "idroid-boot.svg").read_text(encoding="utf-8")
-        self.assertEqual(svg, committed)
+        for rel in ("assets/idroid-boot.svg", "site/idroid-boot.svg"):
+            committed = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(svg, committed, rel)
+
+    def test_launcher_xml_matches_committed_drawables(self):
+        for mono, rel in (
+            (False, "app/res/drawable/ic_launcher_foreground.xml"),
+            (True, "app/res/drawable/ic_launcher_monochrome.xml"),
+        ):
+            xml_text = gen_logo.launcher_xml(mono)
+            ET.fromstring(xml_text)
+            if mono:
+                self.assertIn("#FFFFFF", xml_text)
+            committed = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(xml_text, committed, rel)
 
     def test_main_generates_assets_matching_committed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -38,25 +52,21 @@ class GenLogoTest(unittest.TestCase):
             fake_script = tmp_root / "tools" / "gen_logo.py"
             fake_script.parent.mkdir(parents=True)
             (tmp_root / "app" / "res" / "drawable").mkdir(parents=True)
+            (tmp_root / "assets").mkdir(parents=True)
+            (tmp_root / "site").mkdir(parents=True)
             with mock.patch.object(gen_logo, "__file__", str(fake_script)):
                 gen_logo.main()
             for rel in (
                 "assets/idroid-logo.svg",
                 "assets/idroid-boot.svg",
+                "site/idroid-logo.svg",
+                "site/idroid-boot.svg",
                 "app/res/drawable/ic_launcher_foreground.xml",
                 "app/res/drawable/ic_launcher_monochrome.xml",
             ):
                 generated = (tmp_root / rel).read_text(encoding="utf-8")
                 ET.fromstring(generated)
-                if rel.endswith("monochrome.xml"):
-                    self.assertIn("evenOdd", generated)
                 self.assertEqual(generated, (ROOT / rel).read_text(encoding="utf-8"), rel)
-
-    def test_apple_path_returns_nonempty_closed_subpath(self):
-        parts = gen_logo.apple()
-        self.assertGreater(len(parts), 0)
-        self.assertIn("M", parts[0])
-        self.assertTrue(any("Z" in p or "z" in p for p in parts))
 
 
 if __name__ == "__main__":

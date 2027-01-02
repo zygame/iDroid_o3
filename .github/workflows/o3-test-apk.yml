@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: O3 v0.15.2 Test APK (1538)
+name: O3 v0.15.2 APK (1538)
 
 on:
-  push:
-    branches: [port/upstream-primary-kernel-gpu]
   workflow_dispatch:
 
 concurrency:
