@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:54:35 +0000
+Subject: [PATCH] Runtime: accept VK_ARM_rasterization_order_attachment_access
+ in floor
+
+Fall back to VK_ARM_rasterization_order_attachment_access when the EXT name is absent, mapping it to ExtRasterizationOrderAttachmentAccess in shader_extension and enabling only the matched extension.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  1 +
+ crates/metal2vulkan-runtime/src/floor.rs      | 31 ++++++++-
+ .../metal2vulkan-runtime/src/tests/device.rs  |  4 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 64 +++++++++++++++++++
+ 4 files changed, 97 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e3e0cfd0cb63f4111960b389cf832416780eb310..1b7c289b6dd0bafe1d5f8ab1639d60073ca70aa5 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -11930,6 +11930,7 @@ Presenting runs on the runtime's own device.
+ | `VK_EXT_attachment_feedback_loop_dynamic_state` | device, with the feedback loop | the loop's enable as every render pipeline's dynamic state, which each draw sets to the colour aspect where it reads an attachment through the loop and to none elsewhere (Render encoders) |
+ | `VK_KHR_dynamic_rendering_local_read` | device, with the feedback loop | a by-region barrier inside a dynamic rendering, which orders a draw's read through the loop at its fragments' own pixels after the draws before it, and before a later draw's write where the reading draw writes no colour, the rendering not ended (Render encoders) |
+ | `VK_EXT_rasterization_order_attachment_access` | device, without the feedback loop, where colour access is reported | the own inputs subpass's and its input-reading pipelines' rasterization-order colour flags, which order an in-place read after the colour writes of earlier primitives of its own draw (Attachment reads, below) |
++| `VK_ARM_rasterization_order_attachment_access` | device, without the feedback loop or EXT name, where colour access is reported | promoted ARM predecessor of `VK_EXT_rasterization_order_attachment_access`, enabled only when the EXT name is absent |
+ | `VK_EXT_shader_tile_image` | device, with the feedback loop, where listed with its colour read and coherent reads accelerated | a fragment function's colour read (`[[color(n)]]`) in place through the attachment's tile image, coherent, through the colour read feature below (Attachment reads, below) |
+ | `VK_KHR_unified_image_layouts` | device, where listed with its feature | every image kept in the general layout, through the unified-layout feature below (Image layouts, below) |
+ | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..e084f6d407b681f19aff5a4a4cac1d37bbf063f3 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -268,6 +268,26 @@ const _: () = {
+ pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+     &[ash::ext::rasterization_order_attachment_access::NAME];
+ 
++/// Promoted ARM predecessor of `VK_EXT_rasterization_order_attachment_access`, with
++/// binary-identical feature struct, `sType`, subpass flag, and blend-state flag.
++pub(crate) const RASTER_ORDER_ARM_NAME: &CStr =
++    c"VK_ARM_rasterization_order_attachment_access";
++
++pub(crate) const RASTER_ORDER_ARM_EXTENSIONS: &[&CStr] = &[RASTER_ORDER_ARM_NAME];
++
++/// Picks the rasterization-order attachment access extension to query and enable: prefers
++/// the EXT name when both are listed so only one extension is ever enabled.
++pub(crate) fn raster_order_extension(mut listed: impl FnMut(&CStr) -> bool) -> Option<&'static CStr> {
++    let ext = ash::ext::rasterization_order_attachment_access::NAME;
++    if listed(ext) {
++        Some(ext)
++    } else if listed(RASTER_ORDER_ARM_NAME) {
++        Some(RASTER_ORDER_ARM_NAME)
++    } else {
++        None
++    }
++}
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -440,7 +460,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::KhrMaintenance8)
+     } else if name == ash::ext::line_rasterization::NAME {
+         Some(VkExtension::ExtLineRasterization)
+-    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
++    } else if name == ash::ext::rasterization_order_attachment_access::NAME
++        || name == RASTER_ORDER_ARM_NAME
++    {
+         Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
+     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+@@ -804,7 +826,8 @@ impl Features {
+             local_read: ash::khr::dynamic_rendering_local_read::NAME;
+             divisor: ash::khr::vertex_attribute_divisor::NAME,
+                 ash::ext::vertex_attribute_divisor::NAME;
+-            raster_order: ash::ext::rasterization_order_attachment_access::NAME;
++            raster_order: ash::ext::rasterization_order_attachment_access::NAME,
++                RASTER_ORDER_ARM_NAME;
+             border_swizzle: ash::ext::border_color_swizzle::NAME;
+             linear_attachment: ash::nv::linear_color_attachment::NAME;
+             fault: ash::ext::device_fault::NAME;
+@@ -1425,6 +1448,10 @@ pub(crate) const GROUPS: &[Group] = &[
+     Group(RASTER_ORDER_EXTENSIONS, RASTER_ORDER, |device| {
+         !coherent_tile_reads(device)
+     }),
++    Group(RASTER_ORDER_ARM_EXTENSIONS, RASTER_ORDER, |device| {
++        !coherent_tile_reads(device)
++            && !device.lists(ash::ext::rasterization_order_attachment_access::NAME)
++    }),
+     Group(BORDER_SWIZZLE_EXTENSIONS, BORDER_SWIZZLE, |_| true),
+     Group(BARYCENTRIC_EXTENSIONS, BARYCENTRICS, |_| true),
+     Group(
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 6effec7f85b2f2eac0b17a2c24ea5e3504ce9374..95e0c22d17d3ac623249dcd41506e88956f09448 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -697,7 +697,9 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
+         }
+         if device.core().capabilities.raster_order {
+-            expected.extend(floor::RASTER_ORDER_EXTENSIONS);
++            if let Some(ext) = floor::raster_order_extension(&lists) {
++                expected.push(ext);
++            }
+         }
+         // The border swizzle's, where the device reports it from the image.
+         if from_image {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index cba2a6e78194c58117ee2acb513f04045d7a3338..55b6e14f694946e03682cb58f9d5423f4fcbe8cd 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2317,6 +2317,12 @@ fn the_readme_states_the_floor() {
+                 "device, without the feedback loop, where colour access is reported",
+             )
+         }))
++        .chain(crate::floor::RASTER_ORDER_ARM_EXTENSIONS.iter().map(|name| {
++            (
++                name,
++                "device, without the feedback loop or EXT name, where colour access is reported",
++            )
++        }))
+         .chain(TILE_IMAGE_EXTENSIONS.iter().map(|name| {
+             (
+                 name,
+@@ -3263,3 +3269,61 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+         .extensions
+         .contains(&ash::ext::shader_tile_image::NAME));
+ }
++
++#[test]
++fn arm_rasterization_order_extension_fallback() {
++    use crate::floor::{raster_order_extension, RASTER_ORDER_ARM_NAME};
++    use metal2vulkan::device::{VkExtension, VkFeature};
++
++    let ext = ash::ext::rasterization_order_attachment_access::NAME;
++    assert_eq!(raster_order_extension(|n| n == ext), Some(ext));
++    assert_eq!(
++        raster_order_extension(|n| n == RASTER_ORDER_ARM_NAME),
++        Some(RASTER_ORDER_ARM_NAME)
++    );
++    assert_eq!(
++        raster_order_extension(|n| n == ext || n == RASTER_ORDER_ARM_NAME),
++        Some(ext)
++    );
++    assert_eq!(raster_order_extension(|_| false), None);
++
++    let mut device = at_the_floor();
++    device.extensions.push(RASTER_ORDER_ARM_NAME.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(caps.raster_order);
++    assert!(caps.extensions.contains(&RASTER_ORDER_ARM_NAME));
++    assert!(!caps.extensions.contains(&ext));
++    let enables = crate::floor::shader_enables(&caps);
++    assert!(enables
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    assert!(enables
++        .extensions
++        .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
++
++    // Coherent accelerated shader_tile_image disables raster_order even with ARM extension.
++    device
++        .extensions
++        .extend((ATTACHMENT_READ_EXTENSIONS.iter()).map(|&name| name.to_owned()));
++    for feature in ATTACHMENT_READS {
++        *(feature.field)(&mut device.features) = vk::TRUE;
++    }
++    device
++        .extensions
++        .push(ash::ext::shader_tile_image::NAME.to_owned());
++    device
++        .features
++        .tile_image
++        .shader_tile_image_color_read_access = vk::TRUE;
++    device
++        .tile_image
++        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
++    let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(tiled.tile_image_color_read);
++    assert!(!tiled.raster_order);
++    assert!(!tiled.extensions.contains(&RASTER_ORDER_ARM_NAME));
++}

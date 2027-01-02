@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:54:25 +0000
+Subject: [PATCH] Runtime: gate XRing O3 r56p0 optimal color AFBC workaround on
+ O3_NO_COLOR_AFBC
+
+Keep default AFBC compression on XRing O3 r56p0 unless O3_NO_COLOR_AFBC is set, restoring the exact tiann/iDroid #4580 opt-out on demand. Bump RUNTIME_VERSION.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 23 +++++++++----------
+ .../src/tests/driver_bugs.rs                  | 13 ++---------
+ .../src/tests/one_path.rs                     | 14 ++++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 4 files changed, 27 insertions(+), 25 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..6cc7b7260e460461024b75c4286412d5f942d69b 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -535,17 +535,6 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_optimal_color_afbc_bug_range",
+     },
+-    // XRING O3's r56p0 build shows black strips on overlapping macOS windows
+-    // with default compression. Both repeats with the same executable and explicit
+-    // compression disable returned clean in those areas. Keep other builds' policy.
+-    DriverBug {
+-        bug: DriverBug::OptimalColorAfbc,
+-        driver: vk::DriverId::ARM_PROPRIETARY,
+-        versions: 0x0e00_0000..0x0e00_0001,
+-        driver_info_exact: "v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12",
+-        repro: "docs/MALI-R56P0-COMPRESSION.md",
+-        dies: "mali_r56p0_compression_matches_the_tested_build",
+-    },
+     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
+     // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
+@@ -650,5 +639,15 @@ pub(crate) fn applying(
+     let info = vulkan12
+         .driver_info_as_c_str()
+         .map_or(&[][..], std::ffi::CStr::to_bytes);
+-    applying_to(vulkan12.driver_id, properties.driver_version, info)
++    let mut bugs = applying_to(vulkan12.driver_id, properties.driver_version, info);
++    // Optional black-strip workaround for the exact O3 build from iDroid #4580.
++    if vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY
++        && properties.driver_version == 0x0e00_0000
++        && info == b"v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12"
++        && std::env::var_os("O3_NO_COLOR_AFBC").is_some()
++    {
++        bugs.push(DriverBug::OptimalColorAfbc);
++        eprintln!("O3: requesting uncompressed optimal color images");
++    }
++    bugs
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a78a8728aa829729a5b5d05784589205264414aa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -201,14 +201,6 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+                 DriverBug::MultiTargetDualSrc,
+             ]
+         }
+-        vk::DriverId::ARM_PROPRIETARY if version == 0x0e00_0000 && info == MALI_R56P0_XRING_O3 => {
+-            &[
+-                DriverBug::ShaderTileImageColorRead,
+-                DriverBug::OptimalColorAfbc,
+-                DriverBug::RenderingPoolGrowth,
+-                DriverBug::MultiTargetDualSrc,
+-            ]
+-        }
+         vk::DriverId::ARM_PROPRIETARY => &[
+             DriverBug::ShaderTileImageColorRead,
+             DriverBug::RenderingPoolGrowth,
+@@ -405,13 +397,13 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
+ const MALI_R56P0_XRING_O3: &[u8] = b"v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12";
+ 
+ #[test]
+-fn mali_r56p0_compression_matches_the_tested_build() {
++fn mali_r56p0_xring_o3_keeps_default_compression() {
+     let driver = vk::DriverId::ARM_PROPRIETARY;
+     let version = 0x0e00_0000;
+     let afbc = |driver, version, info| {
+         applying_to(driver, version, info).contains(&DriverBug::OptimalColorAfbc)
+     };
+-    assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
++    assert!(!afbc(driver, version, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version - 1, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version + 1, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version, b"v1.r56p0-15bet0"));
+@@ -620,7 +612,6 @@ fn applying_reads_vulkan12_driver_info_exact() {
+         r56(build),
+         [
+             DriverBug::ShaderTileImageColorRead,
+-            DriverBug::OptimalColorAfbc,
+             DriverBug::RenderingPoolGrowth,
+             DriverBug::MultiTargetDualSrc
+         ]
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 5a84b59b8ca047662ccfb8c18ad90c849c82e543..8097f67b3470bc433ad82969bb1e1717668f987d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -174,7 +174,19 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        "applying_to(vulkan12.driver_id, properties.driver_version, info)",
++        "let mut bugs = applying_to(vulkan12.driver_id, properties.driver_version, info);",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "if vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "&& properties.driver_version == 0x0e00_0000",
++    ),
++    (
++        "metal2vulkan-runtime/src/driver_bugs.rs",
++        "&& std::env::var_os(\"O3_NO_COLOR_AFBC\").is_some()",
+     ),
+     // The translator's `DeviceDescription`, which carries the identity for reports; nothing that
+     // derives reads it (`from_queries_derives_one_profile_whatever_the_identity`).
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0ac37a86cacc5f64f9959bfe6b723d33ff4..bbbeb9be2c642eacf033e3acf9351cd6ab41eea0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

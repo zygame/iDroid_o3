@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zygame <179075+zygame@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:54:48 +0000
+Subject: [PATCH] Runtime: keep cross-pass shadow_clean across over-buffer
+ copies
+
+shadow_clean only tracks non-aliased, non-buffer textures (shadow_trackable). Over-buffer copies into TextureBacking::Buffer images cannot modify tracked entries, so skip shadow_invalidate_all in record_overs and overs_between while keeping invalidation on heap alias moves and segment splits.
+
+Upstream-Status: Pending
+Signed-off-by: zygame <179075+zygame@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs     |  6 +++---
+ .../metal2vulkan-runtime/src/render_encoder.rs | 18 +++++++++++-------
+ .../metal2vulkan-runtime/src/tests/shadow.rs   | 16 ++++++++++++++++
+ 3 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 389cf226d162fe7eb7696bbf5d6c497c387ea165..ec40462663093f3877c55a4e1457a8da989f7d59 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -4899,9 +4899,9 @@ impl Building {
+         if copies.is_empty() {
+             return Ok(());
+         }
+-        if !copies.into.is_empty() {
+-            self.shadow_invalidate_all();
+-        }
++        // `shadow_clean` only tracks non-aliased, non-buffer textures (`shadow_trackable`), so
++        // over-buffer copies into `Form::Copied` (`TextureBacking::Buffer`) images cannot modify
++        // any tracked shadow entry.
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..6a5372d54d5eb27215710f9640ace38ff9fda22f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4625,7 +4625,7 @@ impl RenderCommandEncoder {
+         if copies.is_empty() && sides.is_empty() {
+             return Ok(());
+         }
+-        self.shadows_written();
++        self.shadows_written(false);
+         let took = !copies.back.is_empty() || !sides.backs.is_empty();
+         let loaded = self.copies_load(&copies, &sides);
+         let done = self.interrupt(loaded, |building, _, pass| {
+@@ -5209,13 +5209,17 @@ impl RenderCommandEncoder {
+     /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
+     /// Managed buffer (`crate::over`) or a move of a heap texture an alias left stale
+     /// (`crate::alias`), which may reach an image a draw reads through its shadow: every shadow
+-    /// holds nothing from the next memory barrier (`crate::shadow`).
+-    fn shadows_written(&mut self) {
++    /// holds nothing from the next memory barrier (`crate::shadow`). Callers that may touch
++    /// non-buffer images (heap alias moves, segment splits) pass `invalidate_cross_pass = true`;
++    /// over-buffer copies only touch `TextureBacking::Buffer` images excluded from `shadow_clean`.
++    fn shadows_written(&mut self, invalidate_cross_pass: bool) {
+         for shadowed in &mut self.shadowed {
+             shadowed.held.written();
+         }
+-        if let Some(building) = self.building.as_deref_mut() {
+-            building.shadow_invalidate_all();
++        if invalidate_cross_pass {
++            if let Some(building) = self.building.as_deref_mut() {
++                building.shadow_invalidate_all();
++            }
+         }
+     }
+ 
+@@ -10242,7 +10246,7 @@ impl RenderCommandEncoder {
+         if moves.is_empty() && !over {
+             return Ok(());
+         }
+-        self.shadows_written();
++        self.shadows_written(true);
+         self.interrupt(false, |building, core, _| {
+             let command = building.current()?;
+             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
+@@ -10729,7 +10733,7 @@ impl RenderCommandEncoder {
+         // Begun first: a failure leaves the rendering open in the command buffer it is in.
+         self.loops_home()?;
+         let next = self.building().next_command()?;
+-        self.shadows_written();
++        self.shadows_written(true);
+         let result = self.interrupt_inner(false, |building, _, pass, command| {
+             *command = next;
+             building.resume_rendering(pass, next)
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 080c8c1181343db38f8e820e0250d75760b723f2..818273e4ee732f75c47cece7c924c80f5951c9d5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -701,3 +701,19 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+         144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
+     );
+ }
++
++#[test]
++fn pass_shadow_written_does_not_evict_unrelated_clean_areas() {
++    let mip0 = whole(0, 1, 0, 1, [64, 64])[0];
++    let mut clean = vec![mip0];
++    let mut current_pass = Held::seeded(&clean);
++    current_pass.written();
++    current_pass.barrier();
++    let planned_after_write = current_pass.plan(&[(mip0, false)]);
++    assert_eq!(planned_after_write.len(), 1);
++    assert_eq!(planned_after_write[0].area, mip0);
++
++    let mut next_pass = Held::seeded(&clean);
++    assert!(next_pass.plan(&[(mip0, false)]).is_empty());
++    clean.clear();
++}
