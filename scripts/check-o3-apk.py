@@ -15,15 +15,17 @@ INPUTS = {
     "assets/daemons/idroid-camera-zoom.dylib": "camera/idroid-camera-zoom.dylib",
     "assets/gpu/reims-graphics.bundle/reims-graphics": "gpu/bundle/reims-graphics.bundle/reims-graphics",
     "lib/arm64-v8a/libidroid_vulkan.so": "gpu/driver/libidroid_vulkan.so",
-    "lib/arm64-v8a/libikernel.so": "android/ikernel",
 }
 for platform in ("ios", "tvos"):
     for hook in ("launchdhook-idroid.dylib", "SystemHook-idroid.dylib"):
         INPUTS[f"assets/hooks-{platform}/{hook}"] = f"guest-hooks/{platform}/{hook}"
 
+PREBUILD_INPUTS = ("android/ikernel",)
+
 STAGED = (
     "assets/duo-camera/idroid-duo-preview.dylib",
     "assets/duo-camera/idroid-duo-camera-view.dylib",
+    "lib/arm64-v8a/libikernel.so",
     "lib/arm64-v8a/libgpuhost.so",
     "lib/arm64-v8a/libreims_vgpu.so",
     "lib/arm64-v8a/libreims_vgpu_compile.so",
@@ -35,7 +37,8 @@ STAGED = (
 def check(build, revision=None):
     files = {entry: build / path for entry, path in INPUTS.items()}
     if revision is None:
-        return [f"missing or empty {path}" for path in files.values()
+        required = list(files.values()) + [build / path for path in PREBUILD_INPUTS]
+        return [f"missing or empty {path}" for path in required
                 if not path.is_file() or not path.stat().st_size]
     stage = build / "apk"
     files.update({entry: stage / entry for entry in STAGED})

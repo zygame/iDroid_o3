@@ -13,7 +13,7 @@ if [ -z "${VERSION_NAME:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
         ''|0*|*[!0-9]*) echo "Invalid O3 version: $description" >&2; exit 1 ;;
       esac
       o3_base=0.12.0
-      if [ "$number" -ge 1540 ]; then o3_base=0.15.2; elif [ "$number" -ge 1535 ]; then o3_base=0.13.0; fi
+      if [ "$number" -ge 1538 ]; then o3_base=0.15.2; elif [ "$number" -ge 1535 ]; then o3_base=0.13.0; fi
       : "${VERSION_NAME:=$o3_base-$number-o3${description#o3-$number}}"
       : "${VERSION_CODE:=$number}"
       ;;

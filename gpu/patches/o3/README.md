@@ -58,20 +58,22 @@ patches were not re-applied:
 - **Android window replacement & heap queries**:
   `Android-the-display-s-window-can-be-replaced-while-i.patch`,
   `reims-vgpu-c-answer-HEAP_TEXTURE_SIZE_AND_ALIGN-dire.patch`
+- **Vertex/fragment overlap, `surface_cache`, and AIR program-scope bindings**:
+  vertex/fragment overlap 3-patch chain (`A-pass-moves-the-placed-textures-*`,
+  `A-pass-s-vertex-work-runs-beside-*`, `A-placed-texture-s-write-leaves-*`),
+  `surface_cache-keep-shapes-clean-*` (upstream `shapes_in_buffer` in `cmdbuf.rs`),
+  `AIR-bind-program-scope-*` (upstream `global_binding.rs`)
 
 ## Stage-3 archive (kept here, not in default `series`)
 
 The remaining heavy, experimental, or diagnostic patches stay archived in this directory for future
 real-device evaluation:
 
-- Whole-out coalescing / deferral / surface-cache patches (`decode-coalesce-*`, `decode-defer-*`,
-  `surface_cache-keep-shapes-clean-*`)
+- Whole-out coalescing / deferral patches (`decode-coalesce-*`, `decode-defer-*`)
 - Direct-region dma-buf backing & probe (`os-graphics-c-support-direct-dma-buf-*`,
   `os-graphics-c-vulkan-probe-dma-buf-*`, `rt_platform-warn-once-*`)
-- Vertex/fragment overlap 3-patch chain (`A-pass-moves-the-placed-textures-*`,
-  `A-pass-s-vertex-work-runs-beside-*`, `A-placed-texture-s-write-leaves-*`)
 - `diag1498` diagnostics (`Runtime-diag1498-*`, `diag1498-*`)
-- Older/superseded reference patches (SYNC_FD eventfd wait chain, `AIR-bind-program-scope-*`,
+- Older/superseded reference patches (SYNC_FD eventfd wait chain,
   `Runtime-adapt-steelbrain-*`, `Runtime-accept-verified-physical-page-*`,
   `Runtime-compare-the-32-MiB-*`, `Runtime-disable-tile-image-reads-*`,
   `Runtime-keep-hot-cache-filesystem-*`, `Runtime-no-lookup-waits-*`,
