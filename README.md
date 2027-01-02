@@ -5,7 +5,7 @@
 ## O3 1538 · 对齐上游 v0.15.2、SharedPool 显存优化与 Duo 适配
 
 Foldora O3 · `dev.idroid.o3` · `0.15.2-1538-o3`（1538）。
-发布页：[`o3-1538`](https://github.com/zygame/iDroid_o3/releases/tag/o3-1538) · 下载：[Foldora-O3-1538.apk（私人 Drive）](https://drive.google.com/file/d/1NXFlyr6WnsYBc0mSz_SY7lbHebiyN0Bk/view?usp=drivesdk)
+发布页：[`o3-1538`](https://github.com/zygame/iDroid_o3/releases/tag/o3-1538) 
 
 - **对齐上游 v0.15.2 主线**　同步上游内核、`tools/fwprep/`、Gradle + Kotlin Compose 界面及多项稳定性修复（涵盖原 1538 前置移植的 VPN 切换/CarPlay 关联超时/相机编码传输截止时间 [#19](https://github.com/zygame/iDroid_o3/pull/19)、Surface 回收队列/显示等待/ADPF/GPU 就绪检测 [#20](https://github.com/zygame/iDroid_o3/pull/20)，以及主线对齐与 O3/Duo 整合 [#22](https://github.com/zygame/iDroid_o3/pull/22)），并将核心 GPU 补丁 rebase 至 `v0.15.2` 序列（`metal2vulkan` 6 个、`reims-vgpu` 1 个）。
 - **GPU 显存池与 O3 开关**　启用上游原生 `SharedPool`（`shared dma-buf 2048 MiB`），小米 18 Fold 外屏实测 `libgpuhost.so` 峰值 RSS 由 1537 的 `3591 MiB` 降至 `1498–1702 MiB`（系统最低可用内存由 `2.0` 升至 `3.8–4.2 GiB`），`rt-over-copy` 批次由 `5.81` 降至 `2.76/present`，430 ms 连续滑动中位 `90.0 fps`（峰 `96.0 fps`，`frame hint` 中位 `2.7 ms`，0 丢帧 / 0 等待）。保持默认开启 `o3_fast`（`O3_FAST`，启动管线创建由 `529–541` 降至 `265–281`，热缓存耗时 `374 ms → 96–137 ms`）与默认关闭 `o3_r4_no_afbc`（`O3_NO_COLOR_AFBC`，默认 AFBC 与关闭 AFBC 均无黑条花屏）。
