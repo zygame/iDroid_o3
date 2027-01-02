@@ -287,6 +287,15 @@ struct Controller {
         if (required(1)) event[2] += 248;
         break;
       default: {
+        // Duo 24B91034 TAS Get Power Table Info. Even on error its decoder
+        // requires a nonempty body to invoke the callback. A status-only
+        // reply stalls for 15 seconds (bluetoothd restart reason 3602).
+        if (duo_setup && opcode == 0xfd73 && n == 0) {
+          status = 1;  // virtual controller has no power table
+          data[0] = 0;
+          ++event[2];
+          break;
+        }
         if (trace->unknown.fetch_add(1, std::memory_order_relaxed) < 32)
           logf("ikernel: bt unknown HCI opcode=0x%04x len=%u", opcode, n);
         status = 1;  // Unknown HCI Command
@@ -836,9 +845,14 @@ void* serve(void* opaque) {
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  const bool diagnostic = log_on(Log::kTrap);
   bool traced_setup = false;
-  unsigned trace_left = 0, command_count = 0, last_op = 0, last_status = 0;
+  bool detailed = false;
+  unsigned command_count = 0, last_op = 0, last_status = 0;
   const auto started = Clock::now();
+  auto elapsed = [&]() -> long long {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+  };
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -986,6 +1000,18 @@ void* serve(void* opaque) {
     if (have < 4 || have < 4u + packet[3]) continue;
     uint8_t event[258]{};
     const unsigned op = packet[1] | (packet[2] << 8);
+    if (!traced_setup && (diagnostic || (duo_setup && op == 0xfc06))) {
+      traced_setup = true;
+      unsigned session = trace->sessions.fetch_add(1, std::memory_order_relaxed) + 1;
+      detailed = session <= 2;
+      if ((session & (session - 1)) == 0)
+        logf("ikernel: bt %s session=%u", duo_setup ? "Duo" : "Phone", session);
+    }
+    if (traced_setup) {
+      ++command_count;
+      last_op = op;
+      last_status = 0xff;  // handled outside Controller
+    }
     if (op != state.duo_expected) state.duo_expected = 0;  // includes commands handled outside Controller
     if (op == 0x0405) {  // Create Connection from the guest's Classic device row
       uint8_t status[] = {4, 15, 4, 0, 1, 5, 4};
@@ -1028,30 +1054,23 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
-    if (duo_setup && op == 0xfc06 && !traced_setup) {
-      traced_setup = true;
-      // Capture the first two boots through vendor setup, without payloads.
-      // The 1518 crash occurred beyond the nine-command log window.
-      const unsigned session = trace->sessions.fetch_add(1, std::memory_order_relaxed) + 1;
-      trace_left = session <= 2 ? 128 : 0;
-      if ((session & (session - 1)) == 0) logf("ikernel: bt Duo session=%u", session);
-    }
-    if (duo_setup) {
-      ++command_count;
-      last_op = op;
+    if (traced_setup) {
       last_status = event[1] == 0x0f ? event[3] : event[6];
-    }
-    if (trace_left) {
-      --trace_left;
-      logf("ikernel: bt Duo setup opcode=0x%04x len=%u status=%u seq=%u replyBytes=%u",
-           unsigned(op), unsigned(packet[3]), last_status, command_count, size);
+      if (command_count <= 128 && detailed) {
+        logf("ikernel: bt %s setup opcode=0x%04x len=%u status=%u seq=%u replyBytes=%u event=%u ms=%lld pid=%d",
+             duo_setup ? "Duo" : "Phone", op, unsigned(packet[3]), last_status, command_count, size,
+             unsigned(event[1]), elapsed(), getpid());
+      }
     }
     bool reset = op == 0x0c03 && !event[6];
     if (reset) {
       central.reset();
       if (accessory >= 0) close(std::exchange(accessory, -1));
     }
-    if (!send_event(events, event, size)) break;
+    if (!send_event(events, event, size)) {
+      if (detailed) logf("ikernel: bt reply failed op=0x%04x errno=%d", op, errno);
+      break;
+    }
     // Opening Bluetooth settings on 24B156 enables page scan and starts
     // Inquiry in either order. Page scan is not discoverability. Offer a
     // host action once per visit, never enable it from an HCI command.
@@ -1089,6 +1108,10 @@ void* serve(void* opaque) {
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);
       scan = state.discovering() ? connect_panel() : -1;
+    }
+    if (detailed && command_count <= 128 && (active != state.discovering() || searching != state.inquiring())) {
+      logf("ikernel: bt scan ms=%lld le=%d classic=%d le_socket=%d classic_socket=%d",
+           elapsed(), int(state.discovering()), int(state.inquiring()), int(scan >= 0), int(inquiry >= 0));
     }
     have = 0;
   }
