@@ -3,7 +3,8 @@
 #
 # Builds the unified iDroid guest daemon (guest/daemon, Swift + Objective-C/C)
 # for iOS/iPadOS (build/guest-daemon/idroid-daemon) and tvOS
-# (build/guest-daemon/idroid-daemon-tvos), ad hoc signed with its entitlements.
+# (build/guest-daemon/idroid-daemon-tvos), without their local symbols and ad hoc signed with
+# its entitlements. The builds with all symbols stay in the derived data.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -14,14 +15,15 @@ ENTITLEMENTS="guest/daemon/Configuration/VPhoneDaemon.entitlements"
 OUT="build/guest-daemon"
 mkdir -p "$OUT"
 
-# Build iOS/iPadOS binary (arm64 + arm64e fat Mach-O).
+# Build iOS/iPadOS binary. arm64 only: of a fat file ikernel runs the first arm64 slice for an
+# iOS guest (read_macho_header in kernel/loader.cpp), so an arm64e one would never run.
 xcodebuild \
   -project "$PROJECT" \
   -scheme idroid-daemon \
   -configuration "$CONFIGURATION" \
   -sdk iphoneos \
   -derivedDataPath "$DERIVED_DATA" \
-  ARCHS="arm64 arm64e" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+  ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
   SUPPORTS_MACCATALYST=NO EFFECTIVE_PLATFORM_NAME=-iphoneos \
   build
 
@@ -55,8 +57,14 @@ xcodebuild \
 IOS_BIN="$DERIVED_DATA/Build/Products/${CONFIGURATION}-iphoneos/idroid-daemon"
 TVOS_BIN="$DERIVED_DATA/Build/Products/${CONFIGURATION}-appletvos/idroid-daemon"
 
-# Guard against Swift 6.4 strongly importing _swift_initBorrow, missing on 26.x guests.
+# Guard against Swift 6.4 strongly importing _swift_initBorrow, missing on 26.x guests, and
+# libswiftCompatibilitySpan, missing on iOS 18: swift-collections and SwiftNIO name Span in code
+# the daemon does not call, so the project links the library weakly.
 for bin in "$IOS_BIN" "$TVOS_BIN"; do
+  if otool -l "$bin" | grep -B3 libswiftCompatibilitySpan | grep -q 'LC_LOAD_DYLIB$'; then
+    echo "build-daemon.sh: $bin does not start without libswiftCompatibilitySpan" >&2
+    exit 1
+  fi
   if nm -u "$bin" | grep -q '_swift_initBorrow'; then
     echo "build-daemon.sh: $bin requires _swift_initBorrow" >&2
     exit 1
@@ -67,6 +75,8 @@ T="$(mktemp -d "$OUT/.stage.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 cp "$IOS_BIN" "$T/idroid-daemon"
 cp "$TVOS_BIN" "$T/idroid-daemon-tvos"
+# Before signing, which covers the symbol table.
+strip -S -x "$T/idroid-daemon" "$T/idroid-daemon-tvos"
 codesign -f -s - --entitlements "$ENTITLEMENTS" "$T/idroid-daemon"
 codesign -f -s - --entitlements "$ENTITLEMENTS" "$T/idroid-daemon-tvos"
 mv -f "$T/idroid-daemon" "$OUT/idroid-daemon"

@@ -18,6 +18,7 @@ import (
 type cameraLens struct {
 	Width, Height                       int
 	MaxFrameRate                        int
+	OpticalZoomMax                      float64
 	PixelSize, FocalLength, LensFNumber *float64
 	HasAutoFocus                        *bool
 }
@@ -764,6 +765,12 @@ func configureCameraProfileAt(source []byte, lenses map[string]cameraLens, withM
 			}
 		}
 		device["iDroidLensProperties"] = props
+		// Presence opts the matching provider into the in-stream zoom protocol.
+		// An older host would close the stream on an unknown control byte.
+		delete(device, "iDroidOpticalZoomMax")
+		if name != "Front Camera" && lens.OpticalZoomMax >= 1 && lens.OpticalZoomMax <= 128 {
+			device["iDroidOpticalZoomMax"] = lens.OpticalZoomMax
+		}
 		kind := cameraLensKinds[name]
 		device["iDroidStream"] = kind.stream
 		device["iDroidPortType"] = kind.port
