@@ -1665,7 +1665,6 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     iosurface::registration_done(static_cast<uint32_t>(in[4]), client);
     return result;
   }
-  uint32_t free_generation = 0;
   uint64_t free_owner = 0;
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
@@ -1683,7 +1682,6 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       // Pin the old client identity before dropping the mapping lock.
       if (cd_page && cd_backboard_trial(cd_read(&cd_page->trial)) &&
           op == gpulink::kMethod && std::string_view(g_exe_path).ends_with("/backboardd")) {
-        free_generation = g_generation;
         free_owner = g_client;
       }
       g_blocks.erase(it);
@@ -1699,9 +1697,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
 
-  // Neither ordered shm RPC nor one-way requests can carry SCM_RIGHTS. An O3
-  // region allocation can return its own dma-buf, just like a pool take.
-  const bool receives_fd = selector == kRgfxSelPoolTake || selector == kRgfxSelAlloc;
+  // Neither ordered shm RPC nor one-way requests can carry SCM_RIGHTS.
+  const bool receives_fd = selector == kRgfxSelPoolTake;
   const bool pooled =
       free_owner || receives_fd || selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
   uint32_t generation = 0;
@@ -1803,8 +1800,13 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (timer.start) timer.ready = cd_clock_ns();
     if (free_owner) cd_trace("freeSend", owner, in[0], timer.start, timer.ready);
     answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
-                        selector == kRgfxSelPoolTake ? &recv_fd : nullptr, &submitted,
-                        selector == kRgfxSelPoolTake);
+                        receives_fd ? &recv_fd : nullptr, &submitted, receives_fd);
+    if (free_owner) {
+      const uint64_t done = cd_clock_ns();
+      cd_trace("freeRecv", owner, in[0], answered, rp.result);
+      if (timer.start && done - timer.start >= 50000000ULL)
+        cd_panel("freeRpc", owner, in[0], timer.ready - timer.start, done - timer.ready);
+    }
     // The host's allocator does not see a block whose release another thread still waits for,
     // and refuses at once an Alloc that needs it. On the ordered channel that Alloc came after
     // the release, so here it goes again after it, to the same client.

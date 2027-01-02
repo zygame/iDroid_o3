@@ -53,10 +53,9 @@ struct TrackedMutex {
 struct EventPort { bool exported = true; uint64_t display_obj = 1, value = 2; };
 struct Waiter { uint32_t sent_type = 1, type = 2; };
 struct Surface {
-  bool idle = false;
   uint64_t offset = 0x1000, length = 4096, ram_offset = 0x2000, cpu_gen = 3;
   std::map<uint64_t, int> holds{{1, 1}};
-  bool making = false, releasing = false, written = false;
+  bool making = false, releasing = false, idle = false, deferred = false, written = false;
   std::vector<int> writes;
 };
 struct Queue {
@@ -78,10 +77,9 @@ static uint32_t load32(volatile uint8_t*) { return 0; }
 static void say(const char*, ...) {}
 
 struct Host {
-  TrackedMutex pool_lock_{"pool_lock_"};
-  uint64_t pool_len_ = 0, surface_idle_hits_ = 0, surface_unheld_releases_ = 0;
-  std::map<uint64_t, Surface> pool_pieces_;
-  TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"}, surface_lock_{"surface_lock_"};
+  struct PoolPiece { uint64_t length = 4096; };
+  TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"},
+      surface_lock_{"surface_lock_"}, pool_lock_{"pool_lock_"};
   uint64_t raised_ = 7;
   uint32_t display_context_ = 1;
   uint64_t display_queue_ = 2;
@@ -95,6 +93,10 @@ struct Host {
   volatile uint8_t* region_ = ring_;
   uint64_t surface_serials_ = 1, surface_locks_ = 2, surface_downloads_ = 3;
   uint64_t surface_polls_ = 4, surface_checks_ = 5, surface_deferred_ = 6;
+  uint64_t surface_deferred_made_ = 1, surface_deferred_attached_ = 2,
+      surface_idle_hits_ = 3, surface_unheld_releases_ = 4;
+  std::map<uint64_t, PoolPiece> pool_pieces_{{1, {}}};
+  uint64_t pool_len_ = 8192;
   Host() {
     client_.queues.push_back(Queue{});
     clients_[1] = &client_;

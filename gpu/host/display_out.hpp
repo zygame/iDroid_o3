@@ -534,7 +534,7 @@ class DisplayOut {
   // Sends `kDisplayBuffer` (if unseen on this link), optional `kDisplayFrameTime`, optional
   // `kDisplayFrameColor`, and `kDisplayFrame` (with `fence` via `SCM_RIGHTS`). On failure shuts
   // down `link_` and leaves `fence` intact for caller cleanup; on success closes `fence`.
-  bool send_frame_locked(uint64_t id, AHardwareBuffer* buffer, int fence, uint32_t swap, uint64_t not_before_ns,
+  bool send_frame_locked(const void* source, uint64_t id, AHardwareBuffer* buffer, int fence, uint32_t swap, uint64_t not_before_ns,
                          bool sure, const DisplayColorState& frame_color, uint32_t* out_seq, bool* out_awaited,
                          uint64_t* out_sent_ns) {
     bool ok = true;
@@ -662,7 +662,7 @@ class DisplayOut {
     uint32_t seq = 0;
     bool awaited = false;
     uint64_t sent_ns = 0;
-    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
+    if (!send_frame_locked(ring_token, id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
       ++dropped_;
       hold.unlock();
       release_cb(release_ctx, fence, false);
@@ -788,12 +788,12 @@ class DisplayOut {
     uint32_t seq = 0;
     bool awaited = false;
     uint64_t sent_ns = 0;
-    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
+    if (!send_frame_locked(source, id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
-    held_[seq] = image;
+    held_[seq] = {source, image};
     record_sent_frame_locked(seq, swap, awaited, sure, sent_ns, Route::kReader);
   }
 
@@ -908,6 +908,9 @@ class DisplayOut {
         void* notify_ctx = nullptr;
         bool notify_showing = false;
         bool notify_defers_color = false;
+        BoostFn boost_fn = nullptr;
+        void* boost_ctx = nullptr;
+        uint32_t boost_kind = 0, boost_ms = 0;
         HeldAhb released_ahb = {};
         int released_ahb_fence = -1;
         {
@@ -956,6 +959,7 @@ class DisplayOut {
             const bool defers_color = compatible && (p.d & kDisplayDefersColor) != 0;
             const bool changed = showing != showing_;
             const bool defers_changed = defers_color != defers_color_.load(std::memory_order_relaxed);
+            if (changed) refresh_filter_.clear_flow();
             if (changed) say_("the display: the app %s", showing ? "shows it" : "has no surface");
             // Losing the layer does not release submitted images. The app can still acknowledge them.
             release_fences_ = compatible && p.b != 0;
@@ -1004,6 +1008,7 @@ class DisplayOut {
           AHardwareBuffer_release(released_ahb.buffer);
         }
         if (notify_fn) notify_fn(notify_ctx, notify_showing, notify_defers_color);
+        if (boost_fn) boost_fn(boost_ctx, boost_kind, boost_ms);
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
@@ -1078,6 +1083,11 @@ class DisplayOut {
 
   std::mutex replace_lock_;  // serializes replace_reader / resize
   std::mutex lock_;  // all below
+  DisplayRefreshFilter refresh_filter_;
+  std::mutex spare_lock_;
+  AImageReader* spare_ = nullptr;
+  ANativeWindow* spare_window_ = nullptr;
+  uint64_t spare_size_ = 0;
   bool sent_color_valid_ = false;              // IDFC has been sent on the current connection/surface
   float sent_color_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   AImageReader* reader_ = nullptr;

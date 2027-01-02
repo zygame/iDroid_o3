@@ -313,6 +313,54 @@ class FrameHint {
     pending_.swap(threads);
   }
 
+  // Signals Android 16+ PowerHAL ahead of the first frame after an idle pause so CPU/GPU DVFS
+  // ramp up before the swap renders instead of only after frame #1 finishes. Safe to call on
+  // every present: does nothing while active and fires at most once per idle resume window.
+  void notify_resume() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
+    const int64_t now = seams_.now();
+    const bool idle_gap = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
+    const bool sparse_idle = sparse_since_ >= 0 && last_report_at_ >= 0 &&
+                             last_report_at_ - sparse_since_ > kIdleGapNs;
+    if (!idle_gap && !sparse_idle) return;
+    if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
+    if (session_) notify_workload_locked(session_, "idroid-resume");
+    if (guest_session_) notify_workload_locked(guest_session_, "idroid-resume");
+    resume_notified_at_ = now;
+  }
+
+  // Signals PowerHAL before touch processing (kind 1 = press) or right at short-tap lift
+  // (kind 2 = tap) so CPU/GPU clocks ramp before the first compositor swap arrives, and keeps
+  // a bounded floor across short early zoom frames so headroom does not collapse mid-launch.
+  void notify_interaction(uint32_t kind, uint32_t duration_ms) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || threads_at_ < 0 || (!session_ && !guest_session_) || (kind != 1 && kind != 2))
+      return;
+    const int64_t now = seams_.now();
+    const int64_t cooldown = ((kind == 1) ? kPressBoostCooldownNs : kTapBoostCooldownNs) / (fast_ ? 2 : 1);
+    int64_t& last = (kind == 1) ? last_press_boost_at_ : last_tap_boost_at_;
+    if (last >= 0 && now >= last && now - last < cooldown) return;
+    last = now;
+    const uint32_t clamped_ms = duration_ms < 80 ? 80 : (duration_ms > 600 ? 600 : duration_ms);
+    const int64_t floor_until = now + static_cast<int64_t>(clamped_ms) * 1000000LL;
+    if (floor_until > interaction_floor_until_) interaction_floor_until_ = floor_until;
+    const int64_t boost_target = guest_target_ns_     ? guest_target_ns_
+                                 : target_ns_         ? target_ns_
+                                 : initial_target_ns_ ? initial_target_ns_
+                                                      : kSecondNs / 60;
+    const int64_t boost_ns = boost_target * 2;
+    const char* debug_name = (kind == 2) ? "idroid-tap" : "idroid-touch";
+    if (seams_.notify_workload_increase) {
+      if (session_) notify_workload_locked(session_, debug_name);
+      if (guest_session_) notify_workload_locked(guest_session_, debug_name);
+      resume_notified_at_ = now;
+    }
+    if (session_) seams_.report(session_, boost_ns);
+    if (guest_session_ && seams_.report(guest_session_, boost_ns) && seams_.guest_runtime)
+      ++guest_errors_;
+  }
+
   // True when the periodic ADPF thread snapshot is overdue and no fresh scan is queued or
   // already requested within the refresh interval. Preserves suppression during sustained
   // cheap sparse (e.g. 10 Hz idle Home Screen) updates until active, busy, or resumed work.

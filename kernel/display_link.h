@@ -108,6 +108,14 @@ enum {
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
   kDisplayFrameColor = 0x43464449,  // 'IDFC'
+  kDisplayBoost = 0x53425849,      // 'IXBS'
+};
+
+enum {
+  kDisplayBoostPress = 1,
+  kDisplayBoostTap = 2,
+  kDisplayBoostMinMs = 80,
+  kDisplayBoostMaxMs = 600,
 };
 
 enum {

@@ -52,7 +52,7 @@ struct Host {
   bool surfaces_in_place_ = true;
   bool test_reply_now = false;
   int bytes_of(RgfxBlockRelease) { return 0; }
-  uint64_t submit_control(int, int, bool, uint32_t, uint64_t* published_ns) {
+  uint64_t submit_control(int, int, uint64_t* published_ns = nullptr) {
     if (published_ns) *published_ns = cd_clock_ns();
     waiters_[++posted] = {};
     return posted;
@@ -71,8 +71,6 @@ struct Host {
     assert(answered == posted);
     cleared = offset;
   }
-  std::vector<int> held_block_fds_;
-  bool release_dma_buf_block(uint64_t, uint64_t, int) { return true; }
 ''' + methods('  struct BlockReturn {', '  void release_loop()') + r'''
   std::array<BlockReturn, kReturnSlots> returns_{};
   std::vector<PendingSurfaceBlock> pending_surface_blocks_;

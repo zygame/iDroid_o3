@@ -751,9 +751,12 @@ bool emulate(ucontext_t* uc, siginfo_t* fault) {
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
   if (g_lse && is_lse(insn)) return lse(m, insn, fault);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512 && !g_x1) return false;
   if (g_address_pac) loader::corecrypto_trap(m.pc);
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if ((plain_forms::plain_form(insn, lacks()) || (g_x1 && plain_forms::cssc_kind(insn))) && rewrite_page(m.pc)) return true;
+  if (g_x1) {
+    if (cssc(m, insn) || pc_pauth(m, insn) || cpa(m, insn)) return true;
+  }
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if ((g_sha3 || g_sha512) && (insn & 0xff000000u) == 0xce000000u)
