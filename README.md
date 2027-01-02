@@ -1,6 +1,30 @@
 # Foldora O3（XRing O3 / Mali-G2-Ultra-NX 优化分支）
 
-本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`）并合并至 `main`（`c265f1a5`），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+本仓库基于上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) 的 `exp/iphone-duo`（`e52fbb82`），现已对齐上游 `v0.15.2` 主线（内核、`fwprep`、GPU 与 Compose UI），针对**小米 18 Fold / 玄戒 O3**（`Mali-G2-Ultra-NX MC16`，驱动 `v1.r56p0-15bet0`，Vulkan `1.4.341`，折叠屏外屏 `1398×2034` / 内屏 `2007×2853`）进行了 GPU、折叠屏大屏显示、网络与相机适配优化。
+
+## O3 1538 · 对齐上游 v0.15.2、SharedPool 显存优化与 Duo 适配
+
+Foldora O3 · `dev.idroid.o3` · `0.15.2-1538-o3`（1538）。
+发布页：[`o3-1538`](https://github.com/zygame/iDroid_o3/releases/tag/o3-1538) · 下载：[Foldora-O3-1538.apk（私人 Drive）](https://drive.google.com/file/d/1NXFlyr6WnsYBc0mSz_SY7lbHebiyN0Bk/view?usp=drivesdk)
+
+- **对齐上游 v0.15.2 主线**　同步上游内核、`tools/fwprep/`、Gradle + Kotlin Compose 界面及多项稳定性修复（涵盖原 1538 前置移植的 VPN 切换/CarPlay 关联超时/相机编码传输截止时间 [#19](https://github.com/zygame/iDroid_o3/pull/19)、Surface 回收队列/显示等待/ADPF/GPU 就绪检测 [#20](https://github.com/zygame/iDroid_o3/pull/20)，以及主线对齐与 O3/Duo 整合 [#22](https://github.com/zygame/iDroid_o3/pull/22)），并将核心 GPU 补丁 rebase 至 `v0.15.2` 序列（`metal2vulkan` 6 个、`reims-vgpu` 1 个）。
+- **GPU 显存池与 O3 开关**　启用上游原生 `SharedPool`（`shared dma-buf 2048 MiB`），小米 18 Fold 外屏实测 `libgpuhost.so` 峰值 RSS 由 1537 的 `3591 MiB` 降至 `1498–1702 MiB`（系统最低可用内存由 `2.0` 升至 `3.8–4.2 GiB`），`rt-over-copy` 批次由 `5.81` 降至 `2.76/present`，430 ms 连续滑动中位 `90.0 fps`（峰 `96.0 fps`，`frame hint` 中位 `2.7 ms`，0 丢帧 / 0 等待）。保持默认开启 `o3_fast`（`O3_FAST`，启动管线创建由 `529–541` 降至 `265–281`，热缓存耗时 `374 ms → 96–137 ms`）与默认关闭 `o3_r4_no_afbc`（`O3_NO_COLOR_AFBC`，默认 AFBC 与关闭 AFBC 均无黑条花屏）。
+- **Duo 合成恢复与折叠切屏**　修复 Duo（`24B91034`）在 `restore_metal_compositor()` 跳过时未应用 `idroid-restore`（16 个共享缓存字）导致退回 `CPU/Link` 的回归，并补齐 `idroid-display-%u` socket 名、`commitNativeTx`/`bakedColorNative` JNI 桩、`--panel2` 与 `home_cores::continuous_drag`。实测展开内屏（`2007×2853`）与折叠回外屏（`1398×2034`）热切换正常，切回外屏最高 `102.0 fps`，全程 0 丢帧 / 0 拒帧；内屏+相机期间 `gpu-host` 峰值曾达 `4348 MiB`，折回外屏后自然回落至 `~1.8–1.9 GiB`。
+- **相机、RootHide 与阶段 3 评估**　覆盖安装 1537 完整保留 iOS Data、RootHide 与 `iAuth v0.8.2-duo2`；实测 iOS 相机可加载 `ISP.mediacapture`（`arm64e`）并通过 Android Camera2 正常出图（`634` 条 `camera-ipc` 均返回 `0`，无崩溃；展开与相机期间记录到 3 条上游 `metal2vulkan-runtime` 未实现拒编，当前不影响取景）。结合 1537 与 1538 真机数据确认 `whole-out` 命中率为 `0%`、`SharedPool` 已被上游覆盖、`m2v-complete` 仅占滑动期 `gpu-host` CPU 增量的 `6.9%–9.0%`，旧分支阶段 3 补丁不再强行移植，保留在 [`gpu/patches/o3/`](gpu/patches/o3/README.md) 归档。
+
+构建信息：APK 大小 `44,999,454` 字节 · APK SHA-256 `f9f82a2665c3a1fc287db5af96bfe8fd8c299af04c132df888861c62a057292d` · 源码 `5ce91562`。
+
+## O3 1537 · Duo 滑动、热启动与 GPU 内存管理
+
+Foldora O3 · `dev.idroid.o3` · `0.13.0-1537-o3`（1537）。
+下载链接：https://pan.quark.cn/s/5009b39febb0
+
+- **滑动与热启动**　Duo 在持续触摸时重新同步显示节奏，调整内屏短时间内连续提交多帧时的间隔。外屏刷新率请求失败后会重试，点按图标后若应用响应较慢，会再次请求性能加速。内存紧张时，恢复应用会减少预加载。[#18](https://github.com/zygame/iDroid_o3/pull/18)
+- **系统驱动与图形缓存**　新增 O3 性能与兼容性设置。针对 Mali-G2 调整着色器翻译和渲染管线缓存，根据屏幕分辨率和可用显存调整图形缓冲区的保留与复用策略。[#18](https://github.com/zygame/iDroid_o3/pull/18)
+- **画面合成**　为减少合成画面时等待 GPU 回收内存造成的停顿，系统合成进程可异步释放部分显存块。剩余空间不足或队列已满时，自动恢复同步释放。[#18](https://github.com/zygame/iDroid_o3/pull/18)
+- **连接与软件包**　修复 Wi-Fi 回调注册失败导致网络桥接中断、CarPlay 新连接失败影响当前会话的问题，并修正软件包状态文件中空行的处理。[#17](https://github.com/zygame/iDroid_o3/pull/17)
+
+构建信息：ZIP 压缩包 SHA-256 `ccff8d5478b2bb31e3bd260aae202f7f44d71f4b5efe880219bd331875354047` · 源码 `992a2170`。
 
 ## O3 1536 · Duo 高刷新率、图标动画与折叠切屏
 
@@ -16,9 +40,11 @@ Foldora O3 · `dev.idroid.o3` · `0.13.0-1536-o3`（1536）。
 ## O3 1535 · Irisin、Duo 无线 CarPlay 与上游修复
 
 Foldora O3 · `dev.idroid.o3` · `0.13.0-1535-o3`（1535）。
+下载链接：https://pan.quark.cn/s/1138aadb9bb7
 
 - **软件包环境**　Irisin 取代 Sileo，支持 RootHide 和 Rootless。旧 Sileo 环境保留到用户确认删除，旧软件包和设置需重新安装。设置入口在「设备」。
 - **Duo 无线 CarPlay**　Android 16 及以上可在 `files/duo/ikernel.args` 添加 `--carplay` 后重启。连车仍待真机验证。
+- **Duo 手机信号**　可在「设置 → 硬件与权限」开启，修正 LTE 载波聚合的状态栏图标映射。[#10](https://github.com/zygame/iDroid_o3/pull/10)
 - **上游修复**　包括屏幕使用时间、相机监听器重启、GPU 退出恢复和固件写入同步。详见 [#10](https://github.com/zygame/iDroid_o3/pull/10) 和 [#11](https://github.com/zygame/iDroid_o3/pull/11)。
 
 ## O3 1534 · Duo 展开分栏、VPN 联网判断与 H.264 诊断
@@ -379,51 +405,41 @@ APK 在提交前构建，内置版本标识为 df7916bc-dirty（完整哈希加 
 
 - **基线分支**：`origin/exp/iphone-duo`（`e52fbb82`）→ 已合并至上游 `main`（`873056e7`）
 
-## 优化补丁汇总（共 16 个：`metal2vulkan` 9 个、`reims-vgpu` 7 个）
+## 当前活跃 O3 补丁汇总（基于上游 `v0.15.2`：`metal2vulkan` 6 个、`reims-vgpu` 1 个）
 
-### `metal2vulkan`（[`gpu/patches/metal2vulkan/series`](gpu/patches/metal2vulkan/series)）
+> 原先基于旧基线的 16 个补丁中，共享池 `dma-heap` 导入/导出、`Memoryless` 瞬态渲染、`surface_cache` 与 `AIR` 绑定等已被上游 `v0.15.2` 吸收；`whole-out` 合并/延迟与 `diag1498` 等阶段 3 / 诊断补丁保留在归档目录中，详见 [`gpu/patches/o3/README.md`](gpu/patches/o3/README.md)。
 
-| 补丁 | 轮次 | 解决的问题与改动 |
-| --- | --- | --- |
-| [`Runtime-support-disjoint-image-and-buffer-memory-typ.patch`](gpu/patches/metal2vulkan/Runtime-support-disjoint-image-and-buffer-memory-typ.patch) | 基线 | 支持图像与缓冲区内存类型不交：回退 `Source::HeapOwn` 并为无法使用 buffer Private 类型的 `Bind::Pooled` 图像引入纯 `VkDeviceMemory` 16 MiB image-only 块池（含热备用块与延迟释放）。 |
-| [`AIR-bind-program-scope-textures-and-samplers-as-para.patch`](gpu/patches/metal2vulkan/AIR-bind-program-scope-textures-and-samplers-as-para.patch) | 基线 | 将 program-scope 纹理与采样器作为参数绑定。 |
-| [`Runtime-accept-verified-physical-page-aliases-for-no.patch`](gpu/patches/metal2vulkan/Runtime-accept-verified-physical-page-aliases-for-no.patch) | 1497 | 启动时用私有匿名页做双向 flush/invalidate 探测，确认物理页别名一致性后允许非一致 `HOST_ALLOCATION_EXT` 导入返回不同虚拟地址。注：真机定性（1498/1499 探针）显示此驱动上 region buffer 的 host import 因内存类型不交（offered `0x2` 与 listed `0x4100`）结构性不可能，`rt-imports-refused` 仍全量拒绝、走拷贝回退；探针保留作回归监测。 |
-| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 1497 | 在 `floor.rs` 缺失 `EXT` 扩展名时回退到 `VK_ARM_rasterization_order_attachment_access`（映射至 `ExtRasterizationOrderAttachmentAccess` 复用翻译器），减少无序 attachment fetch 降级与 pass 内 barrier。 |
-| [`Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch`](gpu/patches/metal2vulkan/Runtime-tier-image-only-pools-reclaim-idle-blocks-an.patch) | 1497 | image-only 池按 `Small`（2 MiB）/ `Medium`（8 MiB）/ `Large`（> 4 MiB 精确独占、0 预留）分档并串行化慢路径分配，空闲阶段回收空闲 block，同时允许 `StorageMode::Memoryless` 的 `Source::HeapOwn` 纹理使用 `Bind::Transient`，缓解 Jetsam 内存压力。 |
-| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | 1497 | over-buffer 拷贝不再清空跨 pass 的 `shadow_clean`，减少重复上传与 invalidation。 |
-| [`Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch`](gpu/patches/metal2vulkan/Runtime-diag1498-diagnostics-for-XRing-O3-import-poo.patch) | 1498 | 输出 import-gate（驱动、内存类型位图、别名探测原因）、raster-order 扩展选择（EXT vs ARM）与 image pool 分档快照（每 10s 或增长 64 MiB）。 |
-| [`Runtime-reclaim-image-reserves-under-held-pressure-d.patch`](gpu/patches/metal2vulkan/Runtime-reclaim-image-reserves-under-held-pressure-d.patch) | 1499 | 在 held 内存压力下立即回收空闲 image reserves（释放时不再保留新热备用），排空 `Loose::ImageBlock` 队列时优先释放大块并探测 import usage。 |
-| [`Runtime-reuse-queued-loose-image-blocks-for-placemen.patch`](gpu/patches/metal2vulkan/Runtime-reuse-queued-loose-image-blocks-for-placemen.patch) | 1500 | 分配前优先整块复用队列内同内存类型且冗余不超过 1/16（上限 1 MiB）的 `Loose::ImageBlock`，并统计 `large_reuse_*` 与 `loose_delay_*` 指标。 |
-| [`Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch`](gpu/patches/metal2vulkan/Runtime-release-a-full-command-pool-s-memory-on-Arm-.patch) | 1513 | 上游 PR `#5020`（作者：Arlia Étoile / `@Arlia-Etoile`）：在 Arm 驱动上释放已满 command pool 的内存。 |
-| [`Runtime-query-external-buffer-requirements-via-vkCre.patch`](gpu/patches/metal2vulkan/Runtime-query-external-buffer-requirements-via-vkCre.patch) | 1513 | 改编自上游 PR `#4001` / `#4000`（作者：hiviki / `@burugou05-wq`）：改用 `vkCreateBuffer` 查询外部缓冲区需求、支持对齐填充的 dma-buf 导入，补充 O3 Mali r56p0 non-coherent cached dma-buf 导入与别名探测，`RUNTIME_VERSION` 升至 `2716`。 |
+### `metal2vulkan`（[`gpu/patches/metal2vulkan/series`](gpu/patches/metal2vulkan/series)，共 134 个）
 
-### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)）
+| 补丁 | 解决的问题与改动 |
+| --- | --- |
+| [`Runtime-support-disjoint-image-and-buffer-memory-typ.patch`](gpu/patches/metal2vulkan/Runtime-support-disjoint-image-and-buffer-memory-typ.patch) | 支持图像与缓冲区内存类型不交，将非惰性 device-local 图像路由至独立 `VkDeviceMemory` 块池，并保留 `Sides` 与 `HostBytes` 记账。 |
+| [`Runtime-pool-disjoint-image-slabs-with-tiered-reserv.patch`](gpu/patches/metal2vulkan/Runtime-pool-disjoint-image-slabs-with-tiered-reserv.patch) | 分档池化 image-only slab（`Small` 2 MiB / `Medium` 8 MiB / `Large` 64 MiB / `Huge` 128 MiB / `Oversize` >128 MiB），按显存容量缩放压力阈值并支持 FIFO/LRU 回收与 `Sides` 校验复用。 |
+| [`Runtime-gate-XRing-O3-r56p0-optimal-color-AFBC-worka.patch`](gpu/patches/metal2vulkan/Runtime-gate-XRing-O3-r56p0-optimal-color-AFBC-worka.patch) | 在 XRing O3 `r56p0` 上默认保留 color AFBC 压缩，仅在设置 `O3_NO_COLOR_AFBC`（界面开关 `o3_r4_no_afbc`）时禁用，并递增 `RUNTIME_VERSION`。 |
+| [`Runtime-accept-VK_ARM_rasterization_order_attachment.patch`](gpu/patches/metal2vulkan/Runtime-accept-VK_ARM_rasterization_order_attachment.patch) | 缺失 `EXT` 扩展名时回退接受 `VK_ARM_rasterization_order_attachment_access`，减少无序 attachment fetch 降级与 pass 内屏障。 |
+| [`Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch`](gpu/patches/metal2vulkan/Runtime-keep-cross-pass-shadow_clean-across-over-buf.patch) | 向 `TextureBacking::Buffer` 图像执行 over-buffer 拷贝时不再清空跨 pass 的 `shadow_clean`，减少冗余上传。 |
+| [`Runtime-defer-alternate-pass-compilation-and-expand-.patch`](gpu/patches/metal2vulkan/Runtime-defer-alternate-pass-compilation-and-expand-.patch) | 在 `Mali-G2-Ultra-NX` 原厂驱动且开启 `O3_FAST`（`o3_fast`）时延迟编译备选 pass（保持 mesh/indirect 急编译），并将热缓存常驻上限翻倍。 |
 
-| 补丁 | 轮次 | 解决的问题与改动 |
-| --- | --- | --- |
-| [`rt_platform-warn-once-on-first-host-pointer-import-r.patch`](gpu/patches/reims-vgpu/rt_platform-warn-once-on-first-host-pointer-import-r.patch) | 1497 | 首次遇到非 `Quiesced` 的 host-pointer 导入拒绝时输出一次 `warn` 日志，便于真机排查残留拒绝原因。 |
-| [`surface_cache-keep-shapes-clean-after-whole-out-into.patch`](gpu/patches/reims-vgpu/surface_cache-keep-shapes-clean-after-whole-out-into.patch) | 1497 | `reconcile_shapes` 将 shape 完整拷回 cache buffer 后记录 `(block, shape_id)`（后续再次写入则在 `note_shape` 中移除），在 `shapes_written` 中跳过冗余 `mark_dirty`，保留 `cache.written` / `cache.changed` 供下载使用。 |
-| [`decode-coalesce-consecutive-render-whole-outs-for-un.patch`](gpu/patches/reims-vgpu/decode-coalesce-consecutive-render-whole-outs-for-un.patch) | 1497 | 通过保守前瞻 `next_render_exempt_from_whole_out` 合并同一 command buffer 内连续豁免 render encoder 的 `unshaped_out` 全量回写；在非豁免 encoder、event、`split_here` 与 `walk()` 结束前自动 flush。 |
-| [`diag1498-count-import-refusal-paths-and-whole-out-bl.patch`](gpu/patches/reims-vgpu/diag1498-count-import-refusal-paths-and-whole-out-bl.patch) | 1498 | 统计 host-pointer 导入拒绝路径与 whole-out 阻塞原因计数。 |
-| [`decode-defer-whole-out-across-fence-waits-narrow-blo.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-waits-narrow-blo.patch) | 1499 | 跨 fence wait 延迟 whole-out 回写，并按 block 收窄阻塞范围。 |
-| [`decode-defer-whole-out-across-fence-updates.patch`](gpu/patches/reims-vgpu/decode-defer-whole-out-across-fence-updates.patch) | 1500 | 跨 fence update 继续延迟 whole-out 回写，减少中间全量回传。 |
-| [`diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch`](gpu/patches/reims-vgpu/diag1498-attribute-whole-out-bytes-by-blocking-reaso.patch) | 1502 | 按阻塞原因与下一次访问类型归因 whole-out 回写字节数。 |
-| [`os-graphics-c-support-direct-dma-buf-backing-for-reg.patch`](gpu/patches/reims-vgpu/os-graphics-c-support-direct-dma-buf-backing-for-reg.patch) | 1513 | 上游 PR `#4001`（作者：hiviki / `@burugou05-wq`）：支持为 region block 直接注册 dma-buf 并绕过 `/dev/udmabuf`。 |
-| [`os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch`](gpu/patches/reims-vgpu/os-graphics-c-vulkan-probe-dma-buf-import-fast-path-.patch) | 1513 | 配合 O3 补充 `rvg_graphics_device_probe_dma_buf`、`has_registered_dma_buf` 快路径与 `made_import` 非一致导入追踪。 |
+### `reims-vgpu`（[`gpu/patches/reims-vgpu/series`](gpu/patches/reims-vgpu/series)，共 75 个）
 
-## 真机验证关注指标（`gpu-host.log`）
+| 补丁 | 解决的问题与改动 |
+| --- | --- |
+| [`android-size-the-direct-AHB-ring-from-the-active-nat.patch`](gpu/patches/reims-vgpu/android-size-the-direct-AHB-ring-from-the-active-nat.patch) | 在 `android_ahb_sink()` 中按活动原生窗口 `self.native.pixels()` 计算尺寸，适配 Duo 折叠切屏后的直出 AHB 环形缓冲重建。 |
 
-- `rt-imports-refused`（及 `rt-shared-flushes` / `rt-shared-invalidates` 与额外 RAM 占用；若仍有拒绝，查看一次性 `warn` 日志）
-- `rt-texture-block-held-bytes-most` 与 Jetsam 杀进程次数
-- `metal2vulkan-degrade-unordered-fetch-within-draw`、`rt-in-pass-barriers`、`rt-attachment-read-copies`
-- `rt-shape-whole-outs` 与 `rt-shape-written-back`
+## 真机验证关注指标（`gpu-host.log` 与 `ikernel.log`）
+
+- `pool: shared dma-buf`、`O3 R4 driver=... fast=... noAFBC=...`、`O3 R3 G2 lazy_forms=...`
+- `the display:`（窗口帧率、`dropped`、`waits for release`）与 `the frame hint:`（swap-to-picture 中位 / 最长耗时）
+- `rt-pipelines-created` / `rt-pipeline-cache-hits` / `rt-pipeline-cache-misses` 与 `rt-pipeline-creation-ns`
+- `rt-over-copy-bytes` / `rt-over-copy-batches` 与 `pool-take-waits` / `pool-take-wait-ns`
+- `ikernel.log` 中的 `Duo mem`（`gpu` / `sb` / `bb` RSS 与 `avail_kb`）、`framebuffer: the panel link shows display ...` 与 `camera-ipc` 返回状态
 
 ## 测试 APK 打包说明
 
-- 本分支包含 Android host 端 GPU 补丁（`metal2vulkan-runtime`、`reims-vgpu`、`reims-vgpu-vulkan`）以及 `kernel/`、`app/`、`tools/fwprep/` 改动；iOS/macOS guest bundle 与守护进程同步自上游 `beta`（`3b16fdf4`），Mesa/PanVK 驱动 `.so` 保持自上游 `beta`（`873056e7`）。
-- 打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（此版本为 `1535`）：
+- 本分支核心源码与 guest bundle/驱动基线已对齐上游 `tiann/iDroid v0.15.2`；Linux 端可通过手动工作流 [`.github/workflows/o3-test-apk.yml`](.github/workflows/o3-test-apk.yml)（`workflow_dispatch`）构建并签名 `0.15.2-1538-o3`。
+- 本地打包时请显式传入递增的 `VERSION_CODE` 与 `VERSION_NAME`（当前版本为 `1538`）：
   ```sh
-  VERSION_NAME="0.13.0-1535-o3" VERSION_CODE=1535 scripts/build-apk.sh
+  VERSION_NAME="0.15.2-1538-o3" VERSION_CODE=1538 scripts/build-apk.sh
   ```
 - 如需与上一版测试包无损覆盖安装，请复用同一份 `build/debug.keystore`（alias: `debug`，SHA-256 指纹 `B7:72:C7:4D:FF:56:83:37:9B:BB:DF:00:1C:56:28:8F:75:B2:DC:7E:91:7E:27:CC:F6:DB:2B:1E:25:08:64:78`）。
 
